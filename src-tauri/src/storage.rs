@@ -1,0 +1,273 @@
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: String,
+    pub chat_id: String,
+    pub bot_id: String,
+    pub seq_id: i64,
+    pub sender_type: String,
+    pub sender_name: String,
+    pub text: String,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub chat_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+pub struct LocalStore {
+    conn: Mutex<Connection>,
+}
+
+impl LocalStore {
+    pub fn open(db_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
+        }
+        let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL DEFAULT '',
+                seq_id INTEGER NOT NULL DEFAULT 0,
+                sender_type TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_bot_seq
+                ON messages (bot_id, seq_id)
+                WHERE bot_id <> '' AND seq_id > 0;
+
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_time
+                ON messages (chat_id, created_at ASC, rowid ASC);
+
+            CREATE TABLE IF NOT EXISTS bot_cursors (
+                bot_id TEXT PRIMARY KEY,
+                last_seq_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| format!("migrate sqlite: {e}"))?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        conn.query_row(
+            "SELECT value_json FROM kv_state WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("get_kv: {e}"))
+    }
+
+    pub fn set_kv(&self, key: &str, value_json: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, value_json, now],
+        )
+        .map_err(|e| format!("set_kv: {e}"))?;
+        Ok(())
+    }
+
+    pub fn upsert_message(&self, msg: &StoredMessage) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        if !msg.bot_id.is_empty() && msg.seq_id > 0 {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM messages WHERE bot_id = ?1 AND seq_id = ?2",
+                    params![msg.bot_id, msg.seq_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("check dedup: {e}"))?;
+            if exists.is_some() {
+                return Ok(false);
+            }
+        }
+        let changed = conn
+            .execute(
+                "INSERT INTO messages (id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                   text = excluded.text,
+                   payload_json = excluded.payload_json",
+                params![
+                    msg.id,
+                    msg.chat_id,
+                    msg.bot_id,
+                    msg.seq_id,
+                    msg.sender_type,
+                    msg.sender_name,
+                    msg.text,
+                    msg.payload_json,
+                    msg.created_at
+                ],
+            )
+            .map_err(|e| format!("upsert_message: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_messages(&self, chat_id: &str, limit: i64) -> Result<Vec<StoredMessage>, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let lim = if limit <= 0 || limit > 2000 { 500 } else { limit };
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, chat_id, bot_id, seq_id, sender_type, sender_name, text, payload_json, created_at
+                 FROM messages
+                 WHERE chat_id = ?1
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare list_messages: {e}"))?;
+        let rows = stmt
+            .query_map(params![chat_id, lim], |row| {
+                Ok(StoredMessage {
+                    id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    bot_id: row.get(2)?,
+                    seq_id: row.get(3)?,
+                    sender_type: row.get(4)?,
+                    sender_name: row.get(5)?,
+                    text: row.get(6)?,
+                    payload_json: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("query list_messages: {e}"))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("scan message: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        chat_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SearchHit>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", q);
+        let lim = if limit <= 0 || limit > 200 { 50 } else { limit };
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+
+        let mut out = Vec::new();
+        if let Some(cid) = chat_id.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, sender_name, text, created_at
+                     FROM messages
+                     WHERE chat_id = ?1 AND text LIKE ?2
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("prepare search: {e}"))?;
+            let rows = stmt
+                .query_map(params![cid, pattern, lim], |row| {
+                    Ok(SearchHit {
+                        id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        sender_name: row.get(2)?,
+                        text: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("query search: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("scan hit: {e}"))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, sender_name, text, created_at
+                     FROM messages
+                     WHERE text LIKE ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("prepare global search: {e}"))?;
+            let rows = stmt
+                .query_map(params![pattern, lim], |row| {
+                    Ok(SearchHit {
+                        id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        sender_name: row.get(2)?,
+                        text: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("query global search: {e}"))?;
+            for item in rows {
+                out.push(item.map_err(|e| format!("scan hit: {e}"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_cursor(&self, bot_id: &str) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT last_seq_id FROM bot_cursors WHERE bot_id = ?1",
+                params![bot_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("get_cursor: {e}"))?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    pub fn set_cursor(&self, bot_id: &str, last_seq_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO bot_cursors (bot_id, last_seq_id, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(bot_id) DO UPDATE SET
+               last_seq_id = MAX(bot_cursors.last_seq_id, excluded.last_seq_id),
+               updated_at = excluded.updated_at",
+            params![bot_id, last_seq_id, now],
+        )
+        .map_err(|e| format!("set_cursor: {e}"))?;
+        Ok(())
+    }
+}
