@@ -158,18 +158,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const activeChatId = computed(() => activeTarget.value?.chatId || "");
 
   const activeBot = computed(() => {
-    if (activeTarget.value?.kind !== "dm") return null;
-    return bots.value.find((b) => b.id === activeTarget.value?.botId) || null;
+    const target = activeTarget.value;
+    if (!target || target.kind !== "dm") return null;
+    return bots.value.find((b) => b.id === target.botId) || null;
   });
 
   const activeRequirement = computed(() => {
-    if (activeTarget.value?.kind !== "requirement") return null;
-    return requirements.value.find((r) => r.id === activeTarget.value?.requirementId) || null;
+    const target = activeTarget.value;
+    if (!target || target.kind !== "requirement") return null;
+    return requirements.value.find((r) => r.id === target.requirementId) || null;
   });
 
   const activeProject = computed(() => {
-    if (activeTarget.value?.kind !== "requirement") return null;
-    return projects.value.find((p) => p.id === activeTarget.value?.projectId) || null;
+    const target = activeTarget.value;
+    if (!target || target.kind !== "requirement") return null;
+    return projects.value.find((p) => p.id === target.projectId) || null;
   });
 
   const activeMessages = computed<ChatMessage[]>(() => {
