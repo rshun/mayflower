@@ -7,9 +7,12 @@ import { pickLocalDirectory } from "@/utils/nativeBridge";
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
+const PROJECT_ICONS = ["📁", "🧭", "🚀", "⛵", "💻", "🛠️", "📦", "🌐", "🧠", "⚡", "🔬", "🎨", "📊", "🛡️", "📱", "☁️"];
+
 const store = useWorkbenchStore();
 
 const name = ref("");
+const icon = ref("📁");
 const workDir = ref("");
 const background = ref("");
 const writeDirsText = ref("");
@@ -20,12 +23,14 @@ watch(
   () => {
     if (props.editingProject) {
       name.value = props.editingProject.name;
+      icon.value = props.editingProject.icon || "📁";
       workDir.value = props.editingProject.workDir;
       background.value = props.editingProject.background;
       writeDirsText.value = props.editingProject.writeDirs.join("\n");
       archived.value = props.editingProject.archived;
     } else {
       name.value = "";
+      icon.value = "🧭";
       workDir.value = "";
       background.value = "";
       writeDirsText.value = "";
@@ -60,6 +65,17 @@ function addWorkDirToWritable(): void {
   }
 }
 
+async function handleExport(): Promise<void> {
+  if (!props.editingProject) return;
+  await store.exportProjectToJson(props.editingProject.id);
+}
+
+async function handleQuickArchiveToggle(): Promise<void> {
+  if (!props.editingProject) return;
+  await store.toggleProjectArchive(props.editingProject.id);
+  emit("close");
+}
+
 async function handleSave(): Promise<void> {
   if (!name.value.trim()) {
     store.showToast("请输入项目名称");
@@ -72,12 +88,13 @@ async function handleSave(): Promise<void> {
   await store.saveProject({
     id: props.editingProject?.id,
     name: name.value.trim(),
+    icon: icon.value.trim() || "📁",
     workDir: workDir.value.trim(),
     background: background.value.trim(),
     writeDirs,
     archived: archived.value,
   });
-  store.showToast(props.editingProject ? "项目设置已更新并同步至所有在线 Bot" : "已新建项目");
+  store.showToast(props.editingProject ? "项目设置已更新并同步至所有在线 Bot" : "已新建工作项目");
   emit("close");
 }
 </script>
@@ -86,14 +103,36 @@ async function handleSave(): Promise<void> {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-modal-wide">
       <div class="mf-modal-header">
-        <h3>{{ editingProject ? "项目设置" : "新建项目" }}</h3>
+        <h3>{{ editingProject ? "工作项目设置" : "新建工作项目" }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
       <div class="mf-modal-body">
         <div class="mf-field">
-          <label>项目名称</label>
-          <input v-model="name" type="text" class="mf-input" placeholder="例如 mayflower-app" />
+          <label>项目图标与名称</label>
+          <div class="mf-project-title-row">
+            <input
+              v-model="icon"
+              type="text"
+              maxlength="4"
+              class="mf-input mf-project-icon-input"
+              title="输入 Emoji 或选择下方预设图标"
+            />
+            <input v-model="name" type="text" class="mf-input" placeholder="例如 mayflower-app" />
+          </div>
+          <div class="mf-modal-icon-strip">
+            <button
+              v-for="ic in PROJECT_ICONS"
+              :key="ic"
+              type="button"
+              class="mf-icon-choice"
+              :class="{ selected: icon === ic }"
+              style="width: 30px"
+              @click="icon = ic"
+            >
+              {{ ic }}
+            </button>
+          </div>
         </div>
 
         <div class="mf-field">
@@ -125,7 +164,7 @@ async function handleSave(): Promise<void> {
         </div>
 
         <div class="mf-field">
-          <label>项目级背景说明（本项目下所有“要求”自动继承）</label>
+          <label>项目级背景说明（本项目下所有“话题”自动继承）</label>
           <textarea
             v-model="background"
             rows="4"
@@ -141,6 +180,12 @@ async function handleSave(): Promise<void> {
       </div>
 
       <div class="mf-modal-footer">
+        <template v-if="editingProject">
+          <button type="button" class="mf-btn" @click="handleExport">📤 导出到 JSON</button>
+          <button type="button" class="mf-btn" @click="handleQuickArchiveToggle">
+            {{ editingProject.archived ? "↩ 取消归档" : "📦 归档项目" }}
+          </button>
+        </template>
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" @click="emit('close')">取消</button>
         <button type="button" class="mf-btn primary" @click="handleSave">保存</button>

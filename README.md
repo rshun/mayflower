@@ -1,26 +1,58 @@
-# Mayflower — 跨平台多 Bot 桌面工作台（V1）
+# Mayflower — Cross-Platform Multi-Bot Desktop Workbench
 
-基于 **Tauri 2 + Vue 3 + TypeScript** 构建的跨平台桌面客户端（支持 Windows / macOS），免注册第三方 IM，本机直连多个 `agent-bot` 实例，提供类 Telegram 交互体验与「默认群组 → 项目 → 要求」三级结构化研发工作流。
+**English** | [简体中文](./README.zh-CN.md)
 
-## 核心特性（V1）
+**Mayflower** is a modern, tactile cross-platform desktop workbench built with **Tauri 2 + Vue 3 + TypeScript** (supporting **Windows** and **macOS**). It connects directly to multiple local `agent-bot` instances over `127.0.0.1` without requiring any third-party IM registration, offering a Telegram/Discord-inspired experience and a structured **"Default Group → Work Project → Topic"** engineering workflow.
 
-- **本地多 Bot 直连与隔离私聊**：支持添加/编辑/删除本地 `127.0.0.1` `agent-bot` 实例（名称、头像、端口、认证 Token），实时显示在线/离线状态；单 Bot 1v1 私聊与群组上下文完全隔离。
-- **「默认群组 → 项目 → 要求」三级工作区**：
-  - 默认群组支持勾选群内 Bot 成员，切换 `roundtable`（智能圆桌）与 `mention`（`@点名`）模式。
-  - 项目级绑定本机工作目录、共享背景说明及可写目录边界，并提供同项目多要求并发写文件互斥锁与冲突提醒。
-  - 每个“要求”在底层映射独立 `ChatID`，对话历史、长期记忆、引擎会话完全隔离。
-- **类 Telegram 交互与可靠性**：
-  - Markdown 渲染、代码块语法高亮与一键复制、引用回复、本地 SQLite 持久化与关键词搜索。
-  - 实时进度刷新（桌面端移除 3 秒限流）与主动中断（明确区分 `正在取消` 与 `已取消`）。
-  - Inline Buttons 回调携带 `DirectBotCallback` 与唯一幂等键，仅命中所属 Bot、防重复点击。
-  - 支持拖拽发送图片/文件、图片缩略图与大图预览、文件一键打开；项目文件采用「项目 ID + 相对路径」，聊天附件采用独立附件 ID。
-  - 断线/休眠唤醒基于 `seq_id` 自动增量补拉并去重，支持系统原生通知与中文输入法组字稳定保护。
+---
 
-## 配套 `agent-bot` 启动示例（Codex + Antigravity 双实例联调）
+## Key Features
 
-> 以下配置仅使用占位符，请替换为本机实际路径与高强度随机 Token，切勿将真实凭据提交到仓库。
+- **Modern Tactile 3D Interface & Adaptive Themes**
+  - Switch seamlessly between **Light**, **Soft Dark** (twilight slate-navy, gentle on the eyes), and **System (Auto)** appearance modes.
+  - Subtle layered 3D elevation, inner rim highlights, and theme-adaptive code syntax highlighting.
+- **Direct Local Multi-Bot Connections & Isolated 1-on-1 DMs**
+  - Add, edit, or remove local `127.0.0.1` `agent-bot` instances (name, emoji avatar, theme color, port, `DESKTOP_TOKEN`) with live online/offline status and latency probing.
+  - 1-on-1 Direct Messages are completely isolated from group topics and other bots.
+- **Structured "Default Group → Work Project → Topic" Workspace**
+  - **Custom Icons**: Assign custom icons to both Work Projects and Topics with 1-click quick icon pickers.
+  - **Project Archive & JSON Export**: Click any project to archive/unarchive it or export the entire project (metadata, topics, and credential-scrubbed chat history) to a portable `.json` file.
+  - **Collaboration Modes**: Switch the group between `roundtable` (multi-bot sequential relay) and `mention` (`@bot` targeted replies or `/discuss` roundtables).
+  - **Directory Boundaries & Write Mutex**: Bind local working directories, shared project background notes, and writable directory boundaries per project, with automatic write-lock conflict protection across concurrent topics.
+- **Telegram & Discord Style Composer & Reliability**
+  - **`/` Slash Command Palette & `+` Quick Action Menu**: Type `/` or click `/ 菜单` to browse, filter, keyboard-navigate (`↑`/`↓`/`Tab`/`Enter`/`Esc`), or one-click send `agent-bot` commands (`/status`, `/model`, `/new`, `/discuss`, `/mcp`, `/bg`, `/task`, etc.); click `＋` to upload files, insert code fences, or `@mention` bots.
+  - Rich Markdown rendering, one-click code copy, reply quotes, local SQLite WAL persistence, and full-text message search.
+  - Zero-throttle real-time progress cards with explicit `Cancelling` vs. `Cancelled` states, idempotent inline callback buttons, drag-and-drop image/file attachments, and automatic `seq_id` catch-up after sleep or network recovery.
 
-**实例 1：Codex（端口 `18791`）**
+---
+
+## Generating `DESKTOP_TOKEN` & Pairing `agent-bot`
+
+`DESKTOP_TOKEN` is a local shared secret (Bearer token) that you generate yourself to protect your local `127.0.0.1` `agent-bot` endpoints.
+
+### 1. Generate a 64-char random hex token (pick any command)
+
+```bash
+# Python (Windows / macOS / Linux)
+python -c "import secrets; print(secrets.token_hex(32))"
+
+# Node.js
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+# OpenSSL (macOS / Linux)
+openssl rand -hex 32
+```
+
+```powershell
+# Windows PowerShell (CSPRNG)
+$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); ($b | ForEach-Object { $_.ToString("x2") }) -join ""
+```
+
+### 2. Configure `agent-bot` instances (Dual-Engine Example: Codex + Antigravity)
+
+> All tokens below are placeholders. Replace them with your locally generated random tokens and never commit real credentials.
+
+**Instance 1: Codex (`127.0.0.1:18791`)**
 
 ```env
 BOT_ENGINE=codex
@@ -32,7 +64,7 @@ DATA_DIR=./data-codex
 GROUP_BUS_DIR=./shared-group-bus
 ```
 
-**实例 2：Antigravity（端口 `18792`）**
+**Instance 2: Antigravity (`127.0.0.1:18792`)**
 
 ```env
 BOT_ENGINE=antigravity
@@ -44,18 +76,29 @@ DATA_DIR=./data-antigravity
 GROUP_BUS_DIR=./shared-group-bus
 ```
 
-## 安装依赖与本地开发
+Start your `agent-bot` instance(s), open **Mayflower**, add or edit each Bot with the matching port and `DESKTOP_TOKEN`, click **Test Connection**, and save.
+
+---
+
+## Local Development & Packaging
 
 ```bash
-# 1. 安装前端依赖（需用户确认后执行）
+# 1. Install frontend dependencies (run after user confirmation)
 npm install
 
-# 2. 启动桌面端开发模式（Tauri 2 + Vite）
+# 2. Launch Tauri 2 + Vite desktop development mode
 npm run tauri:dev
 
-# 3. 仅运行 TypeScript 类型检查与前端构建
+# 3. Run TypeScript type-check and frontend production build
 npm run build
 
-# 4. 打包 Windows / macOS 安装包
+# 4. Run Rust / SQLite backend unit tests
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 5. Build native Windows / macOS installer bundles
 npm run tauri:build
 ```
+
+## License
+
+Released under the [MIT License](./LICENSE).

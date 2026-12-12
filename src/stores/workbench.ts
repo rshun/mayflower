@@ -14,11 +14,14 @@ import type {
   GroupMode,
   InlineButton,
   PersistedWorkbenchState,
+  ProjectExportBundle,
+  ProjectExportTopicEntry,
   ProjectItem,
   ProjectWriteLock,
   ReplyQuote,
   RequirementItem,
   RequirementStatus,
+  ThemeMode,
 } from "@/types/workbench";
 import {
   createId,
@@ -28,6 +31,7 @@ import {
 } from "@/utils/id";
 import {
   acquireProjectWriteLock,
+  exportJsonDocument,
   getBotCursor,
   getProjectWriteLocks,
   loadMessagesForChat,
@@ -49,6 +53,7 @@ function createInitialState(): PersistedWorkbenchState {
   const projId = "proj_default";
   const reqId = "req_initial";
   return {
+    themeMode: "system",
     bots: [
       {
         id: codexId,
@@ -83,8 +88,9 @@ function createInitialState(): PersistedWorkbenchState {
         id: projId,
         groupId: "default",
         name: "默认工作项目",
+        icon: "🧭",
         workDir: "",
-        background: "在此填写项目技术栈、目录规范与背景说明，本项目下所有“要求”自动继承。",
+        background: "在此填写项目技术栈、目录规范与背景说明，本项目下所有“话题”自动继承。",
         writeDirs: [],
         archived: false,
         createdAt: now,
@@ -96,7 +102,8 @@ function createInitialState(): PersistedWorkbenchState {
         id: reqId,
         projectId: projId,
         groupId: "default",
-        title: "要求 A",
+        title: "话题 A",
+        icon: "💬",
         status: "active",
         chatId: requirementChatId("default", projId, reqId),
         createdAt: now,
@@ -115,6 +122,12 @@ function createInitialState(): PersistedWorkbenchState {
 }
 
 export const useWorkbenchStore = defineStore("workbench", () => {
+  const themeMode = ref<ThemeMode>("system");
+  const systemPrefersDark = ref<boolean>(
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false,
+  );
   const bots = ref<BotConfig[]>([]);
   const botRuntime = reactive<Record<string, BotRuntimeState>>({});
   const group = ref<DefaultGroupConfig>({
@@ -153,6 +166,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       toastMessage.value = null;
       toastTimer = null;
     }, durationMs);
+  }
+
+  const resolvedTheme = computed<"light" | "dark">(() => {
+    if (themeMode.value === "system") {
+      return systemPrefersDark.value ? "dark" : "light";
+    }
+    return themeMode.value;
+  });
+
+  function applyThemeToDom(): void {
+    if (typeof document === "undefined") return;
+    const resolved = resolvedTheme.value;
+    document.documentElement.setAttribute("data-theme", resolved);
+    document.documentElement.style.colorScheme = resolved;
+  }
+
+  async function setThemeMode(mode: ThemeMode): Promise<void> {
+    themeMode.value = mode;
+    applyThemeToDom();
+    await saveState();
   }
 
   const activeChatId = computed(() => activeTarget.value?.chatId || "");
@@ -213,6 +246,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function saveState(): Promise<void> {
     const snapshot: PersistedWorkbenchState = {
+      themeMode: themeMode.value,
       bots: bots.value,
       group: group.value,
       projects: projects.value,
@@ -234,11 +268,35 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (initialized) return;
     initialized = true;
 
+    applyThemeToDom();
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      systemPrefersDark.value = mql.matches;
+      const onSchemeChange = (ev: MediaQueryListEvent) => {
+        systemPrefersDark.value = ev.matches;
+        applyThemeToDom();
+      };
+      mql.addEventListener("change", onSchemeChange);
+    }
+
     const loaded = (await loadWorkbenchState()) || createInitialState();
+    if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
+      themeMode.value = loaded.themeMode;
+    } else {
+      themeMode.value = "system";
+    }
+    applyThemeToDom();
+
     bots.value = loaded.bots;
     group.value = loaded.group;
-    projects.value = loaded.projects;
-    requirements.value = loaded.requirements;
+    projects.value = loaded.projects.map((p) => ({
+      ...p,
+      icon: p.icon || "📁",
+    }));
+    requirements.value = loaded.requirements.map((r) => ({
+      ...r,
+      icon: r.icon || "💬",
+    }));
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     activeTarget.value = loaded.activeTarget;
 
@@ -865,6 +923,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function saveProject(input: {
     id?: string;
     name: string;
+    icon?: string;
     workDir: string;
     background: string;
     writeDirs: string[];
@@ -878,6 +937,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       saved = {
         ...projects.value[idx],
         name: input.name.trim(),
+        icon: (input.icon ?? projects.value[idx].icon ?? "📁").trim() || "📁",
         workDir: input.workDir.trim(),
         background: input.background.trim(),
         writeDirs: input.writeDirs.map((d) => d.trim()).filter(Boolean),
@@ -890,6 +950,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         id: createId("proj"),
         groupId: group.value.id,
         name: input.name.trim(),
+        icon: (input.icon || "📁").trim() || "📁",
         workDir: input.workDir.trim(),
         background: input.background.trim(),
         writeDirs: input.writeDirs.map((d) => d.trim()).filter(Boolean),
@@ -898,8 +959,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         updatedAt: now,
       };
       projects.value.push(saved);
-      // Create an initial requirement automatically for convenience
-      const initialReq = await createRequirement(saved.id, "需求 1");
+      // Create an initial topic automatically for convenience
+      const initialReq = await createRequirement(saved.id, "默认话题", "💬");
       await selectRequirement(initialReq.id);
     }
     await saveState();
@@ -912,16 +973,99 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return saved;
   }
 
+  async function updateProjectIcon(projectId: string, icon: string): Promise<void> {
+    const proj = projects.value.find((p) => p.id === projectId);
+    if (!proj) return;
+    proj.icon = icon.trim() || "📁";
+    proj.updatedAt = new Date().toISOString();
+    await saveState();
+  }
+
   async function toggleProjectArchive(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
     proj.archived = !proj.archived;
     proj.updatedAt = new Date().toISOString();
+    if (
+      proj.archived &&
+      activeTarget.value?.kind === "requirement" &&
+      activeTarget.value.projectId === projectId
+    ) {
+      const nextActiveProj = projects.value.find((p) => !p.archived && p.id !== projectId);
+      const fallbackReq = nextActiveProj
+        ? requirements.value.find((r) => r.projectId === nextActiveProj.id)
+        : undefined;
+      if (fallbackReq) {
+        await selectRequirement(fallbackReq.id);
+      }
+    }
     await saveState();
+    showToast(
+      proj.archived
+        ? `📦 已归档工作项目「${proj.name}」（可在左下角开启“显示已归档项目”查看或恢复）`
+        : `↩ 已取消归档工作项目「${proj.name}」`,
+    );
   }
 
-  // --- Requirement CRUD ---
-  async function createRequirement(projectId: string, title: string): Promise<RequirementItem> {
+  async function exportProjectToJson(projectId: string): Promise<void> {
+    const proj = projects.value.find((p) => p.id === projectId);
+    if (!proj) return;
+    try {
+      const projReqs = requirements.value.filter((r) => r.projectId === projectId);
+      const topicEntries: ProjectExportTopicEntry[] = [];
+      let totalMessages = 0;
+
+      for (const req of projReqs) {
+        const persisted = await loadMessagesForChat(req.chatId, 2000);
+        const rawList = persisted.length > 0 ? persisted : messagesByChat[req.chatId] || [];
+        // Strip any query string token from attachment URLs to keep exported JSON 100% credential-free
+        const sanitized = rawList.map((m) => ({
+          ...m,
+          attachments: m.attachments?.map((att) => ({
+            ...att,
+            url: att.url ? att.url.replace(/([?&])token=[^&]+(&?)/g, "$1").replace(/[?&]$/, "") : att.url,
+          })),
+        }));
+        totalMessages += sanitized.length;
+        topicEntries.push({
+          topic: { ...req, icon: req.icon || "💬" },
+          messageCount: sanitized.length,
+          messages: sanitized,
+        });
+      }
+
+      const bundle: ProjectExportBundle = {
+        schema: "mayflower.project_export.v1",
+        exportedAt: new Date().toISOString(),
+        project: { ...proj, icon: proj.icon || "📁" },
+        topicCount: topicEntries.length,
+        totalMessages,
+        topics: topicEntries,
+      };
+
+      const safeSlug =
+        proj.name
+          .trim()
+          .replace(/[<>:"/\\|?*\x00-\x1F]+/g, "-")
+          .replace(/\s+/g, "-")
+          .slice(0, 48) || "project";
+      const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+      const defaultName = `mayflower-${safeSlug}-${dateTag}.json`;
+      const savedPath = await exportJsonDocument(defaultName, JSON.stringify(bundle, null, 2));
+      if (savedPath) {
+        showToast(`✅ 已导出项目「${proj.name}」JSON：${savedPath}`, 4200);
+      }
+    } catch (err) {
+      showToast(`❌ 导出失败：${err instanceof Error ? err.message : "写入 JSON 失败"}`);
+    }
+  }
+
+  // --- Requirement / Topic CRUD ---
+  async function createRequirement(
+    projectId: string,
+    title: string,
+    icon = "💬",
+  ): Promise<RequirementItem> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) throw new Error("Project not found");
     const now = new Date().toISOString();
@@ -930,7 +1074,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       id,
       projectId,
       groupId: proj.groupId,
-      title: title.trim() || "新要求",
+      title: title.trim() || "新话题",
+      icon: icon.trim() || "💬",
       status: "active",
       chatId: requirementChatId(proj.groupId, projectId, id),
       createdAt: now,
@@ -943,7 +1088,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function updateRequirement(
     requirementId: string,
-    patch: { title?: string; status?: RequirementStatus },
+    patch: { title?: string; status?: RequirementStatus; icon?: string },
   ): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
@@ -952,6 +1097,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (patch.status) {
       req.status = patch.status;
+    }
+    if (patch.icon !== undefined && patch.icon.trim()) {
+      req.icon = patch.icon.trim();
     }
     req.updatedAt = new Date().toISOString();
     await saveState();
@@ -988,6 +1136,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   return {
+    themeMode,
+    resolvedTheme,
     bots,
     botRuntime,
     group,
@@ -1012,6 +1162,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toastMessage,
     pendingButtonKeys,
     bootstrap,
+    setThemeMode,
     syncAllConnections,
     selectDM,
     selectRequirement,
@@ -1024,7 +1175,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteBot,
     updateGroupSettings,
     saveProject,
+    updateProjectIcon,
     toggleProjectArchive,
+    exportProjectToJson,
     createRequirement,
     updateRequirement,
     getAttachmentPreviewUrl,

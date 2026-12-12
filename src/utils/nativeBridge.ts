@@ -215,6 +215,38 @@ export async function pickLocalDirectory(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function exportJsonDocument(
+  defaultFileName: string,
+  jsonContent: string,
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title: "导出工作项目为 JSON",
+      defaultPath: defaultFileName,
+      filters: [{ name: "JSON 文件", extensions: ["json"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    return tauriInvoke<string>("export_json_file", {
+      filePath: selected,
+      jsonContent,
+    });
+  }
+
+  const blob = new Blob([jsonContent], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = defaultFileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return defaultFileName;
+}
+
 export async function openProjectFileNative(workDir: string, relPath: string): Promise<void> {
   if (!isTauriRuntime()) {
     throw new Error("浏览器预览模式不支持直接打开本地路径，请在 Tauri 桌面端中使用。");
