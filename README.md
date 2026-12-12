@@ -8,15 +8,19 @@
 
 ## Key Features
 
-- **Modern Tactile 3D Interface & Adaptive Themes**
-  - Switch seamlessly between **Light**, **Soft Dark** (twilight slate-navy, gentle on the eyes), and **System (Auto)** appearance modes.
+- **Modern Tactile 3D Interface & Multi-Palette Adaptive Themes**
+  - Switch seamlessly between **Light**, **Soft Dark** (gentle on the eyes), and **System (Auto)** brightness modes, combined with **6 curated color palettes** (*Mayflower Ocean*, *Forest Emerald*, *Warm Amber*, *Sakura Rose*, *Nebula Violet*, and *Minimal Graphite*).
   - Subtle layered 3D elevation, inner rim highlights, and theme-adaptive code syntax highlighting.
+- **Zero-Config Local Bot Auto-Discovery & Lifecycle Console**
+  - Automatically discovers locally installed `agent-bot` instances from `%LOCALAPPDATA%\AgentBot\instances.json` (Windows) or `~/.local/share/agent-bot-instances/instances.json` (macOS / Linux) and securely loads `DESKTOP_TOKEN` from each instance's local `.env` without manual copy-paste.
+  - **1-Click Lifecycle & Operations**: Start offline bots silently in the background (`CREATE_NO_WINDOW`), gracefully shut down or smoothly restart online bots, toggle user-level boot auto-start, run 1-click `/mcp` diagnostics, preview live `bot.log` output, and check/trigger atomic online upgrades for both `agent-bot` and its underlying CLI (`Codex`, `Antigravity`, etc.).
 - **Direct Local Multi-Bot Connections & Isolated 1-on-1 DMs**
   - Add, edit, or remove local `127.0.0.1` `agent-bot` instances (name, emoji avatar, theme color, port, `DESKTOP_TOKEN`) with live online/offline status and latency probing.
   - 1-on-1 Direct Messages are completely isolated from group topics and other bots.
 - **Structured "Default Group → Work Project → Topic" Workspace**
-  - **Custom Icons**: Assign custom icons to both Work Projects and Topics with 1-click quick icon pickers.
-  - **Project Archive & JSON Export**: Click any project to archive/unarchive it or export the entire project (metadata, topics, and credential-scrubbed chat history) to a portable `.json` file.
+  - **Import Existing Local AI Projects**: Read and batch-import existing projects from **Claude Code** (`~/.claude/projects`), **Codex** (`~/.codex`), or any local workspace parent folder with automatic tech-stack and AI rule detection.
+  - **72+ Categorized Icons**: Assign custom icons to both Work Projects and Topics from 4 categorized tabs (72 presets + custom emoji input).
+  - **Project Archive, Deletion & JSON Export**: Archive/unarchive, safely remove projects or topics from the workbench (never touching files on disk), or export the entire project (metadata, topics, and credential-scrubbed chat history) to a portable `.json` file.
   - **Collaboration Modes**: Switch the group between `roundtable` (multi-bot sequential relay) and `mention` (`@bot` targeted replies or `/discuss` roundtables).
   - **Directory Boundaries & Write Mutex**: Bind local working directories, shared project background notes, and writable directory boundaries per project, with automatic write-lock conflict protection across concurrent topics.
 - **Telegram & Discord Style Composer & Reliability**

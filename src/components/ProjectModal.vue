@@ -1,26 +1,34 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ProjectItem } from "@/types/workbench";
 import { pickLocalDirectory } from "@/utils/nativeBridge";
+import { ICON_CATEGORIES } from "@/utils/icons";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
-
-const PROJECT_ICONS = ["📁", "🧭", "🚀", "⛵", "💻", "🛠️", "📦", "🌐", "🧠", "⚡", "🔬", "🎨", "📊", "🛡️", "📱", "☁️"];
 
 const store = useWorkbenchStore();
 
 const name = ref("");
 const icon = ref("📁");
+const activeIconCat = ref("dev");
 const workDir = ref("");
 const background = ref("");
 const writeDirsText = ref("");
 const archived = ref(false);
+const confirmingDelete = ref(false);
+
+const categoryIcons = computed(() => {
+  const found = ICON_CATEGORIES.find((c) => c.id === activeIconCat.value);
+  return found ? found.icons : ICON_CATEGORIES[0].icons;
+});
 
 watch(
   () => [props.open, props.editingProject],
   () => {
+    confirmingDelete.value = false;
+    activeIconCat.value = "dev";
     if (props.editingProject) {
       name.value = props.editingProject.name;
       icon.value = props.editingProject.icon || "📁";
@@ -76,6 +84,16 @@ async function handleQuickArchiveToggle(): Promise<void> {
   emit("close");
 }
 
+async function handleDeleteProject(): Promise<void> {
+  if (!props.editingProject) return;
+  if (!confirmingDelete.value) {
+    confirmingDelete.value = true;
+    return;
+  }
+  await store.deleteProject(props.editingProject.id);
+  emit("close");
+}
+
 async function handleSave(): Promise<void> {
   if (!name.value.trim()) {
     store.showToast("请输入项目名称");
@@ -116,13 +134,26 @@ async function handleSave(): Promise<void> {
               type="text"
               maxlength="4"
               class="mf-input mf-project-icon-input"
-              title="输入 Emoji 或选择下方预设图标"
+              title="输入任意 Emoji 或从下方分类选择"
             />
             <input v-model="name" type="text" class="mf-input" placeholder="例如 mayflower-app" />
           </div>
+
+          <div class="mf-icon-cat-tabs" style="margin-top: 4px; margin-bottom: 2px">
+            <button
+              v-for="cat in ICON_CATEGORIES"
+              :key="cat.id"
+              type="button"
+              class="mf-icon-cat-tab"
+              :class="{ active: activeIconCat === cat.id }"
+              @click="activeIconCat = cat.id"
+            >
+              {{ cat.label }}
+            </button>
+          </div>
           <div class="mf-modal-icon-strip">
             <button
-              v-for="ic in PROJECT_ICONS"
+              v-for="ic in categoryIcons"
               :key="ic"
               type="button"
               class="mf-icon-choice"
@@ -181,9 +212,12 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-footer">
         <template v-if="editingProject">
-          <button type="button" class="mf-btn" @click="handleExport">📤 导出到 JSON</button>
+          <button type="button" class="mf-btn" @click="handleExport">📤 导出 JSON</button>
           <button type="button" class="mf-btn" @click="handleQuickArchiveToggle">
-            {{ editingProject.archived ? "↩ 取消归档" : "📦 归档项目" }}
+            {{ editingProject.archived ? "↩ 取消归档" : "📦 归档" }}
+          </button>
+          <button type="button" class="mf-btn danger" @click="handleDeleteProject">
+            {{ confirmingDelete ? "⚠️ 确认删除项目（不删磁盘文件）" : "🗑 删除" }}
           </button>
         </template>
         <div class="mf-spacer" />

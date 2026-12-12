@@ -8,8 +8,10 @@ import MessageList from "@/components/MessageList.vue";
 import Composer from "@/components/Composer.vue";
 import SearchDrawer from "@/components/SearchDrawer.vue";
 import BotModal from "@/components/BotModal.vue";
+import BotOpsModal from "@/components/BotOpsModal.vue";
 import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
+import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
 import LightboxModal from "@/components/LightboxModal.vue";
 
 const store = useWorkbenchStore();
@@ -17,13 +19,20 @@ const store = useWorkbenchStore();
 const searchOpen = ref(false);
 const botModalOpen = ref(false);
 const editingBot = ref<BotConfig | null>(null);
+const opsBotId = ref<string | null>(null);
 const groupModalOpen = ref(false);
 const projectModalOpen = ref(false);
 const editingProject = ref<ProjectItem | null>(null);
+const importModalOpen = ref(false);
 
 function openBotModal(bot?: BotConfig): void {
   editingBot.value = bot || null;
   botModalOpen.value = true;
+}
+
+function openBotOps(botId: string): void {
+  botModalOpen.value = false;
+  opsBotId.value = botId;
 }
 
 function openProjectModal(project?: ProjectItem): void {
@@ -40,8 +49,10 @@ onMounted(() => {
   <div class="mf-shell">
     <Sidebar
       @open-bot-modal="openBotModal"
+      @open-bot-ops="openBotOps"
       @open-group-modal="groupModalOpen = true"
       @open-project-modal="openProjectModal"
+      @open-import-projects="importModalOpen = true"
     />
 
     <main class="mf-main">
@@ -60,13 +71,30 @@ onMounted(() => {
       </div>
     </main>
 
-    <BotModal :open="botModalOpen" :editing-bot="editingBot" @close="botModalOpen = false" />
+    <BotModal
+      :open="botModalOpen"
+      :editing-bot="editingBot"
+      @close="botModalOpen = false"
+      @open-ops="openBotOps"
+    />
+    <BotOpsModal
+      :open="Boolean(opsBotId)"
+      :bot-id="opsBotId"
+      @close="opsBotId = null"
+      @open-edit="
+        (b) => {
+          opsBotId = null;
+          openBotModal(b);
+        }
+      "
+    />
     <GroupSettingsModal :open="groupModalOpen" @close="groupModalOpen = false" />
     <ProjectModal
       :open="projectModalOpen"
       :editing-project="editingProject"
       @close="projectModalOpen = false"
     />
+    <ImportProjectsModal :open="importModalOpen" @close="importModalOpen = false" />
     <LightboxModal />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>

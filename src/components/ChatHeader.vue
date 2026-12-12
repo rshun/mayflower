@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { GroupMode, ProjectItem, ThemeMode } from "@/types/workbench";
+import type { ColorPalette, GroupMode, ProjectItem, ThemeMode } from "@/types/workbench";
+import { THEME_PALETTES } from "@/utils/icons";
 
 const emit = defineEmits<{
   (e: "toggle-search"): void;
@@ -9,6 +11,12 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const paletteOpen = ref(false);
+const paletteWrapRef = ref<HTMLElement | null>(null);
+
+const activePaletteMeta = computed(
+  () => THEME_PALETTES.find((p) => p.id === store.colorPalette) || THEME_PALETTES[0],
+);
 
 async function switchMode(mode: GroupMode): Promise<void> {
   if (store.group.mode === mode) return;
@@ -20,6 +28,28 @@ async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
   await store.setThemeMode(mode);
 }
+
+async function selectPalette(id: ColorPalette): Promise<void> {
+  paletteOpen.value = false;
+  if (store.colorPalette === id) return;
+  await store.setColorPalette(id);
+}
+
+function handleOutsideClick(ev: MouseEvent): void {
+  if (!paletteOpen.value) return;
+  const el = paletteWrapRef.value;
+  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+    paletteOpen.value = false;
+  }
+}
+
+onMounted(() => {
+  document.addEventListener("mousedown", handleOutsideClick);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", handleOutsideClick);
+});
 </script>
 
 <template>
@@ -46,7 +76,7 @@ async function switchTheme(mode: ThemeMode): Promise<void> {
           <button
             type="button"
             class="mf-crumb-link"
-            title="点击打开项目设置、归档或导出 JSON"
+            title="点击打开项目设置、归档、删除或导出 JSON"
             @click="emit('open-project-modal', store.activeProject)"
           >
             {{ store.activeProject.icon || "📁" }} {{ store.activeProject.name }}
@@ -111,7 +141,39 @@ async function switchTheme(mode: ThemeMode): Promise<void> {
         </button>
       </template>
 
-      <!-- Light / Soft-Dark / System (Auto) Theme Switcher -->
+      <!-- 6-Palette Color Theme Switcher -->
+      <div ref="paletteWrapRef" class="mf-palette-wrap">
+        <button
+          type="button"
+          class="mf-header-btn"
+          style="display: inline-flex; align-items: center; gap: 6px"
+          title="切换主题配色风格"
+          @click="paletteOpen = !paletteOpen"
+        >
+          <span class="mf-palette-dot" :style="{ backgroundColor: activePaletteMeta.swatch }" />
+          <span>{{ activePaletteMeta.name }}</span>
+        </button>
+
+        <div v-if="paletteOpen" class="mf-palette-popover">
+          <div class="mf-palette-title">🎨 选择界面主题配色</div>
+          <button
+            v-for="pal in THEME_PALETTES"
+            :key="pal.id"
+            type="button"
+            class="mf-palette-option"
+            :class="{ active: store.colorPalette === pal.id }"
+            @click="selectPalette(pal.id)"
+          >
+            <span class="mf-palette-swatch" :style="{ backgroundColor: pal.swatch }" />
+            <div>
+              <div class="mf-palette-name">{{ pal.name }}</div>
+              <div class="mf-palette-desc">{{ pal.desc }}</div>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <!-- Light / Soft-Dark / System (Auto) Brightness Switcher -->
       <div class="mf-theme-switch" role="group" aria-label="界面明暗外观设置">
         <button
           type="button"
