@@ -1,5 +1,18 @@
 import type { ColorPalette } from "@/types/workbench";
 
+const segmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+  : null;
+
+export function projectIcon(value?: string): string {
+  const text = value?.trim() || "📁";
+  // 旧项目可能把名称的一部分存进了图标，显示时保留首个完整字符。
+  if (segmenter) {
+    for (const { segment } of segmenter.segment(text)) return segment;
+  }
+  return text.match(/^.(?:\p{Mark}|\p{Emoji_Modifier}|\u200d.)*/u)?.[0] || "📁";
+}
+
 export interface IconCategory {
   id: string;
   label: string;
@@ -14,6 +27,7 @@ export const ICON_CATEGORIES: IconCategory[] = [
       "📁", "📂", "🧭", "🚀", "⛵", "💻",
       "🖥️", "⌨️", "🛠️", "⚙️", "🔧", "🔨",
       "📦", "🧱", "🏗️", "🔌", "🦀", "🐍",
+      "🧰", "🔩", "🖱️", "💾", "💿", "🎮",
     ],
   },
   {
@@ -23,6 +37,7 @@ export const ICON_CATEGORIES: IconCategory[] = [
       "🤖", "🧠", "⚡", "✨", "🔮", "🌌",
       "🛰️", "🔬", "📊", "📈", "📉", "🗄️",
       "🧮", "🕸️", "🔍", "💡", "🎯", "📡",
+      "🧬", "⚛️", "🔭", "🧲", "💎", "🪐",
     ],
   },
   {
@@ -32,6 +47,7 @@ export const ICON_CATEGORIES: IconCategory[] = [
       "💬", "🗨️", "📢", "📝", "📋", "📌",
       "📎", "🏷️", "🎨", "🎭", "🎬", "📱",
       "🌐", "🗺️", "📚", "📖", "🎓", "🧩",
+      "📷", "🎵", "🎙️", "✏️", "📐", "🖌️",
     ],
   },
   {
@@ -41,6 +57,7 @@ export const ICON_CATEGORIES: IconCategory[] = [
       "🛡️", "🔒", "🔑", "🐛", "🐞", "🚑",
       "🔥", "✅", "⚠️", "🚨", "⏱️", "⏰",
       "☁️", "🐳", "🐧", "🍎", "🧪", "🏆",
+      "🚦", "🔔", "🧯", "🔋", "🔗", "🌍",
     ],
   },
 ];

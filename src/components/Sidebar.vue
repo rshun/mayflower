@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
+import { projectIcon } from "@/utils/icons";
 import IconPickerPopover from "@/components/IconPickerPopover.vue";
 
 const emit = defineEmits<{
@@ -86,6 +87,10 @@ function toggleTopicIconPicker(reqId: string): void {
 }
 
 async function selectProjectIcon(projectId: string, icon: string): Promise<void> {
+  if (projectIcon(icon) !== icon) {
+    store.showToast("项目图标只能填写一个字符或 Emoji");
+    return;
+  }
   await store.updateProjectIcon(projectId, icon);
   iconPickerTarget.value = null;
 }
@@ -389,7 +394,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               title="点击更换项目图标"
               @click.stop="toggleProjectIconPicker(proj.id)"
             >
-              {{ proj.icon || "📁" }}
+              {{ projectIcon(proj.icon) }}
             </button>
             <span class="mf-project-name" :class="{ archived: proj.archived }">
               {{ proj.name }}
@@ -421,11 +426,12 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </div>
           </div>
 
-          <!-- Project 72-Icon Categorized Picker -->
+          <!-- Project icon picker -->
           <IconPickerPopover
             v-if="iconPickerTarget?.kind === 'project' && iconPickerTarget.id === proj.id"
             title="选择项目图标"
-            :selected="proj.icon || '📁'"
+            :selected="projectIcon(proj.icon)"
+            single-icon
             default-category="dev"
             @select="(ic) => selectProjectIcon(proj.id, ic)"
             @close="iconPickerTarget = null"
@@ -635,7 +641,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 </template>
               </div>
 
-              <!-- Topic 72-Icon Categorized Picker (Bounded 6-Column Layout) -->
+              <!-- Topic icon picker -->
               <IconPickerPopover
                 v-if="iconPickerTarget?.kind === 'topic' && iconPickerTarget.id === req.id"
                 title="更换话题图标"
