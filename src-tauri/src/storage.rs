@@ -32,7 +32,7 @@ pub struct LocalStore {
 
 impl LocalStore {
     pub fn open(db_path: &Path) -> Result<Self, String> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("create data dir: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
@@ -65,7 +65,7 @@ impl LocalStore {
                 WHERE bot_id <> '' AND seq_id > 0;
 
             CREATE INDEX IF NOT EXISTS idx_messages_chat_time
-                ON messages (chat_id, created_at ASC, rowid ASC);
+                ON messages (chat_id, created_at ASC);
 
             CREATE TABLE IF NOT EXISTS bot_cursors (
                 bot_id TEXT PRIMARY KEY,
@@ -269,5 +269,110 @@ impl LocalStore {
         )
         .map_err(|e| format!("set_cursor: {e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_and_roundtrip_operations_succeed() {
+        let store = LocalStore::open(Path::new(":memory:")).expect("open in-memory LocalStore");
+
+        assert_eq!(store.get_kv("workbench_v1").unwrap(), None);
+        store.set_kv("workbench_v1", r#"{"ok":true}"#).unwrap();
+        assert_eq!(
+            store.get_kv("workbench_v1").unwrap().as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
+
+        let msg1 = StoredMessage {
+            id: "m1".to_string(),
+            chat_id: "dm:bot_codex".to_string(),
+            bot_id: "bot_codex".to_string(),
+            seq_id: 1,
+            sender_type: "bot".to_string(),
+            sender_name: "Codex".to_string(),
+            text: "hello mayflower".to_string(),
+            payload_json: r#"{"id":"m1"}"#.to_string(),
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+        let msg2 = StoredMessage {
+            id: "m2".to_string(),
+            chat_id: "dm:bot_codex".to_string(),
+            bot_id: "bot_codex".to_string(),
+            seq_id: 2,
+            sender_type: "bot".to_string(),
+            sender_name: "Codex".to_string(),
+            text: "second message".to_string(),
+            payload_json: r#"{"id":"m2"}"#.to_string(),
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+
+        assert!(store.upsert_message(&msg1).unwrap());
+        assert!(!store.upsert_message(&msg1).unwrap(), "duplicate (bot_id, seq_id) should be skipped");
+        assert!(store.upsert_message(&msg2).unwrap());
+
+        let listed = store.list_messages("dm:bot_codex", 50).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "m1");
+        assert_eq!(listed[1].id, "m2");
+
+        let hits = store.search_messages("mayflower", Some("dm:bot_codex"), 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m1");
+
+        assert_eq!(store.get_cursor("bot_codex").unwrap(), 0);
+        store.set_cursor("bot_codex", 5).unwrap();
+        store.set_cursor("bot_codex", 3).unwrap();
+        assert_eq!(store.get_cursor("bot_codex").unwrap(), 5);
+    }
+
+    #[test]
+    fn open_recovers_partially_migrated_v010_database() {
+        let unique = format!(
+            "mayflower_migration_test_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let db_path = std::env::temp_dir().join("mayflower_tests").join(unique);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+
+        // Simulate v0.1.0 database state where migration aborted right before idx_messages_chat_time
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    bot_id TEXT NOT NULL DEFAULT '',
+                    seq_id INTEGER NOT NULL DEFAULT 0,
+                    sender_type TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_bot_seq
+                    ON messages (bot_id, seq_id)
+                    WHERE bot_id <> '' AND seq_id > 0;
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = LocalStore::open(&db_path).expect("recover partially migrated database");
+        store.set_cursor("bot_antigravity", 12).unwrap();
+        assert_eq!(store.get_cursor("bot_antigravity").unwrap(), 12);
     }
 }
