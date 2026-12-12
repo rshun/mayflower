@@ -66,7 +66,9 @@ onBeforeUnmount(() => {
         "
       >
         <div class="mf-breadcrumb">
-          <span class="mf-crumb-muted">{{ store.group.name }}</span>
+          <span class="mf-crumb-muted">
+            {{ store.isPrivate ? (store.activeBot?.name || "Bot") + " · 私聊" : store.group.name }}
+          </span>
           <span class="mf-crumb-sep">/</span>
           <button
             type="button"
@@ -104,7 +106,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="mf-header-right">
-      <template v-if="store.activeTarget?.kind === 'dm' && store.activeBot">
+      <template v-if="store.isPrivate && store.activeBot">
         <button
           type="button"
           class="mf-header-btn"
@@ -125,7 +127,7 @@ onBeforeUnmount(() => {
           📤 导出 JSON
         </button>
 
-        <button type="button" class="mf-header-btn" @click="emit('open-group-modal')">
+        <button v-if="!store.isPrivate" type="button" class="mf-header-btn" @click="emit('open-group-modal')">
           群内 Bot ({{ store.groupBots.length }})
         </button>
       </template>

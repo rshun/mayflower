@@ -18,7 +18,9 @@ export function dmChatId(botId: string): string {
 }
 
 export function requirementChatId(groupId: string, projectId: string, requirementId: string): string {
-  return `grp:${groupId}:proj:${projectId}:req:${requirementId}`;
+  // A private project's groupId is its owner's existing DM namespace.
+  const scope = groupId.startsWith("dm:") ? groupId : `grp:${groupId}`;
+  return `${scope}:proj:${projectId}:req:${requirementId}`;
 }
 
 export function formatBytes(bytes: number): string {

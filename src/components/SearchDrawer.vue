@@ -50,14 +50,16 @@ async function jumpToHit(hit: SearchHit): Promise<void> {
 }
 
 function chatLabel(chatId: string): string {
-  if (chatId.startsWith("dm:")) {
-    const bot = store.bots.find((b) => b.id === chatId.slice(3));
-    return `私聊 · ${bot?.name || chatId}`;
-  }
   const req = store.requirements.find((r) => r.chatId === chatId);
   if (req) {
     const proj = store.projects.find((p) => p.id === req.projectId);
-    return `${proj?.name || "项目"} / ${req.title}`;
+    const owner = store.bots.find((b) => `dm:${b.id}` === req.groupId);
+    const prefix = owner ? `${owner.name} 私聊 / ` : "";
+    return `${prefix}${proj?.name || "项目"} / ${req.title}`;
+  }
+  if (chatId.startsWith("dm:")) {
+    const bot = store.bots.find((b) => b.id === chatId.slice(3));
+    return `私聊 · ${bot?.name || chatId}`;
   }
   return chatId;
 }

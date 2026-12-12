@@ -37,11 +37,19 @@ const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
 
 const visibleProjects = computed(() =>
-  store.projects.filter((p) => (showArchivedProjects.value ? true : !p.archived)),
+  store.scopedProjects.filter((p) => (showArchivedProjects.value ? true : !p.archived)),
 );
 
 function reqsForProject(projectId: string): RequirementItem[] {
   return store.requirements.filter((r) => r.projectId === projectId);
+}
+
+function privateUnread(botId: string): number {
+  const scope = dmChatId(botId);
+  return store.requirements.reduce(
+    (sum, r) => sum + (r.groupId === scope ? store.unreadByChat[r.chatId] || 0 : 0),
+    store.unreadByChat[scope] || 0,
+  );
 }
 
 function handleProjectHeaderClick(projectId: string): void {
@@ -284,7 +292,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           :key="bot.id"
           class="mf-bot-row"
           :class="{
-            active: store.activeTarget?.kind === 'dm' && store.activeTarget.botId === bot.id,
+            active: store.activeBot?.id === bot.id,
           }"
           @click="store.selectDM(bot.id)"
         >
@@ -298,8 +306,8 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </div>
             <div class="mf-bot-sub">{{ botStatusLabel(bot.id) }}</div>
           </div>
-          <span v-if="store.unreadByChat[dmChatId(bot.id)]" class="mf-unread-pill">
-            {{ store.unreadByChat[dmChatId(bot.id)] }}
+          <span v-if="privateUnread(bot.id)" class="mf-unread-pill">
+            {{ privateUnread(bot.id) }}
           </span>
           <div class="mf-bot-row-actions" @click.stop>
             <button
@@ -338,10 +346,26 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
     </div>
 
-    <!-- Section 2: Default Group -> Work Projects -> Topics -->
+    <!-- The same project tree serves the selected Bot and the default group. -->
     <div class="mf-section mf-section-grow">
-      <div class="mf-section-header">
+      <div v-if="store.isPrivate" class="mf-section-header">
         <span class="mf-group-title">
+          <span class="mf-group-name">{{ store.activeBot?.name }} · 私聊项目</span>
+        </span>
+        <button type="button" class="mf-mini-btn" @click="store.selectProjectHome(store.group.id)">
+          切回群聊
+        </button>
+      </div>
+      <div class="mf-section-header">
+        <button
+          v-if="store.isPrivate && store.activeBot"
+          type="button"
+          class="mf-mode-chip clickable"
+          @click="store.selectDM(store.activeBot.id)"
+        >
+          普通私聊
+        </button>
+        <span v-else class="mf-group-title">
           <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
           <button
             type="button"
@@ -373,6 +397,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
 
       <div class="mf-tree">
+        <p v-if="store.isPrivate && !visibleProjects.length" class="mf-muted">
+          点击「+ 项目」新建私聊项目，每个话题只发给当前 Bot。
+        </p>
         <div v-for="proj in visibleProjects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
