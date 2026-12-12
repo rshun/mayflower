@@ -1,5 +1,6 @@
 mod discovery;
 mod storage;
+mod updater;
 
 use chrono::Utc;
 use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 use storage::{LocalStore, SearchHit, StoredMessage};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
+use updater::AppUpdateCheckInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectWriteLock {
@@ -257,6 +259,42 @@ fn discover_local_ai_projects(
     discovery::discover_local_ai_projects(extra_scan_dir.as_deref())
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::current_app_version()
+}
+
+#[tauri::command]
+async fn check_app_update() -> Result<AppUpdateCheckInfo, String> {
+    tauri::async_runtime::spawn_blocking(updater::check_latest_update_sync)
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_url: String,
+    asset_name: String,
+    expected_size: Option<u64>,
+    expected_sha256: Option<String>,
+) -> Result<(), String> {
+    let cache_dir = state.cache_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_verify_and_install_sync(
+            app,
+            cache_dir,
+            download_url,
+            asset_name,
+            expected_size,
+            expected_sha256,
+        )
+    })
+    .await
+    .map_err(|e| format!("执行更新任务异常: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -301,7 +339,10 @@ pub fn run() {
             read_local_bot_log,
             delete_chat_messages,
             delete_messages_by_ids,
-            discover_local_ai_projects
+            discover_local_ai_projects,
+            get_app_version,
+            check_app_update,
+            download_and_install_app_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

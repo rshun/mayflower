@@ -3,6 +3,8 @@ import { computed, reactive, ref } from "vue";
 import type {
   ActiveChatTarget,
   ActiveProgress,
+  AppUpdateCheckInfo,
+  AppUpdateProgressPayload,
   AttachmentMeta,
   BotConfig,
   BotMetaResponse,
@@ -37,17 +39,22 @@ import {
 } from "@/utils/id";
 import {
   acquireProjectWriteLock,
+  checkAppUpdateNative,
   deletePersistedMessagesByIds,
   deletePersistedMessagesForChat,
   discoverLocalAiProjects,
   discoverLocalBots,
+  downloadAndInstallAppUpdateNative,
+  ensureNativeNotificationPermission,
   exportJsonDocument,
+  getAppVersionNative,
   getBotCursor,
   getProjectWriteLocks,
   isTauriRuntime,
   loadMessagesForChat,
   loadWorkbenchState,
   openAttachmentNative,
+  openExternalUrlNative,
   openProjectFileNative,
   persistMessage,
   readLocalBotLog,
@@ -133,6 +140,7 @@ function createInitialState(): PersistedWorkbenchState {
   return {
     themeMode: "system",
     colorPalette: "ocean",
+    desktopNotifications: false,
     bots: [
       {
         id: codexId,
@@ -203,6 +211,7 @@ function createInitialState(): PersistedWorkbenchState {
 export const useWorkbenchStore = defineStore("workbench", () => {
   const themeMode = ref<ThemeMode>("system");
   const colorPalette = ref<ColorPalette>("ocean");
+  const desktopNotifications = ref<boolean>(false);
   const systemPrefersDark = ref<boolean>(
     typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -235,12 +244,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
+  const appVersion = ref<string>("0.3.2");
+  const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
+  const checkingAppUpdate = ref<boolean>(false);
+  const appUpdateModalOpen = ref<boolean>(false);
+  const installingAppUpdate = ref<boolean>(false);
+  const appUpdateProgress = ref<AppUpdateProgressPayload | null>(null);
+  const appUpdateError = ref<string | null>(null);
+
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
   const staleSessionHealAt = new Map<string, number>();
   const connections = new Map<string, BotConnection>();
   let initialized = false;
   let toastTimer: number | null = null;
+  let lastDesktopNotifyAt = 0;
 
   function showToast(msg: string, durationMs = 3200): void {
     toastMessage.value = msg;
@@ -276,6 +294,33 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     colorPalette.value = palette;
     applyThemeToDom();
     await saveState();
+  }
+
+  async function setDesktopNotifications(enabled: boolean): Promise<void> {
+    if (enabled) {
+      const granted = await ensureNativeNotificationPermission();
+      if (!granted) {
+        desktopNotifications.value = false;
+        await saveState();
+        showToast("系统通知权限未开启，请在系统设置中允许 Mayflower 发送通知");
+        return;
+      }
+      desktopNotifications.value = true;
+      await saveState();
+      showToast("🔔 已开启系统消息推送");
+      void sendNativeNotification(
+        "Mayflower 消息推送已开启",
+        "当窗口处于后台或收到其他会话回复时，将通过系统通知提醒你。",
+      );
+      return;
+    }
+    desktopNotifications.value = false;
+    await saveState();
+    showToast("🔕 已关闭系统消息推送");
+  }
+
+  async function toggleDesktopNotifications(): Promise<void> {
+    await setDesktopNotifications(!desktopNotifications.value);
   }
 
   const activeChatId = computed(() => activeTarget.value?.chatId || "");
@@ -338,6 +383,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const snapshot: PersistedWorkbenchState = {
       themeMode: themeMode.value,
       colorPalette: colorPalette.value,
+      desktopNotifications: desktopNotifications.value,
       bots: bots.value,
       group: group.value,
       projects: projects.value,
@@ -384,6 +430,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       colorPalette.value = "ocean";
     }
+    desktopNotifications.value = loaded.desktopNotifications === true;
     applyThemeToDom();
 
     bots.value = loaded.bots;
@@ -425,14 +472,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     // Wake-from-sleep & network recovery catch-up hooks
+    const clearActiveUnreadIfVisible = () => {
+      const cid = activeChatId.value;
+      if (cid && unreadByChat[cid]) {
+        unreadByChat[cid] = 0;
+        void saveState();
+      }
+    };
     window.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
+        clearActiveUnreadIfVisible();
         void syncAllConnections();
       }
+    });
+    window.addEventListener("focus", () => {
+      clearActiveUnreadIfVisible();
     });
     window.addEventListener("online", () => {
       void syncAllConnections();
     });
+
+    // Resolve runtime app version & schedule silent startup + periodic update checks
+    void getAppVersionNative("0.3.2").then((ver) => {
+      if (ver) appVersion.value = ver;
+    });
+    window.setTimeout(() => {
+      void checkAppUpdate({ silent: true });
+    }, 2500);
+    window.setInterval(
+      () => {
+        void checkAppUpdate({ silent: true });
+      },
+      6 * 60 * 60 * 1000,
+    );
   }
 
   function ensureBotConnection(bot: BotConfig): BotConnection {
@@ -921,22 +993,40 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   function notifyIfInactive(chatId: string, senderName: string, body: string): void {
-    const isCurrentVisible = activeChatId.value === chatId && document.visibilityState === "visible";
+    const isDocumentVisible =
+      typeof document !== "undefined" && document.visibilityState === "visible";
+    const isCurrentVisible = activeChatId.value === chatId && isDocumentVisible;
     if (!isCurrentVisible) {
       unreadByChat[chatId] = (unreadByChat[chatId] || 0) + 1;
       void saveState();
-
-      let scopeLabel = senderName;
-      const req = requirements.value.find((r) => r.chatId === chatId);
-      if (req) {
-        const proj = projects.value.find((p) => p.id === req.projectId);
-        scopeLabel = `${group.value.name} / ${proj?.name || "项目"} / ${req.title} · ${senderName}`;
-      }
-      const preview = body.replace(/\s+/g, " ").slice(0, 120);
-      void sendNativeNotification(scopeLabel, preview, () => {
-        void navigateToChatId(chatId);
-      });
     }
+
+    if (!desktopNotifications.value) {
+      return;
+    }
+
+    const isWindowFocused =
+      isDocumentVisible && (typeof document.hasFocus !== "function" || document.hasFocus());
+    if (isCurrentVisible && isWindowFocused) {
+      return;
+    }
+
+    const now = Date.now();
+    if (now - lastDesktopNotifyAt < 1200) {
+      return;
+    }
+    lastDesktopNotifyAt = now;
+
+    let scopeLabel = `💬 ${senderName}`;
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    if (req) {
+      const proj = projects.value.find((p) => p.id === req.projectId);
+      scopeLabel = `${proj?.name || "工作项目"} / ${req.title} · ${senderName}`;
+    }
+    const preview = (body || "").replace(/\s+/g, " ").trim().slice(0, 120) || "收到一条新回复";
+    void sendNativeNotification(scopeLabel, preview, () => {
+      void navigateToChatId(chatId);
+    });
   }
 
   async function maybeReleaseProjectLock(chatId: string): Promise<void> {
@@ -1851,9 +1941,109 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
+  async function checkAppUpdate(opts?: { silent?: boolean }): Promise<AppUpdateCheckInfo | null> {
+    if (checkingAppUpdate.value || installingAppUpdate.value) {
+      return appUpdateInfo.value;
+    }
+    const silent = opts?.silent ?? false;
+    checkingAppUpdate.value = true;
+    if (!silent) {
+      appUpdateError.value = null;
+    }
+    try {
+      const info = await checkAppUpdateNative(appVersion.value);
+      if (info.current_version) {
+        appVersion.value = info.current_version;
+      }
+      const previouslyNotifiedVer = appUpdateInfo.value?.update_available
+        ? appUpdateInfo.value.latest_version
+        : null;
+      appUpdateInfo.value = info;
+
+      if (info.update_available) {
+        if (!silent) {
+          appUpdateModalOpen.value = true;
+        } else if (previouslyNotifiedVer !== info.latest_version) {
+          showToast(
+            `✨ 发现新版本 Mayflower v${info.latest_version}，点击左上角「⬆ 有更新」即可自动升级`,
+            4800,
+          );
+        }
+      } else if (!silent) {
+        showToast(`当前已是最新版本 v${appVersion.value}`);
+      }
+      return info;
+    } catch (err) {
+      if (!silent) {
+        showToast(err instanceof Error ? `检查更新失败：${err.message}` : "检查更新失败");
+      }
+      return null;
+    } finally {
+      checkingAppUpdate.value = false;
+    }
+  }
+
+  function openAppUpdateModal(): void {
+    appUpdateError.value = null;
+    appUpdateModalOpen.value = true;
+  }
+
+  function closeAppUpdateModal(): void {
+    if (installingAppUpdate.value) return;
+    appUpdateModalOpen.value = false;
+  }
+
+  async function openAppReleasePage(): Promise<void> {
+    const url =
+      appUpdateInfo.value?.release_url || "https://github.com/rshun/mayflower/releases/latest";
+    try {
+      await openExternalUrlNative(url);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "打开 GitHub 发布页面失败");
+    }
+  }
+
+  async function startAppAutoUpdate(): Promise<void> {
+    const info = appUpdateInfo.value;
+    if (!info || !info.update_available || installingAppUpdate.value) return;
+
+    if (!info.can_auto_install || !info.download_url || !info.asset_name) {
+      await openAppReleasePage();
+      return;
+    }
+
+    installingAppUpdate.value = true;
+    appUpdateError.value = null;
+    appUpdateProgress.value = {
+      phase: "downloading",
+      downloaded_bytes: 0,
+      total_bytes: info.asset_size || 0,
+      percent: 1,
+      message: "正在连接 GitHub 下载新版本安装包…",
+    };
+
+    try {
+      await downloadAndInstallAppUpdateNative(
+        {
+          downloadUrl: info.download_url,
+          assetName: info.asset_name,
+          expectedSize: info.asset_size ?? null,
+          expectedSha256: info.sha256 ?? null,
+        },
+        (progress) => {
+          appUpdateProgress.value = progress;
+        },
+      );
+    } catch (err) {
+      appUpdateError.value = err instanceof Error ? err.message : "自动下载或安装更新失败";
+      installingAppUpdate.value = false;
+    }
+  }
+
   return {
     themeMode,
     colorPalette,
+    desktopNotifications,
     resolvedTheme,
     bots,
     botRuntime,
@@ -1879,10 +2069,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toastMessage,
     isSelectingMessages,
     selectedMessageIds,
+    appVersion,
+    appUpdateInfo,
+    checkingAppUpdate,
+    appUpdateModalOpen,
+    installingAppUpdate,
+    appUpdateProgress,
+    appUpdateError,
     pendingButtonKeys,
     bootstrap,
     setThemeMode,
     setColorPalette,
+    setDesktopNotifications,
+    toggleDesktopNotifications,
     syncAllConnections,
     selectDM,
     selectRequirement,
@@ -1924,6 +2123,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteRequirement,
     getAttachmentPreviewUrl,
     openAttachmentOrProjectFile,
+    checkAppUpdate,
+    openAppUpdateModal,
+    closeAppUpdateModal,
+    openAppReleasePage,
+    startAppAutoUpdate,
     showToast,
   };
 });

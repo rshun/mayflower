@@ -223,6 +223,20 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
+      <button
+        type="button"
+        class="mf-header-btn"
+        :class="{ active: store.desktopNotifications }"
+        :title="
+          store.desktopNotifications
+            ? 'Windows 消息推送已开启：后台或非当前会话收到新回复时推送系统通知（点击关闭）'
+            : 'Windows 消息推送默认关闭（点击开启后台新回复系统通知）'
+        "
+        @click="store.toggleDesktopNotifications()"
+      >
+        {{ store.desktopNotifications ? "🔔 推送开" : "🔕 推送关" }}
+      </button>
+
       <button type="button" class="mf-header-btn" title="搜索本地历史消息" @click="emit('toggle-search')">
         🔍 搜索
       </button>

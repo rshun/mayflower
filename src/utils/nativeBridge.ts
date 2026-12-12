@@ -1,4 +1,6 @@
 import type {
+  AppUpdateCheckInfo,
+  AppUpdateProgressPayload,
   ChatMessage,
   DiscoveredAiProject,
   DiscoveredLocalBot,
@@ -344,11 +346,145 @@ export async function discoverLocalAiProjects(
   });
 }
 
+function compareSemverBrowserFallback(current: string, latest: string): boolean {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^[vV]/, "")
+      .split("+")[0]
+      .split("-")[0]
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const c = parse(current);
+  const l = parse(latest);
+  const len = Math.max(c.length, l.length);
+  for (let i = 0; i < len; i += 1) {
+    const cv = c[i] || 0;
+    const lv = l[i] || 0;
+    if (lv > cv) return true;
+    if (lv < cv) return false;
+  }
+  return false;
+}
+
+export async function getAppVersionNative(fallback = "0.3.2"): Promise<string> {
+  if (isTauriRuntime()) {
+    try {
+      const ver = await tauriInvoke<string>("get_app_version");
+      if (ver && ver.trim()) return ver.trim();
+    } catch {
+      // Fall back to static version string
+    }
+  }
+  return fallback;
+}
+
+export async function checkAppUpdateNative(currentFallback = "0.3.2"): Promise<AppUpdateCheckInfo> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
+  }
+  const resp = await fetch("https://api.github.com/repos/rshun/mayflower/releases/latest", {
+    headers: { Accept: "application/vnd.github+json" },
+  });
+  if (!resp.ok) {
+    throw new Error(`请求 GitHub Releases 失败 (HTTP ${resp.status})`);
+  }
+  const data = (await resp.json()) as {
+    tag_name?: string;
+    name?: string;
+    body?: string;
+    html_url?: string;
+    published_at?: string;
+    draft?: boolean;
+    prerelease?: boolean;
+  };
+  const latest = (data.tag_name || "").trim().replace(/^[vV]/, "") || currentFallback;
+  const hasUpdate =
+    !data.draft && !data.prerelease && compareSemverBrowserFallback(currentFallback, latest);
+  return {
+    current_version: currentFallback,
+    latest_version: latest,
+    tag_name: data.tag_name || `v${latest}`,
+    release_name: data.name || `Mayflower v${latest}`,
+    release_notes: data.body || "",
+    release_url: data.html_url || "https://github.com/rshun/mayflower/releases/latest",
+    published_at: data.published_at || "",
+    update_available: hasUpdate,
+    asset_name: null,
+    download_url: null,
+    asset_size: null,
+    sha256: null,
+    can_auto_install: false,
+  };
+}
+
+export async function downloadAndInstallAppUpdateNative(
+  params: {
+    downloadUrl: string;
+    assetName: string;
+    expectedSize?: number | null;
+    expectedSha256?: string | null;
+  },
+  onProgress?: (payload: AppUpdateProgressPayload) => void,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持自动覆盖安装，请在 Tauri 桌面端中使用。");
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<AppUpdateProgressPayload>("app-update-progress", (ev) => {
+    onProgress?.(ev.payload);
+  });
+  try {
+    await tauriInvoke<void>("download_and_install_app_update", {
+      downloadUrl: params.downloadUrl,
+      assetName: params.assetName,
+      expectedSize: params.expectedSize ?? null,
+      expectedSha256: params.expectedSha256 ?? null,
+    });
+  } finally {
+    unlisten();
+  }
+}
+
+export async function openExternalUrlNative(url: string): Promise<void> {
+  const clean = (url || "").trim();
+  if (!clean) return;
+  if (isTauriRuntime()) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(clean);
+    return;
+  }
+  window.open(clean, "_blank", "noopener,noreferrer");
+}
+
+export async function ensureNativeNotificationPermission(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      const mod = await import("@tauri-apps/plugin-notification");
+      let granted = await mod.isPermissionGranted();
+      if (!granted) {
+        const perm = await mod.requestPermission();
+        granted = perm === "granted";
+      }
+      return granted;
+    } catch {
+      // Fall through to Web Notification API when plugin is unavailable
+    }
+  }
+  if (typeof Notification !== "undefined") {
+    if (Notification.permission === "default") {
+      await Notification.requestPermission();
+    }
+    return Notification.permission === "granted";
+  }
+  return false;
+}
+
 export async function sendNativeNotification(
   title: string,
   body: string,
   onClick?: () => void,
-): Promise<void> {
+): Promise<boolean> {
   if (isTauriRuntime()) {
     try {
       const mod = await import("@tauri-apps/plugin-notification");
@@ -359,8 +495,9 @@ export async function sendNativeNotification(
       }
       if (granted) {
         mod.sendNotification({ title, body });
+        return true;
       }
-      return;
+      return false;
     } catch {
       // Fall through to Web Notification API when plugin is unavailable
     }
@@ -375,6 +512,8 @@ export async function sendNativeNotification(
         window.focus();
         onClick?.();
       };
+      return true;
     }
   }
+  return false;
 }

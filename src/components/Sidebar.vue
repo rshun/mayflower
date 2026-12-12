@@ -222,7 +222,28 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </svg>
         </span>
         <span>Mayflower</span>
-        <span class="mf-badge-v1">V0.3.1</span>
+        <button
+          type="button"
+          class="mf-badge-v1 clickable"
+          :disabled="store.checkingAppUpdate"
+          :title="
+            store.checkingAppUpdate
+              ? '正在检查新版本…'
+              : `当前版本 v${store.appVersion}（点击检查更新）`
+          "
+          @click="store.checkAppUpdate({ silent: false })"
+        >
+          {{ store.checkingAppUpdate ? "检查中…" : `V${store.appVersion}` }}
+        </button>
+        <button
+          v-if="store.appUpdateInfo?.update_available"
+          type="button"
+          class="mf-update-pill"
+          :title="`发现新版本 v${store.appUpdateInfo.latest_version}，点击查看详情并一键自动更新`"
+          @click="store.openAppUpdateModal()"
+        >
+          ⬆ 有更新
+        </button>
       </div>
       <button
         type="button"
