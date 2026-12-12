@@ -43,6 +43,30 @@ export interface DiscoveredLocalBot {
 
 export type BotUpgradeTarget = "all" | "bot" | "cli";
 
+export interface AppUpdateCheckInfo {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  update_available: boolean;
+  asset_name?: string | null;
+  download_url?: string | null;
+  asset_size?: number | null;
+  sha256?: string | null;
+  can_auto_install: boolean;
+}
+
+export interface AppUpdateProgressPayload {
+  phase: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface LifecycleActionResponse {
   ok: boolean;
   status: string;
@@ -219,6 +243,7 @@ export interface DiscoveredAiProject {
 export interface PersistedWorkbenchState {
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
+  desktopNotifications?: boolean;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];
