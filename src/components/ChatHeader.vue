@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ColorPalette, GroupMode, ProjectItem, ThemeMode } from "@/types/workbench";
+import type { ColorPalette, ProjectItem, ThemeMode } from "@/types/workbench";
 import { THEME_PALETTES } from "@/utils/icons";
 
 const emit = defineEmits<{
@@ -17,12 +18,6 @@ const paletteWrapRef = ref<HTMLElement | null>(null);
 const activePaletteMeta = computed(
   () => THEME_PALETTES.find((p) => p.id === store.colorPalette) || THEME_PALETTES[0],
 );
-
-async function switchMode(mode: GroupMode): Promise<void> {
-  if (store.group.mode === mode) return;
-  await store.updateGroupSettings({ mode });
-  store.showToast(mode === "roundtable" ? "已切换为智能圆桌协同模式" : "已切换为仅 @点名触发模式");
-}
 
 async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
@@ -59,7 +54,7 @@ onBeforeUnmount(() => {
         <div class="mf-breadcrumb">
           <span class="mf-crumb-muted">私聊</span>
           <span class="mf-crumb-sep">/</span>
-          <span class="mf-crumb-main">{{ store.activeBot.avatar }} {{ store.activeBot.name }}</span>
+          <span class="mf-crumb-main"><BotAvatar :bot-id="store.activeBot.id" /> {{ store.activeBot.name }}</span>
           <span class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
         <div class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
@@ -129,23 +124,6 @@ onBeforeUnmount(() => {
         >
           📤 导出 JSON
         </button>
-
-        <div class="mf-mode-switch" title="切换群聊协同模式">
-          <button
-            type="button"
-            :class="{ active: store.group.mode === 'roundtable' }"
-            @click="switchMode('roundtable')"
-          >
-            圆桌
-          </button>
-          <button
-            type="button"
-            :class="{ active: store.group.mode === 'mention' }"
-            @click="switchMode('mention')"
-          >
-            @点名
-          </button>
-        </div>
 
         <button type="button" class="mf-header-btn" @click="emit('open-group-modal')">
           群内 Bot ({{ store.groupBots.length }})

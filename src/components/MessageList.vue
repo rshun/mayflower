@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ChatMessage } from "@/types/workbench";
 import { copyCodeFromButton, renderMarkdown } from "@/utils/markdown";
@@ -308,7 +309,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="mf-empty-title">五月花工作台 · 准备就绪</div>
       <div class="mf-empty-sub">
-        输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，群聊支持 <code>@点名</code> 与多 Bot 智能圆桌接力。
+        输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，在群聊中用 <code>@点名</code> 指定回复的 Bot。
       </div>
     </div>
 
@@ -340,13 +341,13 @@ onBeforeUnmount(() => {
         <span v-if="selectedSet.has(msg.id)">✓</span>
       </button>
 
-      <div
+      <BotAvatar
         v-if="msg.senderType === 'bot'"
         class="mf-msg-avatar"
-        :style="{ backgroundColor: msg.senderColor || '#4f8cff' }"
-      >
-        {{ msg.senderAvatar || "🤖" }}
-      </div>
+        :bot-id="msg.botId"
+        :fallback="msg.senderAvatar"
+        :color="msg.senderColor"
+      />
 
       <div class="mf-bubble">
         <div class="mf-bubble-meta">

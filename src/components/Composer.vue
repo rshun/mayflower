@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import { formatBytes } from "@/utils/id";
 
@@ -36,18 +37,10 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     desc: "清空当前会话上下文（长期记忆继续保留）",
   },
   {
-    name: "discuss",
-    args: "<讨论议题>",
-    icon: "🗣️",
-    desc: "在群组话题中发起多 Bot 全员圆桌讨论",
-    groupOnly: true,
-    needsArg: true,
-  },
-  {
     name: "group",
-    args: "[on | off | mode]",
+    args: "[on | off]",
     icon: "👥",
-    desc: "查看或管理多 Agent 群组互聊与轮数上限",
+    desc: "查看群组状态或开启、暂停群聊",
     groupOnly: true,
   },
   {
@@ -302,19 +295,6 @@ function startAtMentionFromMenu(): void {
   });
 }
 
-function startDiscussFromMenu(): void {
-  plusMenuOpen.value = false;
-  inputText.value = "/discuss ";
-  slashDismissed.value = true;
-  void nextTick(() => {
-    const el = textareaRef.value;
-    if (el) {
-      el.focus();
-      el.setSelectionRange(inputText.value.length, inputText.value.length);
-    }
-  });
-}
-
 function clearDraft(): void {
   plusMenuOpen.value = false;
   inputText.value = "";
@@ -553,15 +533,7 @@ onBeforeUnmount(() => {
         <span class="mf-plus-icon">@</span>
         <div>
           <div class="mf-plus-label">@点名群内 Bot</div>
-          <div class="mf-plus-hint">指定某个 Bot 响应或接力</div>
-        </div>
-      </button>
-
-      <button v-if="isGroupChat" type="button" class="mf-plus-item" @click="startDiscussFromMenu">
-        <span class="mf-plus-icon">🗣️</span>
-        <div>
-          <div class="mf-plus-label">发起圆桌讨论</div>
-          <div class="mf-plus-hint">填入 /discuss 议题指令</div>
+          <div class="mf-plus-hint">指定回复的 Bot</div>
         </div>
       </button>
 
@@ -628,7 +600,7 @@ onBeforeUnmount(() => {
         @mouseenter="selectedMentionIndex = idx"
         @mousedown.prevent="insertMention(b.id)"
       >
-        <span>{{ b.avatar }} {{ b.name }}</span>
+        <span><BotAvatar :bot-id="b.id" /> {{ b.name }}</span>
         <span class="mf-mention-handle">@{{ store.botRuntime[b.id]?.botHandle || b.name.toLowerCase() }}</span>
       </button>
     </div>

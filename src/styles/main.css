@@ -630,6 +630,23 @@ select {
   box-shadow: var(--shadow-card), 0 0 0 2px var(--accent-soft);
 }
 
+.mf-bot-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.45em;
+  height: 1.45em;
+  border-radius: 28%;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.mf-bot-avatar img {
+  width: 76%;
+  height: 76%;
+  object-fit: contain;
+}
+
 .mf-avatar {
   position: relative;
   width: 35px;
@@ -898,13 +915,23 @@ select {
 
 .mf-icon-cat-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(54px, 1fr));
   gap: 3px;
   margin-bottom: 6px;
   background: var(--bg-input);
   padding: 2px;
   border-radius: 8px;
   border: 1px solid var(--border);
+}
+
+.mf-modal .mf-icon-cat-tabs {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+@media (max-width: 440px) {
+  .mf-modal .mf-icon-cat-tabs {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .mf-icon-cat-tab {
@@ -1195,7 +1222,6 @@ select {
 }
 
 /* Segmented 3D Pill Controls (Group Mode & Light/Dark/System Theme Switcher) */
-.mf-mode-switch,
 .mf-theme-switch {
   display: inline-flex;
   align-items: center;
@@ -1207,7 +1233,6 @@ select {
   gap: 2px;
 }
 
-.mf-mode-switch button,
 .mf-theme-switch button {
   border: none;
   background: transparent;
@@ -1220,15 +1245,8 @@ select {
   transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.mf-mode-switch button:hover,
 .mf-theme-switch button:hover {
   color: var(--text-primary);
-}
-
-.mf-mode-switch button.active {
-  background: var(--accent-grad);
-  color: #fff;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.3) inset, 0 2px 5px var(--accent-soft-strong);
 }
 
 .mf-theme-switch button.active {

@@ -1,4 +1,4 @@
-export type GroupMode = "roundtable" | "mention";
+export type GroupMode = "mention";
 export type RequirementStatus = "active" | "done" | "archived";
 export type ConnectionStatus = "offline" | "connecting" | "online" | "error";
 export type CancelPhase = "idle" | "cancelling" | "cancelled";
