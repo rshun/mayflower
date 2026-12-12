@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ProjectItem } from "@/types/workbench";
 import { pickLocalDirectory } from "@/utils/nativeBridge";
-import { ICON_CATEGORIES } from "@/utils/icons";
+import { ICON_CATEGORIES, projectIcon } from "@/utils/icons";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -11,6 +11,7 @@ const emit = defineEmits<{ (e: "close"): void }>();
 const store = useWorkbenchStore();
 
 const name = ref("");
+const nameInput = ref<HTMLInputElement | null>(null);
 const icon = ref("📁");
 const activeIconCat = ref("dev");
 const workDir = ref("");
@@ -28,10 +29,9 @@ watch(
   () => [props.open, props.editingProject],
   () => {
     confirmingDelete.value = false;
-    activeIconCat.value = "dev";
     if (props.editingProject) {
       name.value = props.editingProject.name;
-      icon.value = props.editingProject.icon || "📁";
+      icon.value = projectIcon(props.editingProject.icon);
       workDir.value = props.editingProject.workDir;
       background.value = props.editingProject.background;
       writeDirsText.value = props.editingProject.writeDirs.join("\n");
@@ -44,6 +44,8 @@ watch(
       writeDirsText.value = "";
       archived.value = false;
     }
+    activeIconCat.value = ICON_CATEGORIES.find((cat) => cat.icons.includes(icon.value))?.id ?? "dev";
+    if (props.open) nextTick(() => nameInput.value?.focus());
   },
   { immediate: true },
 );
@@ -95,6 +97,10 @@ async function handleDeleteProject(): Promise<void> {
 }
 
 async function handleSave(): Promise<void> {
+  if (icon.value.trim() && projectIcon(icon.value) !== icon.value.trim()) {
+    store.showToast("项目图标只能填写一个字符或 Emoji");
+    return;
+  }
   if (!name.value.trim()) {
     store.showToast("请输入项目名称");
     return;
@@ -127,16 +133,24 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-body">
         <div class="mf-field">
-          <label>项目图标与名称</label>
+          <label for="project-name">项目图标与名称</label>
           <div class="mf-project-title-row">
             <input
               v-model="icon"
               type="text"
-              maxlength="4"
+              aria-label="项目图标"
+              @focus="($event.target as HTMLInputElement).select()"
               class="mf-input mf-project-icon-input"
               title="输入任意 Emoji 或从下方分类选择"
             />
-            <input v-model="name" type="text" class="mf-input" placeholder="例如 mayflower-app" />
+            <input
+              id="project-name"
+              v-model="name"
+              type="text"
+              class="mf-input"
+              placeholder="项目名称，例如 mayflower-app"
+              ref="nameInput"
+            />
           </div>
 
           <div class="mf-icon-cat-tabs" style="margin-top: 4px; margin-bottom: 2px">

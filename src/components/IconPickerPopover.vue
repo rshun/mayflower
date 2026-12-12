@@ -7,6 +7,7 @@ const props = withDefaults(
     title: string;
     selected: string;
     defaultCategory?: string;
+    singleIcon?: boolean;
   }>(),
   {
     defaultCategory: "dev",
@@ -18,7 +19,9 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const activeCatId = ref(props.defaultCategory);
+const activeCatId = ref(
+  ICON_CATEGORIES.find((cat) => cat.icons.includes(props.selected))?.id ?? props.defaultCategory,
+);
 const customIcon = ref("");
 
 const currentIcons = computed(() => {
@@ -71,7 +74,7 @@ function applyCustom(): void {
       <input
         v-model="customIcon"
         type="text"
-        maxlength="4"
+        :maxlength="singleIcon ? undefined : 4"
         class="mf-icon-custom-input"
         placeholder="或输入任意 Emoji…"
         @keydown.enter.prevent="applyCustom"

@@ -244,7 +244,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.2");
+  const appVersion = ref<string>("0.3.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const checkingAppUpdate = ref<boolean>(false);
   const appUpdateModalOpen = ref<boolean>(false);
@@ -493,7 +493,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.2").then((ver) => {
+    void getAppVersionNative("0.3.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {

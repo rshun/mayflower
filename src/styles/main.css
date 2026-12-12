@@ -746,6 +746,9 @@ select {
 }
 
 .mf-item-icon-btn {
+  white-space: nowrap;
+  overflow: hidden;
+  line-height: 1;
   width: 24px;
   height: 24px;
   border-radius: 7px;
@@ -2588,16 +2591,19 @@ select {
 }
 
 .mf-project-title-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
   gap: 8px;
-  align-items: center;
 }
 
-.mf-project-icon-input {
-  width: 56px;
+.mf-project-title-row .mf-input {
+  min-width: 0;
+}
+
+.mf-project-title-row .mf-project-icon-input {
+  padding-inline: 4px;
   text-align: center;
   font-size: 17px;
-  flex-shrink: 0;
 }
 
 .mf-modal-icon-strip {
