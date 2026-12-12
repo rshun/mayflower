@@ -2,9 +2,13 @@ import type {
   AttachmentMeta,
   BotConfig,
   BotMetaResponse,
+  BotUpgradeCheckInfo,
+  BotUpgradeRunInfo,
+  BotUpgradeTarget,
   ConnectionStatus,
   DesktopEventEnvelope,
   GroupMode,
+  LifecycleActionResponse,
   ProjectFileRef,
 } from "@/types/workbench";
 
@@ -71,6 +75,71 @@ export async function probeBotMeta(
   }
   const meta = (await resp.json()) as BotMetaResponse;
   return { meta, latencyMs: Math.round(performance.now() - started) };
+}
+
+export async function shutdownBot(
+  bot: Pick<BotConfig, "host" | "port" | "token">,
+): Promise<LifecycleActionResponse> {
+  const resp = await fetch(`${buildBotBaseUrl(bot)}/api/v1/lifecycle/shutdown`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bot.token}` },
+  });
+  if (!resp.ok) {
+    const err = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `停机请求失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as LifecycleActionResponse;
+}
+
+export async function restartBot(
+  bot: Pick<BotConfig, "host" | "port" | "token">,
+): Promise<LifecycleActionResponse> {
+  const resp = await fetch(`${buildBotBaseUrl(bot)}/api/v1/lifecycle/restart`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${bot.token}` },
+  });
+  if (!resp.ok) {
+    const err = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `重启请求失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as LifecycleActionResponse;
+}
+
+export async function checkBotUpgrade(
+  bot: Pick<BotConfig, "host" | "port" | "token">,
+): Promise<BotUpgradeCheckInfo> {
+  const resp = await fetch(`${buildBotBaseUrl(bot)}/api/v1/upgrade/check`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${bot.token}` },
+  });
+  if (!resp.ok) {
+    const err = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `检查更新失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as BotUpgradeCheckInfo;
+}
+
+export async function runBotUpgrade(
+  bot: Pick<BotConfig, "host" | "port" | "token">,
+  target: BotUpgradeTarget = "all",
+  expectedTag = "",
+): Promise<BotUpgradeRunInfo> {
+  const resp = await fetch(`${buildBotBaseUrl(bot)}/api/v1/upgrade/run`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${bot.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      target,
+      expected_tag: expectedTag,
+    }),
+  });
+  if (!resp.ok) {
+    const err = (await resp.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `执行在线升级失败 (HTTP ${resp.status})`);
+  }
+  return (await resp.json()) as BotUpgradeRunInfo;
 }
 
 export class BotConnection {

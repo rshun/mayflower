@@ -1,0 +1,92 @@
+import type { ColorPalette } from "@/types/workbench";
+
+export interface IconCategory {
+  id: string;
+  label: string;
+  icons: string[];
+}
+
+export const ICON_CATEGORIES: IconCategory[] = [
+  {
+    id: "dev",
+    label: "研发",
+    icons: [
+      "📁", "📂", "🧭", "🚀", "⛵", "💻",
+      "🖥️", "⌨️", "🛠️", "⚙️", "🔧", "🔨",
+      "📦", "🧱", "🏗️", "🔌", "🦀", "🐍",
+    ],
+  },
+  {
+    id: "ai",
+    label: "AI/数据",
+    icons: [
+      "🤖", "🧠", "⚡", "✨", "🔮", "🌌",
+      "🛰️", "🔬", "📊", "📈", "📉", "🗄️",
+      "🧮", "🕸️", "🔍", "💡", "🎯", "📡",
+    ],
+  },
+  {
+    id: "topic",
+    label: "话题/设计",
+    icons: [
+      "💬", "🗨️", "📢", "📝", "📋", "📌",
+      "📎", "🏷️", "🎨", "🎭", "🎬", "📱",
+      "🌐", "🗺️", "📚", "📖", "🎓", "🧩",
+    ],
+  },
+  {
+    id: "ops",
+    label: "运维/状态",
+    icons: [
+      "🛡️", "🔒", "🔑", "🐛", "🐞", "🚑",
+      "🔥", "✅", "⚠️", "🚨", "⏱️", "⏰",
+      "☁️", "🐳", "🐧", "🍎", "🧪", "🏆",
+    ],
+  },
+];
+
+export interface ThemePaletteMeta {
+  id: ColorPalette;
+  name: string;
+  swatch: string;
+  desc: string;
+}
+
+export const THEME_PALETTES: ThemePaletteMeta[] = [
+  {
+    id: "ocean",
+    name: "五月花海蓝",
+    swatch: "#2573f0",
+    desc: "清爽航海蓝与柔和海蓝石板",
+  },
+  {
+    id: "emerald",
+    name: "松林翡翠",
+    swatch: "#10a37f",
+    desc: "自然极客森林绿与温润苔石",
+  },
+  {
+    id: "amber",
+    name: "琥珀暖砂",
+    swatch: "#d97706",
+    desc: "温润羊皮纸暖白与柔和暖炭",
+  },
+  {
+    id: "rose",
+    name: "樱雾玫瑰",
+    swatch: "#e14d77",
+    desc: "灵动珊瑚玫瑰与暮色灰紫",
+  },
+  {
+    id: "violet",
+    name: "星云紫晶",
+    swatch: "#7c4dff",
+    desc: "现代创意紫罗兰与星云灰蓝",
+  },
+  {
+    id: "graphite",
+    name: "极简石墨",
+    swatch: "#52627a",
+    desc: "克制工业银灰与钛金石板",
+  },
+];

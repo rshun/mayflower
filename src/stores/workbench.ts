@@ -7,10 +7,16 @@ import type {
   BotConfig,
   BotMetaResponse,
   BotRuntimeState,
+  BotUpgradeCheckInfo,
+  BotUpgradeRunInfo,
+  BotUpgradeTarget,
   ChatMessage,
+  ColorPalette,
   ConnectionStatus,
   DefaultGroupConfig,
   DesktopEventEnvelope,
+  DiscoveredAiProject,
+  DiscoveredLocalBot,
   GroupMode,
   InlineButton,
   PersistedWorkbenchState,
@@ -31,20 +37,67 @@ import {
 } from "@/utils/id";
 import {
   acquireProjectWriteLock,
+  deletePersistedMessagesForChat,
+  discoverLocalAiProjects,
+  discoverLocalBots,
   exportJsonDocument,
   getBotCursor,
   getProjectWriteLocks,
+  isTauriRuntime,
   loadMessagesForChat,
   loadWorkbenchState,
   openAttachmentNative,
   openProjectFileNative,
   persistMessage,
+  readLocalBotLog,
   releaseProjectWriteLock,
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
+  setLocalBotAutostart,
+  startLocalBot,
 } from "@/utils/nativeBridge";
-import { BotConnection } from "@/services/botClient";
+import {
+  BotConnection,
+  checkBotUpgrade,
+  restartBot,
+  runBotUpgrade,
+  shutdownBot,
+} from "@/services/botClient";
+
+function isPlaceholderToken(token: string): boolean {
+  const t = (token || "").trim();
+  return !t || /^your_[a-z0-9_]+_here$/i.test(t);
+}
+
+function defaultAppearanceForEngine(
+  engine: string,
+  fallbackIndex = 0,
+): { avatar: string; color: string } {
+  const norm = (engine || "").trim().toLowerCase();
+  switch (norm) {
+    case "codex":
+      return { avatar: "⚡", color: "#10a37f" };
+    case "antigravity":
+    case "agy":
+      return { avatar: "🚀", color: "#3b82f6" };
+    case "opencode":
+      return { avatar: "🧩", color: "#8b5cf6" };
+    case "grok":
+      return { avatar: "🌌", color: "#f59e0b" };
+    case "claude":
+      return { avatar: "✴️", color: "#d97757" };
+    default: {
+      const palette = [
+        { avatar: "🤖", color: "#4f8cff" },
+        { avatar: "🛠️", color: "#0ea5e9" },
+        { avatar: "🧠", color: "#6366f1" },
+        { avatar: "🛰️", color: "#14b8a6" },
+      ];
+      return palette[fallbackIndex % palette.length];
+    }
+  }
+}
 
 function createInitialState(): PersistedWorkbenchState {
   const now = new Date().toISOString();
@@ -54,6 +107,7 @@ function createInitialState(): PersistedWorkbenchState {
   const reqId = "req_initial";
   return {
     themeMode: "system",
+    colorPalette: "ocean",
     bots: [
       {
         id: codexId,
@@ -123,6 +177,7 @@ function createInitialState(): PersistedWorkbenchState {
 
 export const useWorkbenchStore = defineStore("workbench", () => {
   const themeMode = ref<ThemeMode>("system");
+  const colorPalette = ref<ColorPalette>("ocean");
   const systemPrefersDark = ref<boolean>(
     typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -179,11 +234,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (typeof document === "undefined") return;
     const resolved = resolvedTheme.value;
     document.documentElement.setAttribute("data-theme", resolved);
+    document.documentElement.setAttribute("data-palette", colorPalette.value);
     document.documentElement.style.colorScheme = resolved;
   }
 
   async function setThemeMode(mode: ThemeMode): Promise<void> {
     themeMode.value = mode;
+    applyThemeToDom();
+    await saveState();
+  }
+
+  async function setColorPalette(palette: ColorPalette): Promise<void> {
+    colorPalette.value = palette;
     applyThemeToDom();
     await saveState();
   }
@@ -247,6 +309,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function saveState(): Promise<void> {
     const snapshot: PersistedWorkbenchState = {
       themeMode: themeMode.value,
+      colorPalette: colorPalette.value,
       bots: bots.value,
       group: group.value,
       projects: projects.value,
@@ -279,11 +342,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       mql.addEventListener("change", onSchemeChange);
     }
 
-    const loaded = (await loadWorkbenchState()) || createInitialState();
+    const persisted = await loadWorkbenchState();
+    const isInitialBoot = !persisted;
+    const loaded = persisted || createInitialState();
     if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
       themeMode.value = loaded.themeMode;
     } else {
       themeMode.value = "system";
+    }
+    const validPalettes: ColorPalette[] = ["ocean", "emerald", "amber", "rose", "violet", "graphite"];
+    if (loaded.colorPalette && validPalettes.includes(loaded.colorPalette)) {
+      colorPalette.value = loaded.colorPalette;
+    } else {
+      colorPalette.value = "ocean";
     }
     applyThemeToDom();
 
@@ -299,6 +370,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }));
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     activeTarget.value = loaded.activeTarget;
+
+    // Auto-discover & sync local agent-bot instances from instances.json + .env before connecting
+    await syncDiscoveredLocalBots({ silent: true, isInitialBoot, deferConnect: true });
 
     // Load persisted seq_id watermarks before opening WebSocket connections
     for (const bot of bots.value) {
@@ -864,12 +938,267 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
-  // --- Bot CRUD ---
+  // --- Bot CRUD & Local Auto-Discovery / Lifecycle Management ---
+  async function syncDiscoveredLocalBots(options?: {
+    silent?: boolean;
+    isInitialBoot?: boolean;
+    deferConnect?: boolean;
+  }): Promise<{ added: number; updated: number; total: number }> {
+    const silent = options?.silent ?? false;
+    let discovered: DiscoveredLocalBot[] = [];
+    try {
+      discovered = await discoverLocalBots();
+    } catch (err) {
+      if (!silent) {
+        showToast(`❌ 扫描本机实例失败：${err instanceof Error ? err.message : "读取清单异常"}`);
+      }
+      return { added: 0, updated: 0, total: 0 };
+    }
+
+    if (discovered.length === 0) {
+      if (!silent) {
+        showToast(
+          isTauriRuntime()
+            ? "未在本地发现已部署的 agent-bot 实例（instances.json 暂不存在或为空）"
+            : "浏览器预览模式无法读取本机 instances.json，请在 Tauri 桌面端中使用。",
+        );
+      }
+      return { added: 0, updated: 0, total: 0 };
+    }
+
+    let added = 0;
+    let updated = 0;
+    const groupWasEmpty = group.value.botIds.length === 0;
+
+    for (const item of discovered) {
+      const existing =
+        bots.value.find((b) => b.managedId && b.managedId === item.id) ||
+        bots.value.find((b) => (b.host || "127.0.0.1") === item.host && b.port === item.port) ||
+        bots.value.find(
+          (b) =>
+            isPlaceholderToken(b.token) &&
+            ((item.engine === "codex" && b.id === "bot_codex") ||
+              ((item.engine === "antigravity" || item.engine === "agy") &&
+                b.id === "bot_antigravity")),
+        );
+
+      if (existing) {
+        const wasPlaceholder = isPlaceholderToken(existing.token);
+        const changed =
+          wasPlaceholder ||
+          existing.host !== "127.0.0.1" ||
+          existing.port !== item.port ||
+          existing.token !== item.token ||
+          existing.managedId !== item.id ||
+          existing.engine !== item.engine ||
+          existing.dir !== item.dir ||
+          existing.exePath !== item.exe_path ||
+          existing.logPath !== item.log_path ||
+          existing.autoStart !== item.auto_start;
+
+        if (changed) {
+          existing.host = "127.0.0.1";
+          existing.port = item.port;
+          existing.token = item.token;
+          existing.managedId = item.id;
+          existing.engine = item.engine;
+          existing.dir = item.dir;
+          existing.exePath = item.exe_path;
+          existing.logPath = item.log_path;
+          existing.autoStart = item.auto_start;
+          if (wasPlaceholder) {
+            existing.enabled = true;
+            if (item.display_name) {
+              existing.name = item.display_name;
+            }
+          }
+          updated += 1;
+          if (!options?.deferConnect) {
+            ensureBotConnection(existing);
+          }
+        }
+
+        if ((groupWasEmpty || options?.isInitialBoot) && !group.value.botIds.includes(existing.id)) {
+          group.value.botIds.push(existing.id);
+        }
+      } else {
+        const appearance = defaultAppearanceForEngine(item.engine, bots.value.length);
+        const candidateId = `bot_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+        const id = bots.value.some((b) => b.id === candidateId) ? createId("bot") : candidateId;
+        const created: BotConfig = {
+          id,
+          name: item.display_name || item.id,
+          avatar: appearance.avatar,
+          color: appearance.color,
+          host: "127.0.0.1",
+          port: item.port,
+          token: item.token,
+          enabled: true,
+          managedId: item.id,
+          engine: item.engine,
+          dir: item.dir,
+          exePath: item.exe_path,
+          logPath: item.log_path,
+          autoStart: item.auto_start,
+        };
+        bots.value.push(created);
+        added += 1;
+        if (groupWasEmpty || options?.isInitialBoot || !group.value.botIds.includes(created.id)) {
+          if (!group.value.botIds.includes(created.id)) {
+            group.value.botIds.push(created.id);
+          }
+        }
+        const rt = ensureRuntime(created.id);
+        rt.lastSeqId = await getBotCursor(created.id);
+        if (!options?.deferConnect) {
+          ensureBotConnection(created);
+        }
+      }
+    }
+
+    if (added > 0 || updated > 0) {
+      await saveState();
+    }
+
+    if (!silent) {
+      if (added > 0 || updated > 0) {
+        showToast(
+          `✅ 已同步本机 Bot：新增 ${added} 个，更新 ${updated} 个（共发现 ${discovered.length} 个实例）`,
+          3800,
+        );
+      } else {
+        showToast(`✅ 本机 ${discovered.length} 个托管实例配置均已是最新状态`);
+      }
+    } else if (added > 0) {
+      showToast(`✨ 已自动发现并接入 ${added} 个本机 agent-bot 实例`, 3600);
+    }
+
+    return { added, updated, total: discovered.length };
+  }
+
+  function scheduleReconnectProbes(botId: string, delaysMs: number[]): void {
+    for (const delay of delaysMs) {
+      window.setTimeout(() => {
+        const target = bots.value.find((b) => b.id === botId);
+        if (!target || !target.enabled) return;
+        const rt = ensureRuntime(botId);
+        if (rt.status !== "online") {
+          ensureBotConnection(target).connect();
+        }
+      }, delay);
+    }
+  }
+
+  async function startManagedBot(botId: string): Promise<boolean> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    if (!bot.exePath || !bot.dir) {
+      showToast("该实例未关联本机可执行文件路径，请先点击“扫描本机”同步清单。");
+      return false;
+    }
+    try {
+      await startLocalBot(bot.exePath, bot.dir);
+      if (!bot.enabled) {
+        bot.enabled = true;
+        await saveState();
+      }
+      const rt = ensureRuntime(bot.id);
+      rt.status = "connecting";
+      rt.lastError = undefined;
+      scheduleReconnectProbes(bot.id, [450, 1200, 2400, 4200]);
+      showToast(`▶ 已在后台无窗口启动「${bot.name}」，正在建立连接…`);
+      return true;
+    } catch (err) {
+      showToast(`❌ 启动失败：${err instanceof Error ? err.message : "拉起进程异常"}`, 4200);
+      return false;
+    }
+  }
+
+  async function stopManagedBot(botId: string): Promise<boolean> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    try {
+      await shutdownBot(bot);
+      connections.get(bot.id)?.disconnect(true);
+      showToast(`⏹ 已通知「${bot.name}」安全刷盘并停止运行`);
+      return true;
+    } catch (err) {
+      showToast(`❌ 停止失败：${err instanceof Error ? err.message : "请求异常"}`, 4200);
+      return false;
+    }
+  }
+
+  async function restartManagedBot(botId: string): Promise<boolean> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) return false;
+    try {
+      await restartBot(bot);
+      connections.get(bot.id)?.disconnect(false);
+      const rt = ensureRuntime(bot.id);
+      rt.status = "connecting";
+      scheduleReconnectProbes(bot.id, [650, 1600, 3200]);
+      showToast(`🔄 正在平滑重启「${bot.name}」…`);
+      return true;
+    } catch (err) {
+      showToast(`❌ 重启失败：${err instanceof Error ? err.message : "请求异常"}`, 4200);
+      return false;
+    }
+  }
+
+  async function setManagedBotAutostart(botId: string, enable: boolean): Promise<boolean> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot || !bot.exePath || !bot.dir) {
+      showToast("该实例未关联本机可执行文件路径，无法设置开机自启动。");
+      return false;
+    }
+    try {
+      const actual = await setLocalBotAutostart(bot.exePath, bot.dir, enable);
+      bot.autoStart = actual;
+      await saveState();
+      showToast(actual ? `✅ 已开启「${bot.name}」开机无窗口自启动` : `已关闭「${bot.name}」开机自启动`);
+      return true;
+    } catch (err) {
+      showToast(`❌ 设置开机自启动失败：${err instanceof Error ? err.message : "执行异常"}`, 4500);
+      return false;
+    }
+  }
+
+  async function checkManagedBotUpgrade(botId: string): Promise<BotUpgradeCheckInfo> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) throw new Error("未找到对应 Bot 实例");
+    return checkBotUpgrade(bot);
+  }
+
+  async function triggerManagedBotUpgrade(
+    botId: string,
+    target: BotUpgradeTarget = "all",
+    expectedTag = "",
+  ): Promise<BotUpgradeRunInfo> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot) throw new Error("未找到对应 Bot 实例");
+    const res = await runBotUpgrade(bot, target, expectedTag);
+    showToast(`✅ ${res.summary || "在线更新已完成"}`, 4500);
+    if (res.restarting) {
+      connections.get(bot.id)?.disconnect(false);
+      ensureRuntime(bot.id).status = "connecting";
+      scheduleReconnectProbes(bot.id, [900, 2200, 4200, 6500]);
+    }
+    return res;
+  }
+
+  async function fetchManagedBotLog(botId: string, tailBytes = 32768): Promise<string> {
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot || !bot.logPath) {
+      throw new Error("该实例未登记本地日志路径（log_path）");
+    }
+    return readLocalBotLog(bot.logPath, tailBytes);
+  }
+
   async function saveBot(input: Omit<BotConfig, "id"> & { id?: string }): Promise<void> {
     if (input.id) {
       const idx = bots.value.findIndex((b) => b.id === input.id);
       if (idx >= 0) {
-        bots.value[idx] = { ...input, id: input.id, host: "127.0.0.1" };
+        bots.value[idx] = { ...bots.value[idx], ...input, id: input.id, host: "127.0.0.1" };
         ensureBotConnection(bots.value[idx]);
       }
     } else {
@@ -1105,6 +1434,173 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
+  async function deleteRequirement(requirementId: string): Promise<void> {
+    const req = requirements.value.find((r) => r.id === requirementId);
+    if (!req) return;
+
+    requirements.value = requirements.value.filter((r) => r.id !== requirementId);
+    delete messagesByChat[req.chatId];
+    delete unreadByChat[req.chatId];
+    delete cancelPhaseByChat[req.chatId];
+    for (const [k, prog] of Object.entries(progressByKey)) {
+      if (prog.chatId === req.chatId) {
+        delete progressByKey[k];
+      }
+    }
+    if (projectLocks[req.projectId]?.requirement_id === req.id) {
+      await releaseProjectWriteLock(req.projectId, req.id);
+      delete projectLocks[req.projectId];
+    }
+    await deletePersistedMessagesForChat(req.chatId);
+
+    if (
+      activeTarget.value?.kind === "requirement" &&
+      activeTarget.value.requirementId === requirementId
+    ) {
+      const sibling = requirements.value.find((r) => r.projectId === req.projectId);
+      const anyActiveProj = projects.value.find((p) => !p.archived);
+      const fallbackReq =
+        sibling ||
+        (anyActiveProj
+          ? requirements.value.find((r) => r.projectId === anyActiveProj.id)
+          : requirements.value[0]);
+
+      if (fallbackReq) {
+        await selectRequirement(fallbackReq.id);
+      } else if (bots.value.length > 0) {
+        await selectDM(bots.value[0].id);
+      } else {
+        activeTarget.value = null;
+      }
+    }
+
+    await saveState();
+    showToast(`🗑 已删除话题「${req.title}」`);
+  }
+
+  async function deleteProject(projectId: string): Promise<void> {
+    const proj = projects.value.find((p) => p.id === projectId);
+    if (!proj) return;
+
+    const projReqs = requirements.value.filter((r) => r.projectId === projectId);
+    projects.value = projects.value.filter((p) => p.id !== projectId);
+    requirements.value = requirements.value.filter((r) => r.projectId !== projectId);
+
+    if (projectLocks[projectId]) {
+      await releaseProjectWriteLock(projectId, "*");
+      delete projectLocks[projectId];
+    }
+    if (lockConflictNotice.value?.projectId === projectId) {
+      lockConflictNotice.value = null;
+    }
+
+    for (const req of projReqs) {
+      delete messagesByChat[req.chatId];
+      delete unreadByChat[req.chatId];
+      delete cancelPhaseByChat[req.chatId];
+      for (const [k, prog] of Object.entries(progressByKey)) {
+        if (prog.chatId === req.chatId) {
+          delete progressByKey[k];
+        }
+      }
+      await deletePersistedMessagesForChat(req.chatId);
+    }
+
+    if (
+      activeTarget.value?.kind === "requirement" &&
+      activeTarget.value.projectId === projectId
+    ) {
+      const nextProj = projects.value.find((p) => !p.archived) || projects.value[0];
+      const nextReq = nextProj
+        ? requirements.value.find((r) => r.projectId === nextProj.id)
+        : undefined;
+      if (nextReq) {
+        await selectRequirement(nextReq.id);
+      } else if (bots.value.length > 0) {
+        await selectDM(bots.value[0].id);
+      } else {
+        activeTarget.value = null;
+      }
+    }
+
+    await saveState();
+    showToast(`🗑 已删除工作项目「${proj.name}」（本机磁盘代码目录未受影响）`);
+  }
+
+  function normalizeDirKey(dir: string): string {
+    return dir.trim().replace(/[\\/]+$/, "").toLowerCase();
+  }
+
+  async function scanLocalAiProjects(extraScanDir?: string): Promise<DiscoveredAiProject[]> {
+    return discoverLocalAiProjects(extraScanDir);
+  }
+
+  async function importDiscoveredAiProjects(
+    items: DiscoveredAiProject[],
+    allowWrite: boolean,
+  ): Promise<number> {
+    if (items.length === 0) return 0;
+    const existingDirs = new Set(
+      projects.value
+        .map((p) => normalizeDirKey(p.workDir))
+        .filter((k) => k.length > 0),
+    );
+
+    const now = new Date().toISOString();
+    let importedCount = 0;
+    let lastCreatedReqId: string | null = null;
+
+    for (const item of items) {
+      const dirKey = normalizeDirKey(item.work_dir);
+      if (!dirKey || existingDirs.has(dirKey)) {
+        continue;
+      }
+      existingDirs.add(dirKey);
+
+      const projId = createId("proj");
+      const proj: ProjectItem = {
+        id: projId,
+        groupId: group.value.id,
+        name: item.name.trim() || "导入项目",
+        icon: item.icon || "📁",
+        workDir: item.work_dir.trim(),
+        background: item.suggested_background,
+        writeDirs: allowWrite ? [item.work_dir.trim()] : [],
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      };
+      projects.value.push(proj);
+
+      const reqId = createId("req");
+      const req: RequirementItem = {
+        id: reqId,
+        projectId: projId,
+        groupId: proj.groupId,
+        title: "默认话题",
+        icon: "💬",
+        status: "active",
+        chatId: requirementChatId(proj.groupId, projId, reqId),
+        createdAt: now,
+        updatedAt: now,
+      };
+      requirements.value.push(req);
+      lastCreatedReqId = reqId;
+      importedCount += 1;
+    }
+
+    if (importedCount > 0) {
+      await saveState();
+      if (lastCreatedReqId) {
+        await selectRequirement(lastCreatedReqId);
+      }
+      showToast(`✅ 已成功导入 ${importedCount} 个本机 AI 项目`);
+    } else {
+      showToast("所选项目均已在工作台中，无需重复导入");
+    }
+    return importedCount;
+  }
+
   // --- Attachment / File helpers ---
   function getAttachmentPreviewUrl(att: AttachmentMeta): string {
     if (!att.botId) return "";
@@ -1137,6 +1633,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   return {
     themeMode,
+    colorPalette,
     resolvedTheme,
     bots,
     botRuntime,
@@ -1163,6 +1660,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     pendingButtonKeys,
     bootstrap,
     setThemeMode,
+    setColorPalette,
     syncAllConnections,
     selectDM,
     selectRequirement,
@@ -1173,13 +1671,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncRequirementContext,
     saveBot,
     deleteBot,
+    syncDiscoveredLocalBots,
+    startManagedBot,
+    stopManagedBot,
+    restartManagedBot,
+    setManagedBotAutostart,
+    checkManagedBotUpgrade,
+    triggerManagedBotUpgrade,
+    fetchManagedBotLog,
     updateGroupSettings,
     saveProject,
     updateProjectIcon,
     toggleProjectArchive,
     exportProjectToJson,
+    deleteProject,
+    scanLocalAiProjects,
+    importDiscoveredAiProjects,
     createRequirement,
     updateRequirement,
+    deleteRequirement,
     getAttachmentPreviewUrl,
     openAttachmentOrProjectFile,
     showToast,

@@ -270,6 +270,18 @@ impl LocalStore {
         .map_err(|e| format!("set_cursor: {e}"))?;
         Ok(())
     }
+
+    pub fn delete_messages_by_chat(&self, chat_id: &str) -> Result<usize, String> {
+        let cid = chat_id.trim();
+        if cid.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let deleted = conn
+            .execute("DELETE FROM messages WHERE chat_id = ?1", params![cid])
+            .map_err(|e| format!("delete_messages_by_chat: {e}"))?;
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
@@ -327,6 +339,9 @@ mod tests {
         store.set_cursor("bot_codex", 5).unwrap();
         store.set_cursor("bot_codex", 3).unwrap();
         assert_eq!(store.get_cursor("bot_codex").unwrap(), 5);
+
+        assert_eq!(store.delete_messages_by_chat("dm:bot_codex").unwrap(), 2);
+        assert!(store.list_messages("dm:bot_codex", 50).unwrap().is_empty());
     }
 
     #[test]

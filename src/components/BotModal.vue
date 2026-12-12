@@ -5,7 +5,10 @@ import type { BotConfig } from "@/types/workbench";
 import { probeBotMeta } from "@/services/botClient";
 
 const props = defineProps<{ open: boolean; editingBot?: BotConfig | null }>();
-const emit = defineEmits<{ (e: "close"): void }>();
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "open-ops", botId: string): void;
+}>();
 
 const store = useWorkbenchStore();
 
@@ -127,12 +130,24 @@ async function handleDelete(): Promise<void> {
           <span>启用自动连接</span>
         </label>
 
+        <div v-if="editingBot?.exePath" class="mf-ops-hint-box">
+          已绑定本地托管实例：<code>{{ editingBot.exePath }}</code>
+        </div>
+
         <div v-if="testResult" class="mf-test-result">{{ testResult }}</div>
       </div>
 
       <div class="mf-modal-footer">
         <button v-if="editingBot" type="button" class="mf-btn danger" @click="handleDelete">
           删除
+        </button>
+        <button
+          v-if="editingBot"
+          type="button"
+          class="mf-btn"
+          @click="emit('open-ops', editingBot.id)"
+        >
+          🛠 运维 / 日志 / 更新
         </button>
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" :disabled="testing" @click="testConnection">

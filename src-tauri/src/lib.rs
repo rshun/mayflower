@@ -1,6 +1,8 @@
+mod discovery;
 mod storage;
 
 use chrono::Utc;
+use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -210,6 +212,42 @@ fn export_json_file(file_path: String, json_content: String) -> Result<String, S
     Ok(target.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+fn discover_local_bots() -> Result<Vec<DiscoveredLocalBot>, String> {
+    let manifest_path = discovery::default_manifest_path();
+    discovery::discover_bots_from_manifest(&manifest_path)
+}
+
+#[tauri::command]
+fn start_local_bot(exe_path: String, work_dir: String) -> Result<(), String> {
+    let manifest_path = discovery::default_manifest_path();
+    discovery::start_bot_with_manifest(&manifest_path, &exe_path, &work_dir)
+}
+
+#[tauri::command]
+fn set_local_bot_autostart(exe_path: String, work_dir: String, enable: bool) -> Result<bool, String> {
+    let manifest_path = discovery::default_manifest_path();
+    discovery::set_bot_autostart_with_manifest(&manifest_path, &exe_path, &work_dir, enable)
+}
+
+#[tauri::command]
+fn read_local_bot_log(log_path: String, tail_bytes: Option<usize>) -> Result<String, String> {
+    let manifest_path = discovery::default_manifest_path();
+    discovery::read_bot_log_with_manifest(&manifest_path, &log_path, tail_bytes)
+}
+
+#[tauri::command]
+fn delete_chat_messages(state: State<AppState>, chat_id: String) -> Result<usize, String> {
+    state.store.delete_messages_by_chat(&chat_id)
+}
+
+#[tauri::command]
+fn discover_local_ai_projects(
+    extra_scan_dir: Option<String>,
+) -> Result<Vec<DiscoveredAiProject>, String> {
+    discovery::discover_local_ai_projects(extra_scan_dir.as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -247,7 +285,13 @@ pub fn run() {
             get_project_write_locks,
             open_project_file,
             save_and_open_attachment,
-            export_json_file
+            export_json_file,
+            discover_local_bots,
+            start_local_bot,
+            set_local_bot_autostart,
+            read_local_bot_log,
+            delete_chat_messages,
+            discover_local_ai_projects
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

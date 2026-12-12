@@ -4,6 +4,7 @@ export type ConnectionStatus = "offline" | "connecting" | "online" | "error";
 export type CancelPhase = "idle" | "cancelling" | "cancelled";
 export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
+export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
 
 export interface BotConfig {
   id: string;
@@ -14,6 +15,73 @@ export interface BotConfig {
   port: number;
   token: string;
   enabled: boolean;
+  // Optional local managed bot metadata discovered from instances.json
+  managedId?: string;
+  engine?: string;
+  dir?: string;
+  exePath?: string;
+  logPath?: string;
+  autoStart?: boolean;
+}
+
+export interface DiscoveredLocalBot {
+  id: string;
+  engine: string;
+  display_name: string;
+  bot_handle: string;
+  dir: string;
+  exe_path: string;
+  env_path: string;
+  data_dir: string;
+  log_path: string;
+  host: string;
+  port: number;
+  token: string;
+  auto_start: boolean;
+  updated_at: string;
+}
+
+export type BotUpgradeTarget = "all" | "bot" | "cli";
+
+export interface LifecycleActionResponse {
+  ok: boolean;
+  status: string;
+}
+
+export interface BotUpgradeCheckInfo {
+  bot_current: string;
+  bot_latest?: string;
+  bot_update_available: boolean;
+  bot_writable: boolean;
+  bot_is_dev: boolean;
+  bot_target_path?: string;
+  bot_release_url?: string;
+  bot_write_hint?: string;
+  bot_error?: string;
+  cli_display: string;
+  cli_supported: boolean;
+  cli_current?: string;
+  cli_latest?: string;
+  cli_update_available: boolean;
+  cli_writable: boolean;
+  cli_path?: string;
+  cli_write_hint?: string;
+  cli_error?: string;
+  auto_upgrade: boolean;
+  auto_clock?: string;
+  auto_upgrade_clock?: string;
+}
+
+export interface BotUpgradeRunInfo {
+  target: string;
+  bot_changed: boolean;
+  bot_old_version?: string;
+  bot_new_version?: string;
+  cli_changed: boolean;
+  cli_old_version?: string;
+  cli_new_version?: string;
+  restarting: boolean;
+  summary: string;
 }
 
 export interface BotRuntimeState {
@@ -139,8 +207,18 @@ export type ActiveChatTarget =
   | { kind: "dm"; botId: string; chatId: string }
   | { kind: "requirement"; groupId: string; projectId: string; requirementId: string; chatId: string };
 
+export interface DiscoveredAiProject {
+  name: string;
+  work_dir: string;
+  icon: string;
+  sources: string[];
+  stack_tags: string[];
+  suggested_background: string;
+}
+
 export interface PersistedWorkbenchState {
   themeMode?: ThemeMode;
+  colorPalette?: ColorPalette;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

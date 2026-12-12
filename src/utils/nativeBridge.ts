@@ -1,5 +1,7 @@
 import type {
   ChatMessage,
+  DiscoveredAiProject,
+  DiscoveredLocalBot,
   PersistedWorkbenchState,
   ProjectWriteLock,
   SearchHit,
@@ -268,6 +270,58 @@ export async function openAttachmentNative(
   const url = URL.createObjectURL(blob);
   window.open(url, "_blank", "noopener,noreferrer");
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export async function discoverLocalBots(): Promise<DiscoveredLocalBot[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return tauriInvoke<DiscoveredLocalBot[]>("discover_local_bots");
+}
+
+export async function startLocalBot(exePath: string, workDir: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持直接拉起本地进程，请在 Tauri 桌面端中使用。");
+  }
+  await tauriInvoke<void>("start_local_bot", { exePath, workDir });
+}
+
+export async function setLocalBotAutostart(
+  exePath: string,
+  workDir: string,
+  enable: boolean,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持设置系统开机自启动，请在 Tauri 桌面端中使用。");
+  }
+  return tauriInvoke<boolean>("set_local_bot_autostart", { exePath, workDir, enable });
+}
+
+export async function readLocalBotLog(logPath: string, tailBytes = 32768): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "浏览器预览模式无法直接读取本地日志文件，请在 Tauri 桌面端中查看。";
+  }
+  return tauriInvoke<string>("read_local_bot_log", { logPath, tailBytes });
+}
+
+export async function deletePersistedMessagesForChat(chatId: string): Promise<void> {
+  if (!chatId) return;
+  if (isTauriRuntime()) {
+    await tauriInvoke<number>("delete_chat_messages", { chatId });
+    return;
+  }
+  localStorage.removeItem(LS_MSGS_PREFIX + chatId);
+}
+
+export async function discoverLocalAiProjects(
+  extraScanDir?: string,
+): Promise<DiscoveredAiProject[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return tauriInvoke<DiscoveredAiProject[]>("discover_local_ai_projects", {
+    extraScanDir: extraScanDir || null,
+  });
 }
 
 export async function sendNativeNotification(
