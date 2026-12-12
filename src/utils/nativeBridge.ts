@@ -1,0 +1,274 @@
+import type {
+  ChatMessage,
+  PersistedWorkbenchState,
+  ProjectWriteLock,
+  SearchHit,
+} from "@/types/workbench";
+
+interface StoredMessageDTO {
+  id: string;
+  chat_id: string;
+  bot_id: string;
+  seq_id: number;
+  sender_type: string;
+  sender_name: string;
+  text: string;
+  payload_json: string;
+  created_at: string;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+const LS_STATE_KEY = "mayflower:workbench_v1";
+const LS_MSGS_PREFIX = "mayflower:msgs:";
+const LS_CURSOR_PREFIX = "mayflower:cursor:";
+const browserLocks = new Map<string, ProjectWriteLock>();
+
+export async function loadWorkbenchState(): Promise<PersistedWorkbenchState | null> {
+  if (isTauriRuntime()) {
+    const raw = await tauriInvoke<string | null>("load_workbench_state");
+    return raw ? (JSON.parse(raw) as PersistedWorkbenchState) : null;
+  }
+  const raw = localStorage.getItem(LS_STATE_KEY);
+  return raw ? (JSON.parse(raw) as PersistedWorkbenchState) : null;
+}
+
+export async function saveWorkbenchState(state: PersistedWorkbenchState): Promise<void> {
+  const json = JSON.stringify(state);
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("save_workbench_state", { payloadJson: json });
+    return;
+  }
+  localStorage.setItem(LS_STATE_KEY, json);
+}
+
+export async function persistMessage(msg: ChatMessage): Promise<boolean> {
+  const dto: StoredMessageDTO = {
+    id: msg.id,
+    chat_id: msg.chatId,
+    bot_id: msg.botId || "",
+    seq_id: msg.seqId || 0,
+    sender_type: msg.senderType,
+    sender_name: msg.senderName,
+    text: msg.text,
+    payload_json: JSON.stringify(msg),
+    created_at: msg.createdAt,
+  };
+  if (isTauriRuntime()) {
+    return tauriInvoke<boolean>("upsert_message", { message: dto });
+  }
+  const key = LS_MSGS_PREFIX + msg.chatId;
+  const list: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
+  if (msg.botId && msg.seqId && list.some((m) => m.botId === msg.botId && m.seqId === msg.seqId)) {
+    return false;
+  }
+  const idx = list.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    list[idx] = msg;
+  } else {
+    list.push(msg);
+  }
+  localStorage.setItem(key, JSON.stringify(list.slice(-1000)));
+  return true;
+}
+
+export async function loadMessagesForChat(chatId: string, limit = 500): Promise<ChatMessage[]> {
+  if (isTauriRuntime()) {
+    const rows = await tauriInvoke<StoredMessageDTO[]>("list_messages", { chatId, limit });
+    return rows.map((r) => {
+      try {
+        return JSON.parse(r.payload_json) as ChatMessage;
+      } catch {
+        return {
+          id: r.id,
+          chatId: r.chat_id,
+          botId: r.bot_id || undefined,
+          seqId: r.seq_id || undefined,
+          senderType: (r.sender_type as ChatMessage["senderType"]) || "bot",
+          senderName: r.sender_name,
+          text: r.text,
+          createdAt: r.created_at,
+        };
+      }
+    });
+  }
+  const key = LS_MSGS_PREFIX + chatId;
+  return JSON.parse(localStorage.getItem(key) || "[]") as ChatMessage[];
+}
+
+export async function searchPersistedMessages(
+  query: string,
+  chatId?: string,
+  limit = 50,
+): Promise<SearchHit[]> {
+  const q = query.trim();
+  if (!q) return [];
+  if (isTauriRuntime()) {
+    return tauriInvoke<SearchHit[]>("search_messages", {
+      query: q,
+      chatId: chatId || null,
+      limit,
+    });
+  }
+  const lower = q.toLowerCase();
+  const hits: SearchHit[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (!key || !key.startsWith(LS_MSGS_PREFIX)) continue;
+    const cid = key.slice(LS_MSGS_PREFIX.length);
+    if (chatId && cid !== chatId) continue;
+    const msgs: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
+    for (const m of msgs) {
+      if (m.text.toLowerCase().includes(lower)) {
+        hits.push({
+          id: m.id,
+          chat_id: m.chatId,
+          sender_name: m.senderName,
+          text: m.text,
+          created_at: m.createdAt,
+        });
+      }
+    }
+  }
+  return hits.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit);
+}
+
+export async function getBotCursor(botId: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<number>("get_bot_cursor", { botId });
+  }
+  return Number(localStorage.getItem(LS_CURSOR_PREFIX + botId) || "0") || 0;
+}
+
+export async function setBotCursor(botId: string, lastSeqId: number): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("set_bot_cursor", { botId, lastSeqId });
+    return;
+  }
+  const cur = Number(localStorage.getItem(LS_CURSOR_PREFIX + botId) || "0") || 0;
+  if (lastSeqId > cur) {
+    localStorage.setItem(LS_CURSOR_PREFIX + botId, String(lastSeqId));
+  }
+}
+
+export async function acquireProjectWriteLock(
+  projectId: string,
+  requirementId: string,
+  requirementTitle: string,
+  force = false,
+): Promise<{ acquired: boolean; holder?: ProjectWriteLock }> {
+  if (isTauriRuntime()) {
+    const res = await tauriInvoke<{ acquired: boolean; holder: ProjectWriteLock | null }>(
+      "acquire_project_write_lock",
+      { projectId, requirementId, requirementTitle, force },
+    );
+    return { acquired: res.acquired, holder: res.holder ?? undefined };
+  }
+  const existing = browserLocks.get(projectId);
+  if (existing && existing.requirement_id !== requirementId && !force) {
+    return { acquired: false, holder: existing };
+  }
+  const lock: ProjectWriteLock = {
+    project_id: projectId,
+    requirement_id: requirementId,
+    requirement_title: requirementTitle,
+    acquired_at: new Date().toISOString(),
+  };
+  browserLocks.set(projectId, lock);
+  return { acquired: true, holder: lock };
+}
+
+export async function releaseProjectWriteLock(
+  projectId: string,
+  requirementId: string,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>("release_project_write_lock", { projectId, requirementId });
+    return;
+  }
+  const existing = browserLocks.get(projectId);
+  if (existing && (existing.requirement_id === requirementId || requirementId === "*")) {
+    browserLocks.delete(projectId);
+  }
+}
+
+export async function getProjectWriteLocks(): Promise<ProjectWriteLock[]> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<ProjectWriteLock[]>("get_project_write_locks");
+  }
+  return Array.from(browserLocks.values());
+}
+
+export async function pickLocalDirectory(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({ directory: true, multiple: false, title: "选择项目工作目录" });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function openProjectFileNative(workDir: string, relPath: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持直接打开本地路径，请在 Tauri 桌面端中使用。");
+  }
+  await tauriInvoke<void>("open_project_file", { workDir, relPath });
+}
+
+export async function openAttachmentNative(
+  attachmentId: string,
+  fileName: string,
+  blob: Blob,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    const buf = await blob.arrayBuffer();
+    const bytes = Array.from(new Uint8Array(buf));
+    await tauriInvoke<string>("save_and_open_attachment", { attachmentId, fileName, bytes });
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  window.open(url, "_blank", "noopener,noreferrer");
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export async function sendNativeNotification(
+  title: string,
+  body: string,
+  onClick?: () => void,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      const mod = await import("@tauri-apps/plugin-notification");
+      let granted = await mod.isPermissionGranted();
+      if (!granted) {
+        const perm = await mod.requestPermission();
+        granted = perm === "granted";
+      }
+      if (granted) {
+        mod.sendNotification({ title, body });
+      }
+      return;
+    } catch {
+      // Fall through to Web Notification API when plugin is unavailable
+    }
+  }
+  if (typeof Notification !== "undefined") {
+    if (Notification.permission === "default") {
+      await Notification.requestPermission();
+    }
+    if (Notification.permission === "granted") {
+      const n = new Notification(title, { body });
+      n.onclick = () => {
+        window.focus();
+        onClick?.();
+      };
+    }
+  }
+}

@@ -1,0 +1,230 @@
+mod storage;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use storage::{LocalStore, SearchHit, StoredMessage};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectWriteLock {
+    pub project_id: String,
+    pub requirement_id: String,
+    pub requirement_title: String,
+    pub acquired_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockAcquireResult {
+    pub acquired: bool,
+    pub holder: Option<ProjectWriteLock>,
+}
+
+struct AppState {
+    store: LocalStore,
+    locks: Mutex<HashMap<String, ProjectWriteLock>>,
+    cache_dir: PathBuf,
+}
+
+#[tauri::command]
+fn load_workbench_state(state: State<AppState>) -> Result<Option<String>, String> {
+    state.store.get_kv("workbench_v1")
+}
+
+#[tauri::command]
+fn save_workbench_state(state: State<AppState>, payload_json: String) -> Result<(), String> {
+    state.store.set_kv("workbench_v1", &payload_json)
+}
+
+#[tauri::command]
+fn upsert_message(state: State<AppState>, message: StoredMessage) -> Result<bool, String> {
+    state.store.upsert_message(&message)
+}
+
+#[tauri::command]
+fn list_messages(
+    state: State<AppState>,
+    chat_id: String,
+    limit: Option<i64>,
+) -> Result<Vec<StoredMessage>, String> {
+    state.store.list_messages(&chat_id, limit.unwrap_or(500))
+}
+
+#[tauri::command]
+fn search_messages(
+    state: State<AppState>,
+    query: String,
+    chat_id: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<SearchHit>, String> {
+    state
+        .store
+        .search_messages(&query, chat_id.as_deref(), limit.unwrap_or(50))
+}
+
+#[tauri::command]
+fn get_bot_cursor(state: State<AppState>, bot_id: String) -> Result<i64, String> {
+    state.store.get_cursor(&bot_id)
+}
+
+#[tauri::command]
+fn set_bot_cursor(state: State<AppState>, bot_id: String, last_seq_id: i64) -> Result<(), String> {
+    state.store.set_cursor(&bot_id, last_seq_id)
+}
+
+#[tauri::command]
+fn acquire_project_write_lock(
+    state: State<AppState>,
+    project_id: String,
+    requirement_id: String,
+    requirement_title: String,
+    force: Option<bool>,
+) -> Result<LockAcquireResult, String> {
+    let mut locks = state
+        .locks
+        .lock()
+        .map_err(|_| "lock registry poisoned".to_string())?;
+    if let Some(existing) = locks.get(&project_id) {
+        if existing.requirement_id != requirement_id && !force.unwrap_or(false) {
+            return Ok(LockAcquireResult {
+                acquired: false,
+                holder: Some(existing.clone()),
+            });
+        }
+    }
+    let lock = ProjectWriteLock {
+        project_id: project_id.clone(),
+        requirement_id,
+        requirement_title,
+        acquired_at: Utc::now().to_rfc3339(),
+    };
+    locks.insert(project_id, lock.clone());
+    Ok(LockAcquireResult {
+        acquired: true,
+        holder: Some(lock),
+    })
+}
+
+#[tauri::command]
+fn release_project_write_lock(
+    state: State<AppState>,
+    project_id: String,
+    requirement_id: String,
+) -> Result<(), String> {
+    let mut locks = state
+        .locks
+        .lock()
+        .map_err(|_| "lock registry poisoned".to_string())?;
+    if let Some(existing) = locks.get(&project_id) {
+        if existing.requirement_id == requirement_id || requirement_id == "*" {
+            locks.remove(&project_id);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_project_write_locks(state: State<AppState>) -> Result<Vec<ProjectWriteLock>, String> {
+    let locks = state
+        .locks
+        .lock()
+        .map_err(|_| "lock registry poisoned".to_string())?;
+    Ok(locks.values().cloned().collect())
+}
+
+#[tauri::command]
+fn open_project_file(app: AppHandle, work_dir: String, rel_path: String) -> Result<(), String> {
+    let root = PathBuf::from(work_dir.trim())
+        .canonicalize()
+        .map_err(|e| format!("invalid project work_dir: {e}"))?;
+    let rel = Path::new(rel_path.trim());
+    if rel.is_absolute() {
+        return Err("rel_path must be relative to project work_dir".to_string());
+    }
+    let target = root
+        .join(rel)
+        .canonicalize()
+        .map_err(|e| format!("file not found: {e}"))?;
+    if !target.starts_with(&root) {
+        return Err("target path escapes bound project work_dir".to_string());
+    }
+    let target_str = target.to_string_lossy().to_string();
+    app.opener()
+        .open_path(target_str, None::<&str>)
+        .map_err(|e| format!("open file failed: {e}"))
+}
+
+#[tauri::command]
+fn save_and_open_attachment(
+    app: AppHandle,
+    state: State<AppState>,
+    attachment_id: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let safe_id: String = attachment_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if safe_id.is_empty() {
+        return Err("invalid attachment_id".to_string());
+    }
+    let safe_name = Path::new(&file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment.bin");
+    let dir = state.cache_dir.join("attachments").join(&safe_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create attachment cache dir: {e}"))?;
+    let path = dir.join(safe_name);
+    std::fs::write(&path, bytes).map_err(|e| format!("write attachment: {e}"))?;
+    let path_str = path.to_string_lossy().to_string();
+    app.opener()
+        .open_path(path_str.clone(), None::<&str>)
+        .map_err(|e| format!("open attachment failed: {e}"))?;
+    Ok(path_str)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("resolve app_data_dir: {e}"))?;
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| data_dir.join("cache"));
+            let db_path = data_dir.join("mayflower.db");
+            let store = LocalStore::open(&db_path)?;
+            app.manage(AppState {
+                store,
+                locks: Mutex::new(HashMap::new()),
+                cache_dir,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_workbench_state,
+            save_workbench_state,
+            upsert_message,
+            list_messages,
+            search_messages,
+            get_bot_cursor,
+            set_bot_cursor,
+            acquire_project_write_lock,
+            release_project_write_lock,
+            get_project_write_locks,
+            open_project_file,
+            save_and_open_attachment
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Mayflower desktop application");
+}

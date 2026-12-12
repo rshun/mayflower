@@ -1,0 +1,74 @@
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import { useWorkbenchStore } from "@/stores/workbench";
+import type { BotConfig, ProjectItem } from "@/types/workbench";
+import Sidebar from "@/components/Sidebar.vue";
+import ChatHeader from "@/components/ChatHeader.vue";
+import MessageList from "@/components/MessageList.vue";
+import Composer from "@/components/Composer.vue";
+import SearchDrawer from "@/components/SearchDrawer.vue";
+import BotModal from "@/components/BotModal.vue";
+import GroupSettingsModal from "@/components/GroupSettingsModal.vue";
+import ProjectModal from "@/components/ProjectModal.vue";
+import LightboxModal from "@/components/LightboxModal.vue";
+
+const store = useWorkbenchStore();
+
+const searchOpen = ref(false);
+const botModalOpen = ref(false);
+const editingBot = ref<BotConfig | null>(null);
+const groupModalOpen = ref(false);
+const projectModalOpen = ref(false);
+const editingProject = ref<ProjectItem | null>(null);
+
+function openBotModal(bot?: BotConfig): void {
+  editingBot.value = bot || null;
+  botModalOpen.value = true;
+}
+
+function openProjectModal(project?: ProjectItem): void {
+  editingProject.value = project || null;
+  projectModalOpen.value = true;
+}
+
+onMounted(() => {
+  void store.bootstrap();
+});
+</script>
+
+<template>
+  <div class="mf-shell">
+    <Sidebar
+      @open-bot-modal="openBotModal"
+      @open-group-modal="groupModalOpen = true"
+      @open-project-modal="openProjectModal"
+    />
+
+    <main class="mf-main">
+      <ChatHeader
+        @toggle-search="searchOpen = !searchOpen"
+        @open-group-modal="groupModalOpen = true"
+        @open-project-modal="openProjectModal"
+      />
+
+      <div class="mf-workspace-body">
+        <div class="mf-chat-column">
+          <MessageList />
+          <Composer />
+        </div>
+        <SearchDrawer :open="searchOpen" @close="searchOpen = false" />
+      </div>
+    </main>
+
+    <BotModal :open="botModalOpen" :editing-bot="editingBot" @close="botModalOpen = false" />
+    <GroupSettingsModal :open="groupModalOpen" @close="groupModalOpen = false" />
+    <ProjectModal
+      :open="projectModalOpen"
+      :editing-project="editingProject"
+      @close="projectModalOpen = false"
+    />
+    <LightboxModal />
+
+    <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
+  </div>
+</template>
