@@ -10,11 +10,23 @@ const emit = defineEmits<{
   (e: "open-project-modal", project?: ProjectItem): void;
 }>();
 
+const PROJECT_ICONS = ["📁", "🧭", "🚀", "⛵", "💻", "🛠️", "📦", "🌐", "🧠", "⚡", "🔬", "🎨", "📊", "🛡️", "📱", "☁️"];
+const TOPIC_ICONS = ["💬", "✨", "🐛", "🔧", "📝", "🎯", "🔍", "🚀", "📌", "🧪", "💡", "📐", "🎨", "🔒", "⚡", "🗂️"];
+
 const store = useWorkbenchStore();
 const showArchivedProjects = ref(false);
 const collapsedProjects = ref<Record<string, boolean>>({});
+const openProjectMenuId = ref<string | null>(null);
+const iconPickerTarget = ref<
+  | { kind: "project"; id: string }
+  | { kind: "topic"; id: string }
+  | { kind: "new-topic"; projectId: string }
+  | null
+>(null);
+
 const creatingReqForProject = ref<string | null>(null);
 const newReqTitle = ref("");
+const newReqIcon = ref("💬");
 const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
 
@@ -26,8 +38,60 @@ function reqsForProject(projectId: string): RequirementItem[] {
   return store.requirements.filter((r) => r.projectId === projectId);
 }
 
+function handleProjectHeaderClick(projectId: string): void {
+  // Clicking a project opens its quick action bar (including Archive & Export JSON) and ensures topics are visible
+  if (openProjectMenuId.value === projectId) {
+    openProjectMenuId.value = null;
+  } else {
+    openProjectMenuId.value = projectId;
+    collapsedProjects.value[projectId] = false;
+  }
+  iconPickerTarget.value = null;
+}
+
 function toggleProjectCollapse(projectId: string): void {
   collapsedProjects.value[projectId] = !collapsedProjects.value[projectId];
+}
+
+function toggleProjectMenu(projectId: string): void {
+  openProjectMenuId.value = openProjectMenuId.value === projectId ? null : projectId;
+  iconPickerTarget.value = null;
+}
+
+function toggleProjectIconPicker(projectId: string): void {
+  if (iconPickerTarget.value?.kind === "project" && iconPickerTarget.value.id === projectId) {
+    iconPickerTarget.value = null;
+  } else {
+    iconPickerTarget.value = { kind: "project", id: projectId };
+  }
+}
+
+function toggleTopicIconPicker(reqId: string): void {
+  if (iconPickerTarget.value?.kind === "topic" && iconPickerTarget.value.id === reqId) {
+    iconPickerTarget.value = null;
+  } else {
+    iconPickerTarget.value = { kind: "topic", id: reqId };
+  }
+}
+
+async function selectProjectIcon(projectId: string, icon: string): Promise<void> {
+  await store.updateProjectIcon(projectId, icon);
+  iconPickerTarget.value = null;
+}
+
+async function selectTopicIcon(reqId: string, icon: string): Promise<void> {
+  await store.updateRequirement(reqId, { icon });
+  iconPickerTarget.value = null;
+}
+
+async function handleArchiveProject(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  await store.toggleProjectArchive(proj.id);
+}
+
+async function handleExportProject(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  await store.exportProjectToJson(proj.id);
 }
 
 function botStatusDotClass(botId: string): string {
@@ -45,8 +109,10 @@ function botStatusLabel(botId: string): string {
 
 function startCreateRequirement(projectId: string): void {
   collapsedProjects.value[projectId] = false;
+  openProjectMenuId.value = null;
   creatingReqForProject.value = projectId;
   newReqTitle.value = "";
+  newReqIcon.value = "💬";
 }
 
 async function confirmCreateRequirement(projectId: string): Promise<void> {
@@ -55,9 +121,10 @@ async function confirmCreateRequirement(projectId: string): Promise<void> {
     creatingReqForProject.value = null;
     return;
   }
-  const req = await store.createRequirement(projectId, title);
+  const req = await store.createRequirement(projectId, title, newReqIcon.value);
   creatingReqForProject.value = null;
   newReqTitle.value = "";
+  iconPickerTarget.value = null;
   await store.selectRequirement(req.id);
 }
 
@@ -90,9 +157,33 @@ function statusBadgeLabel(status: RequirementStatus): string {
   <aside class="mf-sidebar">
     <div class="mf-brand">
       <div class="mf-brand-title">
-        <span class="mf-brand-icon">⛵</span>
+        <span class="mf-brand-emblem" title="Mayflower 五月花号工作台">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M4.5 15.2h15l-2.1 3.6H6.8l-2.3-3.6Z"
+              fill="currentColor"
+              fill-opacity="0.26"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M4 20.5c2 .8 4-.8 6 0s4-.8 6 0 2.7-.4 4-.2"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+          </svg>
+        </span>
         <span>Mayflower</span>
-        <span class="mf-badge-v1">V1</span>
+        <span class="mf-badge-v1">V0.2</span>
       </div>
       <button
         type="button"
@@ -146,7 +237,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
     </div>
 
-    <!-- Section 2: Default Group -> Projects -> Requirements -->
+    <!-- Section 2: Default Group -> Work Projects -> Topics -->
     <div class="mf-section mf-section-grow">
       <div class="mf-section-header">
         <span class="mf-group-title">
@@ -165,7 +256,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-mini-btn"
-            title="新建项目"
+            title="新建工作项目"
             @click="emit('open-project-modal')"
           >
             + 项目
@@ -175,10 +266,30 @@ function statusBadgeLabel(status: RequirementStatus): string {
 
       <div class="mf-tree">
         <div v-for="proj in visibleProjects" :key="proj.id" class="mf-project-node">
-          <div class="mf-project-header" @click="toggleProjectCollapse(proj.id)">
-            <span class="mf-chevron">{{ collapsedProjects[proj.id] ? "▸" : "▾" }}</span>
+          <div
+            class="mf-project-header"
+            :class="{ 'menu-open': openProjectMenuId === proj.id }"
+            title="点击展开项目操作（归档 / 导出 JSON / 设置）"
+            @click="handleProjectHeaderClick(proj.id)"
+            @contextmenu.prevent="toggleProjectMenu(proj.id)"
+          >
+            <span
+              class="mf-chevron"
+              title="折叠/展开话题列表"
+              @click.stop="toggleProjectCollapse(proj.id)"
+            >
+              {{ collapsedProjects[proj.id] ? "▸" : "▾" }}
+            </span>
+            <button
+              type="button"
+              class="mf-item-icon-btn"
+              title="点击更换项目图标"
+              @click.stop="toggleProjectIconPicker(proj.id)"
+            >
+              {{ proj.icon || "📁" }}
+            </button>
             <span class="mf-project-name" :class="{ archived: proj.archived }">
-              📁 {{ proj.name }}
+              {{ proj.name }}
             </span>
             <span
               v-if="store.projectLocks[proj.id]"
@@ -191,7 +302,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <button
                 type="button"
                 class="mf-row-action"
-                title="新建要求"
+                title="新建话题"
                 @click="startCreateRequirement(proj.id)"
               >
                 +
@@ -199,69 +310,218 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <button
                 type="button"
                 class="mf-row-action"
-                title="项目设置"
-                @click="emit('open-project-modal', proj)"
+                title="项目操作菜单（归档 / 导出 JSON / 设置）"
+                @click="toggleProjectMenu(proj.id)"
               >
-                ⚙
+                ⋯
               </button>
             </div>
           </div>
 
+          <!-- Project Quick Icon Picker -->
+          <div
+            v-if="iconPickerTarget?.kind === 'project' && iconPickerTarget.id === proj.id"
+            class="mf-icon-picker-popover"
+            @click.stop
+          >
+            <div class="mf-icon-picker-title">
+              <span>选择项目图标</span>
+              <button type="button" class="mf-icon-btn" @click="iconPickerTarget = null">✕</button>
+            </div>
+            <div class="mf-icon-grid">
+              <button
+                v-for="ic in PROJECT_ICONS"
+                :key="ic"
+                type="button"
+                class="mf-icon-choice"
+                :class="{ selected: (proj.icon || '📁') === ic }"
+                @click="selectProjectIcon(proj.id, ic)"
+              >
+                {{ ic }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Project Click Action Popover (Archive, Export JSON, New Topic, Settings) -->
+          <div v-if="openProjectMenuId === proj.id" class="mf-project-menu-popover" @click.stop>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
+              @click="startCreateRequirement(proj.id)"
+            >
+              <span>➕</span>
+              <span>新建话题</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
+              @click="handleExportProject(proj)"
+            >
+              <span>📤</span>
+              <span>导出到 JSON</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item warn"
+              @click="handleArchiveProject(proj)"
+            >
+              <span>{{ proj.archived ? "↩" : "📦" }}</span>
+              <span>{{ proj.archived ? "取消归档" : "归档项目" }}</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
+              @click="
+                openProjectMenuId = null;
+                emit('open-project-modal', proj);
+              "
+            >
+              <span>⚙️</span>
+              <span>项目设置</span>
+            </button>
+          </div>
+
           <div v-if="!collapsedProjects[proj.id]" class="mf-req-list">
             <div v-if="creatingReqForProject === proj.id" class="mf-inline-input-row">
+              <button
+                type="button"
+                class="mf-item-icon-btn topic"
+                title="选择新话题图标"
+                @mousedown.prevent
+                @click.stop="
+                  iconPickerTarget =
+                    iconPickerTarget?.kind === 'new-topic'
+                      ? null
+                      : { kind: 'new-topic', projectId: proj.id }
+                "
+              >
+                {{ newReqIcon }}
+              </button>
               <input
                 v-model="newReqTitle"
                 type="text"
                 class="mf-inline-input"
-                placeholder="输入要求标题，回车创建…"
+                placeholder="输入话题标题，回车创建…"
                 autofocus
                 @keydown.enter.prevent="confirmCreateRequirement(proj.id)"
                 @keydown.esc="creatingReqForProject = null"
-                @blur="confirmCreateRequirement(proj.id)"
               />
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @mousedown.prevent="confirmCreateRequirement(proj.id)"
+              >
+                确定
+              </button>
             </div>
 
             <div
-              v-for="req in reqsForProject(proj.id)"
-              :key="req.id"
-              class="mf-req-row"
-              :class="{
-                active:
-                  store.activeTarget?.kind === 'requirement' &&
-                  store.activeTarget.requirementId === req.id,
-              }"
-              @click="store.selectRequirement(req.id)"
+              v-if="
+                creatingReqForProject === proj.id &&
+                iconPickerTarget?.kind === 'new-topic' &&
+                iconPickerTarget.projectId === proj.id
+              "
+              class="mf-icon-picker-popover"
+              @click.stop
             >
-              <template v-if="renamingReqId === req.id">
-                <input
-                  v-model="renameReqTitle"
-                  type="text"
-                  class="mf-inline-input"
-                  autofocus
-                  @click.stop
-                  @keydown.enter.prevent="confirmRenameReq(req.id)"
-                  @keydown.esc="renamingReqId = null"
-                  @blur="confirmRenameReq(req.id)"
-                />
-              </template>
-              <template v-else>
-                <span class="mf-req-title" @dblclick.stop="startRenameReq(req)">
-                  # {{ req.title }}
-                </span>
+              <div class="mf-icon-picker-title">
+                <span>选择新话题图标</span>
+                <button type="button" class="mf-icon-btn" @click="iconPickerTarget = null">✕</button>
+              </div>
+              <div class="mf-icon-grid">
                 <button
+                  v-for="ic in TOPIC_ICONS"
+                  :key="ic"
                   type="button"
-                  class="mf-req-status"
-                  :class="`req-${req.status}`"
-                  title="点击切换状态（进行中 / 已完成 / 归档）"
-                  @click.stop="cycleRequirementStatus(req)"
+                  class="mf-icon-choice"
+                  :class="{ selected: newReqIcon === ic }"
+                  @mousedown.prevent="
+                    newReqIcon = ic;
+                    iconPickerTarget = null;
+                  "
                 >
-                  {{ statusBadgeLabel(req.status) }}
+                  {{ ic }}
                 </button>
-                <span v-if="store.unreadByChat[req.chatId]" class="mf-unread-pill">
-                  {{ store.unreadByChat[req.chatId] }}
-                </span>
-              </template>
+              </div>
             </div>
+
+            <template v-for="req in reqsForProject(proj.id)" :key="req.id">
+              <div
+                class="mf-req-row"
+                :class="{
+                  active:
+                    store.activeTarget?.kind === 'requirement' &&
+                    store.activeTarget.requirementId === req.id,
+                }"
+                @click="store.selectRequirement(req.id)"
+              >
+                <template v-if="renamingReqId === req.id">
+                  <input
+                    v-model="renameReqTitle"
+                    type="text"
+                    class="mf-inline-input"
+                    autofocus
+                    @click.stop
+                    @keydown.enter.prevent="confirmRenameReq(req.id)"
+                    @keydown.esc="renamingReqId = null"
+                    @blur="confirmRenameReq(req.id)"
+                  />
+                </template>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="mf-item-icon-btn topic"
+                    title="点击更换话题图标"
+                    @click.stop="toggleTopicIconPicker(req.id)"
+                  >
+                    {{ req.icon || "💬" }}
+                  </button>
+                  <span
+                    class="mf-req-title"
+                    title="双击重命名话题"
+                    @dblclick.stop="startRenameReq(req)"
+                  >
+                    {{ req.title }}
+                  </span>
+                  <button
+                    type="button"
+                    class="mf-req-status"
+                    :class="`req-${req.status}`"
+                    title="点击切换状态（进行中 / 已完成 / 归档）"
+                    @click.stop="cycleRequirementStatus(req)"
+                  >
+                    {{ statusBadgeLabel(req.status) }}
+                  </button>
+                  <span v-if="store.unreadByChat[req.chatId]" class="mf-unread-pill">
+                    {{ store.unreadByChat[req.chatId] }}
+                  </span>
+                </template>
+              </div>
+
+              <!-- Topic Quick Icon Picker -->
+              <div
+                v-if="iconPickerTarget?.kind === 'topic' && iconPickerTarget.id === req.id"
+                class="mf-icon-picker-popover"
+                @click.stop
+              >
+                <div class="mf-icon-picker-title">
+                  <span>更换话题图标</span>
+                  <button type="button" class="mf-icon-btn" @click="iconPickerTarget = null">✕</button>
+                </div>
+                <div class="mf-icon-grid">
+                  <button
+                    v-for="ic in TOPIC_ICONS"
+                    :key="ic"
+                    type="button"
+                    class="mf-icon-choice"
+                    :class="{ selected: (req.icon || '💬') === ic }"
+                    @click="selectTopicIcon(req.id, ic)"
+                  >
+                    {{ ic }}
+                  </button>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
 

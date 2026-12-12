@@ -187,6 +187,29 @@ fn save_and_open_attachment(
     Ok(path_str)
 }
 
+#[tauri::command]
+fn export_json_file(file_path: String, json_content: String) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("file_path must not be empty".to_string());
+    }
+    let mut target = PathBuf::from(trimmed);
+    let is_json = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        target.set_extension("json");
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create export directory: {e}"))?;
+    }
+    std::fs::write(&target, json_content.as_bytes())
+        .map_err(|e| format!("write json export: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -223,8 +246,28 @@ pub fn run() {
             release_project_write_lock,
             get_project_write_locks,
             open_project_file,
-            save_and_open_attachment
+            save_and_open_attachment,
+            export_json_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_json_file_enforces_json_extension_and_writes_utf8() {
+        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let base_path = out_dir.join(format!("proj_export_{}", std::process::id()));
+        let saved = export_json_file(
+            base_path.to_string_lossy().to_string(),
+            r#"{"schema":"mayflower.project_export.v1"}"#.to_string(),
+        )
+        .expect("export json");
+        assert!(saved.ends_with(".json"));
+        let read_back = std::fs::read_to_string(&saved).expect("read exported json");
+        assert_eq!(read_back, r#"{"schema":"mayflower.project_export.v1"}"#);
+    }
 }

@@ -149,10 +149,34 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="renderedMessages.length === 0 && store.activeProgressList.length === 0" class="mf-empty-chat">
-      <div class="mf-empty-icon">⛵</div>
-      <div class="mf-empty-title">准备就绪</div>
+      <div class="mf-empty-emblem">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M4.5 15.2h15l-2.1 3.6H6.8l-2.3-3.6Z"
+            fill="currentColor"
+            fill-opacity="0.28"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M4 20.5c2 .8 4-.8 6 0s4-.8 6 0 2.7-.4 4-.2"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+      </div>
+      <div class="mf-empty-title">五月花工作台 · 准备就绪</div>
       <div class="mf-empty-sub">
-        发送消息、拖拽图片或文件开始协作；群聊中支持 @点名 与多 Bot 智能圆桌接力。
+        输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，群聊支持 <code>@点名</code> 与多 Bot 智能圆桌接力。
       </div>
     </div>
 

@@ -3,6 +3,7 @@ export type RequirementStatus = "active" | "done" | "archived";
 export type ConnectionStatus = "offline" | "connecting" | "online" | "error";
 export type CancelPhase = "idle" | "cancelling" | "cancelled";
 export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
+export type ThemeMode = "light" | "dark" | "system";
 
 export interface BotConfig {
   id: string;
@@ -40,6 +41,7 @@ export interface ProjectItem {
   id: string;
   groupId: string;
   name: string;
+  icon?: string;
   workDir: string;
   background: string;
   writeDirs: string[];
@@ -53,6 +55,7 @@ export interface RequirementItem {
   projectId: string;
   groupId: string;
   title: string;
+  icon?: string;
   status: RequirementStatus;
   chatId: string; // Unique isolated ChatID: grp:<groupId>:proj:<projectId>:req:<reqId>
   createdAt: string;
@@ -137,12 +140,28 @@ export type ActiveChatTarget =
   | { kind: "requirement"; groupId: string; projectId: string; requirementId: string; chatId: string };
 
 export interface PersistedWorkbenchState {
+  themeMode?: ThemeMode;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];
   requirements: RequirementItem[];
   unreadByChat: Record<string, number>;
   activeTarget: ActiveChatTarget | null;
+}
+
+export interface ProjectExportTopicEntry {
+  topic: RequirementItem;
+  messageCount: number;
+  messages: ChatMessage[];
+}
+
+export interface ProjectExportBundle {
+  schema: "mayflower.project_export.v1";
+  exportedAt: string;
+  project: ProjectItem;
+  topicCount: number;
+  totalMessages: number;
+  topics: ProjectExportTopicEntry[];
 }
 
 export interface DesktopEventEnvelope {
