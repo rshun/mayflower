@@ -243,7 +243,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.4");
+  const appVersion = ref<string>("0.3.5");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const checkingAppUpdate = ref<boolean>(false);
   const appUpdateModalOpen = ref<boolean>(false);
@@ -324,11 +324,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   const activeChatId = computed(() => activeTarget.value?.chatId || "");
 
-  const activeBot = computed(() => {
+  const projectScope = computed(() => {
     const target = activeTarget.value;
-    if (!target || target.kind !== "dm") return null;
-    return bots.value.find((b) => b.id === target.botId) || null;
+    if (target?.kind === "dm") return dmChatId(target.botId);
+    return target?.groupId ?? group.value.id;
   });
+  const isPrivate = computed(() => projectScope.value.startsWith("dm:"));
+  const activeBot = computed(() =>
+    bots.value.find((b) => dmChatId(b.id) === projectScope.value) || null,
+  );
+  const scopedProjects = computed(() =>
+    projects.value.filter((p) => p.groupId === projectScope.value),
+  );
 
   const activeRequirement = computed(() => {
     const target = activeTarget.value;
@@ -365,6 +372,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const groupBots = computed(() => {
     const allowed = new Set(group.value.botIds);
     return bots.value.filter((b) => allowed.has(b.id));
+  });
+
+  const chatBots = computed(() => {
+    if (!isPrivate.value) return groupBots.value;
+    return activeBot.value ? [activeBot.value] : [];
   });
 
   const activeProjectForeignLock = computed<ProjectWriteLock | null>(() => {
@@ -492,7 +504,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.4").then((ver) => {
+    void getAppVersionNative("0.3.5").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -688,16 +700,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     void syncRequirementContext(req.id);
   }
 
+  async function selectProjectHome(scope: string): Promise<void> {
+    const available = new Set(projects.value.filter((p) => p.groupId === scope && !p.archived).map((p) => p.id));
+    const req = requirements.value.find((r) => available.has(r.projectId));
+    if (req) return selectRequirement(req.id);
+    const owner = bots.value.find((b) => dmChatId(b.id) === scope);
+    if (owner) return selectDM(owner.id);
+    exitMessageSelectMode();
+    activeTarget.value = null;
+    replyDraft.value = null;
+    lockConflictNotice.value = null;
+    await saveState();
+  }
+
   async function navigateToChatId(chatId: string, highlightMsgId?: string): Promise<void> {
-    if (chatId.startsWith("dm:")) {
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    if (req) {
+      await selectRequirement(req.id);
+    } else if (chatId.startsWith("dm:")) {
       const botId = chatId.slice(3);
       if (bots.value.some((b) => b.id === botId)) {
         await selectDM(botId);
-      }
-    } else {
-      const req = requirements.value.find((r) => r.chatId === chatId);
-      if (req) {
-        await selectRequirement(req.id);
       }
     }
     if (highlightMsgId) {
@@ -812,7 +835,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function resetActiveDmSession(): Promise<void> {
     const target = activeTarget.value;
-    if (!target || target.kind !== "dm") return;
+    if (!target || !isPrivate.value) return;
     await sendChatMessage("/new");
   }
 
@@ -1060,10 +1083,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const text = rawText.trim();
     if (!text && stagedFiles.length === 0) return false;
 
-    const targetBots: BotConfig[] =
-      target.kind === "dm"
-        ? bots.value.filter((b) => b.id === target.botId)
-        : groupBots.value;
+    const privateChat = isPrivate.value;
+    const targetBots = chatBots.value;
+    const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
 
     const onlineBots = targetBots.filter((b) => ensureRuntime(b.id).status === "online");
     if (onlineBots.length === 0) {
@@ -1075,7 +1097,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (target.kind === "requirement") {
       const proj = activeProject.value;
       const req = activeRequirement.value;
-      if (proj && req && proj.writeDirs.length > 0) {
+      if (
+        !proj || !req || proj.groupId !== target.groupId || req.projectId !== proj.id ||
+        req.chatId !== target.chatId || req.groupId !== target.groupId
+      ) {
+        showToast("话题与项目不匹配，请重新选择话题");
+        return false;
+      }
+      if (!(await syncRequirementContext(target.requirementId))) {
+        showToast("项目上下文同步失败，请检查 Bot 连接与目录设置。消息未发送。");
+        return false;
+      }
+      if (proj.writeDirs.length > 0) {
         const res = await acquireProjectWriteLock(proj.id, req.id, req.title, forceLockOverride);
         if (!res.acquired && res.holder) {
           projectLocks[proj.id] = res.holder;
@@ -1091,8 +1124,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const messageId = createId("umsg");
-    const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
-    replyDraft.value = null;
+    if (activeChatId.value === target.chatId) replyDraft.value = null;
     const mentions = extractMentions(text);
 
     // Upload staged files per target bot & retain first preview metadata for local bubble
@@ -1129,21 +1161,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
     await appendAndPersistMessage(localMsg);
 
-    // Ensure requirement context is synced before first turn
-    if (target.kind === "requirement") {
-      await syncRequirementContext(target.requirementId);
-    }
-
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
         const conn = connections.get(bot.id);
-        if (!conn) return;
+        if (!conn) throw new Error("Bot 已断开连接");
         await conn.sendMessage({
           chat_id: target.chatId,
           message_id: messageId,
           idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
           sender_name: "你",
-          is_group: target.kind === "requirement",
+          is_group: !privateChat,
           text,
           reply_to_text: replyQuote?.excerpt,
           mentions,
@@ -1202,48 +1229,49 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.cancelPhase = "cancelling";
       }
     }
-    const targetBots =
-      target.kind === "dm"
-        ? bots.value.filter((b) => b.id === target.botId)
-        : groupBots.value;
+    const privateChat = isPrivate.value;
+    const targetBots = chatBots.value;
 
     await Promise.allSettled(
       targetBots
         .filter((b) => ensureRuntime(b.id).status === "online")
-        .map((b) => connections.get(b.id)?.cancelChat(target.chatId, target.kind === "requirement")),
+        .map((b) => connections.get(b.id)?.cancelChat(target.chatId, !privateChat)),
     );
   }
 
-  async function syncRequirementContext(requirementId: string, onlyBotIds?: string[]): Promise<void> {
+  async function syncRequirementContext(requirementId: string, onlyBotIds?: string[]): Promise<boolean> {
     const req = requirements.value.find((r) => r.id === requirementId);
-    if (!req) return;
+    if (!req) return false;
     const proj = projects.value.find((p) => p.id === req.projectId);
-    if (!proj) return;
+    if (!proj || proj.groupId !== req.groupId) return false;
 
+    const privateChat = proj.groupId.startsWith("dm:");
     const memberSet = new Set(group.value.botIds);
-    const list = onlyBotIds
-      ? bots.value.filter((b) => onlyBotIds.includes(b.id))
-      : bots.value;
+    const list = bots.value.filter((b) =>
+      (!onlyBotIds || onlyBotIds.includes(b.id)) &&
+      (!privateChat || dmChatId(b.id) === proj.groupId),
+    );
 
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       list
         .filter((b) => ensureRuntime(b.id).status === "online")
         .map((b) => {
           const conn = connections.get(b.id);
-          if (!conn) return Promise.resolve();
+          if (!conn) return Promise.reject(new Error("Bot 已断开连接"));
           return conn.syncContext(req.chatId, {
             project_id: proj.id,
             project_name: proj.name,
             work_dir: proj.workDir,
             background: proj.background,
             write_dirs: proj.writeDirs,
-            is_group: true,
-            group_member: memberSet.has(b.id),
-            group_enabled: true,
-            group_mode: group.value.mode,
+            is_group: !privateChat,
+            group_member: privateChat ? undefined : memberSet.has(b.id),
+            group_enabled: privateChat ? undefined : true,
+            group_mode: privateChat ? undefined : group.value.mode,
           });
         }),
     );
+    return !privateChat || (results.length === 1 && results[0].status === "fulfilled");
   }
 
   // --- Bot CRUD & Local Auto-Discovery / Lifecycle Management ---
@@ -1533,7 +1561,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete botRuntime[botId];
     bots.value = bots.value.filter((b) => b.id !== botId);
     group.value.botIds = group.value.botIds.filter((id) => id !== botId);
-    if (activeTarget.value?.kind === "dm" && activeTarget.value.botId === botId) {
+    if (projectScope.value === dmChatId(botId)) {
       activeTarget.value = null;
     }
     await saveState();
@@ -1577,7 +1605,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       saved = {
         id: createId("proj"),
-        groupId: group.value.id,
+        groupId: projectScope.value,
         name: input.name.trim(),
         icon: (input.icon || "📁").trim() || "📁",
         workDir: input.workDir.trim(),
@@ -1620,13 +1648,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeTarget.value?.kind === "requirement" &&
       activeTarget.value.projectId === projectId
     ) {
-      const nextActiveProj = projects.value.find((p) => !p.archived && p.id !== projectId);
-      const fallbackReq = nextActiveProj
-        ? requirements.value.find((r) => r.projectId === nextActiveProj.id)
-        : undefined;
-      if (fallbackReq) {
-        await selectRequirement(fallbackReq.id);
-      }
+      await selectProjectHome(proj.groupId);
     }
     await saveState();
     showToast(
@@ -1758,20 +1780,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeTarget.value.requirementId === requirementId
     ) {
       const sibling = requirements.value.find((r) => r.projectId === req.projectId);
-      const anyActiveProj = projects.value.find((p) => !p.archived);
-      const fallbackReq =
-        sibling ||
-        (anyActiveProj
-          ? requirements.value.find((r) => r.projectId === anyActiveProj.id)
-          : requirements.value[0]);
-
-      if (fallbackReq) {
-        await selectRequirement(fallbackReq.id);
-      } else if (bots.value.length > 0) {
-        await selectDM(bots.value[0].id);
-      } else {
-        activeTarget.value = null;
-      }
+      if (sibling) await selectRequirement(sibling.id);
+      else await selectProjectHome(req.groupId);
     }
 
     await saveState();
@@ -1810,17 +1820,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeTarget.value?.kind === "requirement" &&
       activeTarget.value.projectId === projectId
     ) {
-      const nextProj = projects.value.find((p) => !p.archived) || projects.value[0];
-      const nextReq = nextProj
-        ? requirements.value.find((r) => r.projectId === nextProj.id)
-        : undefined;
-      if (nextReq) {
-        await selectRequirement(nextReq.id);
-      } else if (bots.value.length > 0) {
-        await selectDM(bots.value[0].id);
-      } else {
-        activeTarget.value = null;
-      }
+      await selectProjectHome(proj.groupId);
     }
 
     await saveState();
@@ -1841,7 +1841,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<number> {
     if (items.length === 0) return 0;
     const existingDirs = new Set(
-      projects.value
+      scopedProjects.value
         .map((p) => normalizeDirKey(p.workDir))
         .filter((k) => k.length > 0),
     );
@@ -1860,7 +1860,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const projId = createId("proj");
       const proj: ProjectItem = {
         id: projId,
-        groupId: group.value.id,
+        groupId: projectScope.value,
         name: item.name.trim() || "导入项目",
         icon: item.icon || "📁",
         workDir: item.work_dir.trim(),
@@ -2050,6 +2050,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     activeProgressList,
     activeCancelPhase,
     groupBots,
+    scopedProjects,
+    isPrivate,
+    selectProjectHome,
     projectLocks,
     activeProjectForeignLock,
     lockConflictNotice,

@@ -23,7 +23,7 @@ function normalizeDir(dir: string): string {
 
 const existingDirSet = computed(() => {
   return new Set(
-    store.projects
+    store.scopedProjects
       .map((p) => normalizeDir(p.workDir))
       .filter((k) => k.length > 0),
   );
@@ -135,7 +135,7 @@ watch(
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div>
-          <h3>📥 读取并导入本机现有 AI 项目</h3>
+          <h3>📥 导入本机 AI 项目到{{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
           <div class="mf-ops-subtitle">
             自动识别 Claude Code（~/.claude/projects）、Codex（~/.codex）及指定代码目录下的现有项目
           </div>

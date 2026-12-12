@@ -118,7 +118,7 @@ async function handleSave(): Promise<void> {
     writeDirs,
     archived: archived.value,
   });
-  store.showToast(props.editingProject ? "项目设置已更新并同步至所有在线 Bot" : "已新建工作项目");
+  store.showToast(props.editingProject ? "项目设置已更新" : "已新建工作项目");
   emit("close");
 }
 </script>
@@ -127,7 +127,7 @@ async function handleSave(): Promise<void> {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-modal-wide">
       <div class="mf-modal-header">
-        <h3>{{ editingProject ? "工作项目设置" : "新建工作项目" }}</h3>
+        <h3>{{ editingProject ? "工作项目设置" : "新建工作项目" }} · {{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 

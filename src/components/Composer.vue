@@ -157,7 +157,20 @@ const selectedMentionIndex = ref(0);
 const isComposing = ref(false);
 let lastCompositionEndAt = 0;
 
-const isGroupChat = computed(() => store.activeTarget?.kind === "requirement");
+const isGroupChat = computed(() => store.activeTarget?.kind === "requirement" && !store.isPrivate);
+const drafts = new Map<string, { text: string; files: File[] }>();
+
+watch(() => store.activeChatId, (id, previous) => {
+  if (previous && (inputText.value || stagedFiles.value.length)) {
+    drafts.set(previous, { text: inputText.value, files: stagedFiles.value });
+  }
+  const draft = drafts.get(id);
+  drafts.delete(id);
+  inputText.value = draft?.text ?? "";
+  stagedFiles.value = draft?.files ?? [];
+  manualCmdMenuOpen.value = false;
+  plusMenuOpen.value = false;
+});
 
 // Detect typing `/...` at start of input (single token without spaces yet)
 const typedSlashMatch = computed(() => inputText.value.match(/^\/([a-zA-Z0-9_-]*)$/));
@@ -434,6 +447,7 @@ function removeStagedFile(index: number): void {
 
 async function submit(forceLockOverride = false): Promise<void> {
   if (isSending.value) return;
+  const chatId = store.activeChatId;
   const text = inputText.value.trim();
   if (!text && stagedFiles.value.length === 0) return;
   isSending.value = true;
@@ -441,7 +455,9 @@ async function submit(forceLockOverride = false): Promise<void> {
   plusMenuOpen.value = false;
   try {
     const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride);
-    if (ok) {
+    if (ok && chatId !== store.activeChatId) {
+      drafts.delete(chatId);
+    } else if (ok) {
       inputText.value = "";
       stagedFiles.value = [];
       textareaRef.value?.focus();
