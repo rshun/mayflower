@@ -313,6 +313,26 @@ export async function deletePersistedMessagesForChat(chatId: string): Promise<vo
   localStorage.removeItem(LS_MSGS_PREFIX + chatId);
 }
 
+export async function deletePersistedMessagesByIds(
+  chatId: string,
+  messageIds: string[],
+): Promise<number> {
+  const cleanIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
+  if (!chatId || cleanIds.length === 0) return 0;
+  if (isTauriRuntime()) {
+    return tauriInvoke<number>("delete_messages_by_ids", {
+      chatId,
+      messageIds: cleanIds,
+    });
+  }
+  const key = LS_MSGS_PREFIX + chatId;
+  const list: ChatMessage[] = JSON.parse(localStorage.getItem(key) || "[]");
+  const idSet = new Set(cleanIds);
+  const remaining = list.filter((m) => !idSet.has(m.id));
+  localStorage.setItem(key, JSON.stringify(remaining));
+  return list.length - remaining.length;
+}
+
 export async function discoverLocalAiProjects(
   extraScanDir?: string,
 ): Promise<DiscoveredAiProject[]> {

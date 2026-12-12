@@ -282,6 +282,40 @@ impl LocalStore {
             .map_err(|e| format!("delete_messages_by_chat: {e}"))?;
         Ok(deleted)
     }
+
+    pub fn delete_messages_by_ids(
+        &self,
+        chat_id: &str,
+        message_ids: &[String],
+    ) -> Result<usize, String> {
+        let cid = chat_id.trim();
+        if cid.is_empty() || message_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| "store mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin delete_messages_by_ids tx: {e}"))?;
+        let mut total = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM messages WHERE chat_id = ?1 AND id = ?2")
+                .map_err(|e| format!("prepare delete_messages_by_ids: {e}"))?;
+            for raw_id in message_ids {
+                let mid = raw_id.trim();
+                if mid.is_empty() {
+                    continue;
+                }
+                let changed = stmt
+                    .execute(params![cid, mid])
+                    .map_err(|e| format!("exec delete_messages_by_ids: {e}"))?;
+                total += changed;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("commit delete_messages_by_ids tx: {e}"))?;
+        Ok(total)
+    }
 }
 
 #[cfg(test)]
@@ -342,6 +376,53 @@ mod tests {
 
         assert_eq!(store.delete_messages_by_chat("dm:bot_codex").unwrap(), 2);
         assert!(store.list_messages("dm:bot_codex", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_messages_by_ids_removes_only_selected_rows_in_target_chat() {
+        let store = LocalStore::open(Path::new(":memory:")).expect("open in-memory LocalStore");
+
+        for (id, chat, seq) in [
+            ("m1", "dm:bot_grok", 1),
+            ("m2", "dm:bot_grok", 2),
+            ("m3", "dm:bot_grok", 3),
+            ("other1", "dm:bot_codex", 1),
+        ] {
+            store
+                .upsert_message(&StoredMessage {
+                    id: id.to_string(),
+                    chat_id: chat.to_string(),
+                    bot_id: "bot_test".to_string(),
+                    seq_id: if chat == "dm:bot_grok" { seq } else { 100 + seq },
+                    sender_type: "bot".to_string(),
+                    sender_name: "Bot".to_string(),
+                    text: format!("msg {id}"),
+                    payload_json: format!(r#"{{"id":"{id}"}}"#),
+                    created_at: format!("2026-12-12T00:00:0{seq}Z"),
+                })
+                .unwrap();
+        }
+
+        let deleted = store
+            .delete_messages_by_ids(
+                "dm:bot_grok",
+                &[
+                    "m1".to_string(),
+                    "m3".to_string(),
+                    "other1".to_string(),
+                    "nonexistent".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(deleted, 2);
+
+        let remaining_grok = store.list_messages("dm:bot_grok", 50).unwrap();
+        assert_eq!(remaining_grok.len(), 1);
+        assert_eq!(remaining_grok[0].id, "m2");
+
+        let remaining_codex = store.list_messages("dm:bot_codex", 50).unwrap();
+        assert_eq!(remaining_codex.len(), 1);
+        assert_eq!(remaining_codex[0].id, "other1");
     }
 
     #[test]

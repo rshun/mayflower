@@ -109,6 +109,17 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="mf-header-right">
+      <template v-if="store.activeTarget?.kind === 'dm' && store.activeBot">
+        <button
+          type="button"
+          class="mf-header-btn"
+          title="归档或重置当前 Bot 的 CLI 会话上下文（发送 /new，解决登录切换后旧 session 失效等问题）"
+          @click="store.resetActiveDmSession()"
+        >
+          🔄 新会话
+        </button>
+      </template>
+
       <template v-if="store.activeTarget?.kind === 'requirement' && store.activeProject">
         <button
           type="button"
@@ -140,6 +151,17 @@ onBeforeUnmount(() => {
           群内 Bot ({{ store.groupBots.length }})
         </button>
       </template>
+
+      <button
+        v-if="store.activeTarget && (store.activeMessages.length > 0 || store.isSelectingMessages)"
+        type="button"
+        class="mf-header-btn"
+        :class="{ active: store.isSelectingMessages }"
+        :title="store.isSelectingMessages ? '退出消息多选模式' : '多选并批量删除本地聊天记录'"
+        @click="store.toggleMessageSelectMode()"
+      >
+        {{ store.isSelectingMessages ? `✕ 退出多选 (${store.selectedMessageIds.length})` : "☑ 多选删除" }}
+      </button>
 
       <!-- 6-Palette Color Theme Switcher -->
       <div ref="paletteWrapRef" class="mf-palette-wrap">

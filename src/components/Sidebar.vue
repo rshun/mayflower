@@ -222,7 +222,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </svg>
         </span>
         <span>Mayflower</span>
-        <span class="mf-badge-v1">V0.3</span>
+        <span class="mf-badge-v1">V0.3.1</span>
       </div>
       <button
         type="button"
@@ -316,18 +316,17 @@ function statusBadgeLabel(status: RequirementStatus): string {
     <div class="mf-section mf-section-grow">
       <div class="mf-section-header">
         <span class="mf-group-title">
-          👥 {{ store.group.name }}
-          <span class="mf-mode-chip">{{ store.group.mode === "roundtable" ? "圆桌" : "@点名" }}</span>
-        </span>
-        <div class="mf-header-actions">
+          <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
           <button
             type="button"
-            class="mf-mini-btn"
-            title="管理群成员与模式"
+            class="mf-mode-chip clickable"
+            title="点击管理群成员与协同模式"
             @click="emit('open-group-modal')"
           >
-            成员({{ store.groupBots.length }})
+            {{ store.group.mode === "roundtable" ? "圆桌" : "@点名" }} · {{ store.groupBots.length }}
           </button>
+        </span>
+        <div class="mf-header-actions">
           <button
             type="button"
             class="mf-mini-btn"

@@ -242,6 +242,15 @@ fn delete_chat_messages(state: State<AppState>, chat_id: String) -> Result<usize
 }
 
 #[tauri::command]
+fn delete_messages_by_ids(
+    state: State<AppState>,
+    chat_id: String,
+    message_ids: Vec<String>,
+) -> Result<usize, String> {
+    state.store.delete_messages_by_ids(&chat_id, &message_ids)
+}
+
+#[tauri::command]
 fn discover_local_ai_projects(
     extra_scan_dir: Option<String>,
 ) -> Result<Vec<DiscoveredAiProject>, String> {
@@ -291,6 +300,7 @@ pub fn run() {
             set_local_bot_autostart,
             read_local_bot_log,
             delete_chat_messages,
+            delete_messages_by_ids,
             discover_local_ai_projects
         ])
         .run(tauri::generate_context!())

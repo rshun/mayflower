@@ -524,33 +524,72 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: var(--text-secondary);
   margin-bottom: 8px;
   padding: 0 4px;
+  white-space: nowrap;
+}
+
+.mf-section-header > span {
+  white-space: nowrap;
 }
 
 .mf-header-actions {
   display: flex;
-  gap: 5px;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mf-section-header .mf-mini-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mf-group-title {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mf-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .mf-mode-chip {
   font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
   background: var(--bg-surface);
   color: var(--text-secondary);
   box-shadow: var(--shadow-btn);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mf-mode-chip.clickable {
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.mf-mode-chip.clickable:hover {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.35);
+  color: var(--accent-text);
+  transform: translateY(-0.5px);
 }
 
 .mf-list,
@@ -1290,6 +1329,108 @@ select {
   outline: 2px solid var(--warning);
 }
 
+.mf-msg-row.select-mode {
+  cursor: pointer;
+  user-select: none;
+}
+
+.mf-msg-row.select-mode .mf-inline-buttons,
+.mf-msg-row.select-mode .mf-attachments button,
+.mf-msg-row.select-mode .mf-img-thumb {
+  pointer-events: none;
+}
+
+.mf-msg-row.select-mode .mf-bubble {
+  transition: transform 0.12s ease, box-shadow 0.12s ease, outline-color 0.12s ease;
+}
+
+.mf-msg-row.selected .mf-bubble {
+  outline: 2px solid var(--accent);
+  box-shadow: var(--shadow-card), 0 0 0 3px var(--accent-soft);
+}
+
+.mf-msg-checkbox {
+  width: 20px;
+  height: 20px;
+  margin-top: 8px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: var(--shadow-btn);
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.12s ease;
+}
+
+.mf-msg-checkbox:hover {
+  border-color: var(--accent);
+}
+
+.mf-msg-checkbox.checked {
+  background: var(--accent-grad);
+  border-color: transparent;
+  box-shadow: var(--shadow-btn-primary);
+}
+
+.mf-multiselect-bar {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.mf-multiselect-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mf-multiselect-badge {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.mf-multiselect-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.mf-multiselect-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mf-multiselect-confirm-text {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--danger-text);
+  margin-right: 2px;
+}
+
 .mf-msg-avatar {
   width: 33px;
   height: 33px;
@@ -1324,8 +1465,23 @@ select {
 }
 
 .mf-msg-user .mf-msg-time,
-.mf-msg-user .mf-reply-btn {
-  color: rgba(255, 255, 255, 0.8);
+.mf-msg-user .mf-reply-btn,
+.mf-msg-user .mf-msg-action-btn {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+.mf-msg-user .mf-msg-action-btn:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.mf-msg-user .mf-msg-action-btn.danger {
+  color: #ffe4e6;
+  background: rgba(190, 24, 60, 0.42);
+}
+
+.mf-msg-user .mf-msg-del-prompt {
+  color: #ffe4e6;
 }
 
 .mf-msg-user .mf-markdown a {
@@ -1363,6 +1519,46 @@ select {
 .mf-reply-btn:hover {
   color: var(--text-primary);
   opacity: 1;
+}
+
+.mf-bubble-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mf-msg-action-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0.82;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.mf-msg-action-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+  opacity: 1;
+}
+
+.mf-msg-action-btn.danger {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  font-weight: 650;
+  opacity: 1;
+}
+
+.mf-msg-del-prompt {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--danger-text);
+  white-space: nowrap;
 }
 
 .mf-quote-box {
@@ -2251,8 +2447,23 @@ select {
   padding: 4px 10px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.mf-mini-btn:disabled,
+.mf-header-btn:disabled,
+.mf-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.mf-header-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.38);
+  color: var(--accent-text);
 }
 
 .mf-mini-btn:hover,
