@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
@@ -287,10 +288,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
           }"
           @click="store.selectDM(bot.id)"
         >
-          <div class="mf-avatar" :style="{ backgroundColor: bot.color }">
-            {{ bot.avatar || "🤖" }}
+          <BotAvatar class="mf-avatar" :bot-id="bot.id">
             <span :class="botStatusDotClass(bot.id)" />
-          </div>
+          </BotAvatar>
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <span class="mf-bot-name">{{ bot.name }}</span>
@@ -346,10 +346,10 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-mode-chip clickable"
-            title="点击管理群成员与协同模式"
+            title="点击管理群成员"
             @click="emit('open-group-modal')"
           >
-            {{ store.group.mode === "roundtable" ? "圆桌" : "@点名" }} · {{ store.groupBots.length }}
+            @点名 · {{ store.groupBots.length }}
           </button>
         </span>
         <div class="mf-header-actions">

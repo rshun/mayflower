@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   BotConfig,
@@ -18,7 +19,8 @@ const store = useWorkbenchStore();
 const busyLifecycle = ref(false);
 const togglingAutostart = ref(false);
 const checkingUpgrade = ref(false);
-const runningUpgrade = ref(false);
+const runningUpgrade = ref<BotUpgradeTarget | null>(null);
+let panelGeneration = 0;
 const upgradeInfo = ref<BotUpgradeCheckInfo | null>(null);
 const upgradeError = ref<string | null>(null);
 const upgradeSummary = ref<string | null>(null);
@@ -45,9 +47,19 @@ const isOnline = computed(() => runtime.value?.status === "online");
 const isConnecting = computed(() => runtime.value?.status === "connecting");
 const isManaged = computed(() => Boolean(bot.value?.exePath && bot.value?.dir));
 
-const hasAnyUpdate = computed(() =>
-  Boolean(upgradeInfo.value?.bot_update_available || upgradeInfo.value?.cli_update_available),
-);
+// agent-bot v0.9.1 does not send DirectUpdateReady. agy checks for updates on invocation.
+const directCLI = computed(() => {
+  const info = upgradeInfo.value;
+  return info?.cli_supported && !info.cli_latest && /^Antigravity( CLI)?$/i.test(info.cli_display);
+});
+const canUpdateCLI = computed(() => {
+  const info = upgradeInfo.value;
+  return info?.cli_supported && info.cli_writable && !info.cli_error &&
+    (info.cli_update_available || directCLI.value);
+});
+const canUpdateBot = computed(() => upgradeInfo.value?.bot_update_available && upgradeInfo.value.bot_writable);
+const hasAnyUpdate = computed(() => canUpdateBot.value || canUpdateCLI.value);
+const upgradeBusy = computed(() => !isOnline.value || checkingUpgrade.value || !!runningUpgrade.value);
 
 function stopLogTimer(): void {
   if (logPollTimer !== null) {
@@ -116,35 +128,67 @@ async function handleToggleAutostart(): Promise<void> {
 }
 
 async function handleCheckUpgrade(): Promise<void> {
-  if (!bot.value || checkingUpgrade.value) return;
+  if (!bot.value || upgradeBusy.value) return;
+  const generation = panelGeneration;
   checkingUpgrade.value = true;
   upgradeError.value = null;
+  upgradeSummary.value = null;
   try {
-    upgradeInfo.value = await store.checkManagedBotUpgrade(bot.value.id);
+    const info = await store.checkManagedBotUpgrade(bot.value.id);
+    if (generation === panelGeneration) upgradeInfo.value = info;
   } catch (err) {
+    if (generation !== panelGeneration) return;
+    upgradeInfo.value = null;
     upgradeError.value = err instanceof Error ? err.message : "检查更新失败";
   } finally {
-    checkingUpgrade.value = false;
+    if (generation === panelGeneration) checkingUpgrade.value = false;
   }
 }
 
 async function handleRunUpgrade(target: BotUpgradeTarget): Promise<void> {
-  if (!bot.value || runningUpgrade.value) return;
-  runningUpgrade.value = true;
+  if (!bot.value || upgradeBusy.value || !upgradeInfo.value) return;
+  const generation = panelGeneration;
+  const id = bot.value.id;
+  const before = upgradeInfo.value;
+  runningUpgrade.value = target;
   upgradeError.value = null;
   upgradeSummary.value = null;
   try {
     const expectedTag =
       target === "bot" || target === "all" ? upgradeInfo.value?.bot_latest || "" : "";
-    const res = await store.triggerManagedBotUpgrade(bot.value.id, target, expectedTag);
-    upgradeSummary.value = res.summary || "更新指令已执行";
-    if (!res.restarting) {
-      await handleCheckUpgrade();
+    const res = await store.triggerManagedBotUpgrade(id, target, expectedTag);
+    if (generation !== panelGeneration) return;
+    if (res.restarting) {
+      upgradeSummary.value = res.summary || "Bot 正在重启";
+      return;
     }
+    const after = await store.checkManagedBotUpgrade(id);
+    if (generation !== panelGeneration) return;
+    upgradeInfo.value = after;
+    if (target !== "bot") {
+      if (after.cli_error || !after.cli_current) {
+        upgradeError.value = after.cli_error || "更新后无法读取 CLI 版本，请重新检查";
+        return;
+      }
+      if (after.cli_update_available ||
+          (before.cli_update_available && after.cli_current === before.cli_current)) {
+        const hint = /codex/i.test(before.cli_display)
+          ? "请检查 CODEX_BIN 是否指向 npm 安装的 Codex。"
+          : "请检查服务端 CLI 安装路径和写入权限。";
+        upgradeError.value = `当前 CLI 仍为 ${after.cli_current}，未完成更新。${hint}`;
+        return;
+      }
+      if (target === "cli" && directCLI.value && before.cli_current === after.cli_current) {
+        upgradeSummary.value = `已执行 agy update，版本未变化（${after.cli_current}）`;
+        return;
+      }
+    }
+    upgradeSummary.value = res.summary || "更新指令已执行";
   } catch (err) {
+    if (generation !== panelGeneration) return;
     upgradeError.value = err instanceof Error ? err.message : "执行更新失败";
   } finally {
-    runningUpgrade.value = false;
+    if (generation === panelGeneration) runningUpgrade.value = null;
   }
 }
 
@@ -188,6 +232,9 @@ async function sendQuickCommandToDm(cmdText: string): Promise<void> {
 watch(
   () => [props.open, props.botId],
   ([isOpen]) => {
+    panelGeneration++;
+    checkingUpgrade.value = false;
+    runningUpgrade.value = null;
     upgradeInfo.value = null;
     upgradeError.value = null;
     upgradeSummary.value = null;
@@ -230,9 +277,7 @@ onBeforeUnmount(() => {
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div class="mf-ops-title-wrap">
-          <span class="mf-ops-avatar" :style="{ backgroundColor: bot.color }">
-            {{ bot.avatar || "🤖" }}
-          </span>
+          <BotAvatar class="mf-ops-avatar" :bot-id="bot.id" />
           <div>
             <h3>{{ bot.name }} — 实例运维控制台</h3>
             <div class="mf-ops-subtitle">
@@ -337,7 +382,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="mf-mini-btn"
-              :disabled="!isOnline || checkingUpgrade || runningUpgrade"
+              :disabled="upgradeBusy"
               @click="handleCheckUpgrade"
             >
               {{ checkingUpgrade ? "检查中…" : "🔍 检查更新" }}
@@ -383,12 +428,15 @@ onBeforeUnmount(() => {
               <div v-if="upgradeInfo.cli_supported" class="mf-upgrade-item">
                 <div class="mf-upgrade-name">
                   <span>{{ upgradeInfo.cli_display || "底层引擎 CLI" }}</span>
+                  <span v-if="upgradeInfo.cli_error" class="mf-ver-badge">检查失败</span>
                   <span
-                    v-if="upgradeInfo.cli_update_available"
+                    v-else-if="upgradeInfo.cli_update_available"
                     class="mf-ver-badge update"
                   >
                     可更新
                   </span>
+                  <span v-else-if="directCLI" class="mf-ver-badge">按需检查</span>
+                  <span v-else-if="!upgradeInfo.cli_latest" class="mf-ver-badge">未知</span>
                   <span v-else class="mf-ver-badge ok">最新</span>
                 </div>
                 <div class="mf-upgrade-ver">
@@ -411,35 +459,29 @@ onBeforeUnmount(() => {
                 type="button"
                 class="mf-btn"
                 :class="{ primary: hasAnyUpdate }"
-                :disabled="runningUpgrade || !hasAnyUpdate"
-                @click="handleRunUpgrade('all')"
+                :disabled="upgradeBusy || !hasAnyUpdate"
+                @click="handleRunUpgrade(canUpdateBot ? (canUpdateCLI ? 'all' : 'bot') : 'cli')"
               >
-                {{ runningUpgrade ? "正在升级…" : "⬆ 一键升级全部" }}
+                {{ runningUpgrade === "all" ? "正在升级…" : "⬆ 一键升级全部" }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn"
                 :disabled="
-                  runningUpgrade ||
-                  !upgradeInfo.bot_update_available ||
-                  !upgradeInfo.bot_writable
+                  upgradeBusy || !canUpdateBot
                 "
                 @click="handleRunUpgrade('bot')"
               >
-                仅升级 Bot
+                {{ runningUpgrade === "bot" ? "正在升级 Bot…" : "仅升级 Bot" }}
               </button>
               <button
                 v-if="upgradeInfo.cli_supported"
                 type="button"
                 class="mf-mini-btn"
-                :disabled="
-                  runningUpgrade ||
-                  !upgradeInfo.cli_update_available ||
-                  !upgradeInfo.cli_writable
-                "
+                :disabled="upgradeBusy || !canUpdateCLI"
                 @click="handleRunUpgrade('cli')"
               >
-                仅升级 CLI
+                {{ runningUpgrade === "cli" ? "正在更新 CLI…" : directCLI ? "检查并更新 CLI" : "仅升级 CLI" }}
               </button>
               <span
                 v-if="upgradeInfo.auto_upgrade"
@@ -454,7 +496,7 @@ onBeforeUnmount(() => {
           </template>
 
           <div v-if="upgradeSummary" class="mf-ops-alert ok">
-            ✅ {{ upgradeSummary }}
+            {{ upgradeSummary }}
           </div>
         </section>
 

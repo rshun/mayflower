@@ -19,7 +19,6 @@ import type {
   DesktopEventEnvelope,
   DiscoveredAiProject,
   DiscoveredLocalBot,
-  GroupMode,
   InlineButton,
   PersistedWorkbenchState,
   ProjectExportBundle,
@@ -167,7 +166,7 @@ function createInitialState(): PersistedWorkbenchState {
       id: "default",
       name: "默认群组",
       botIds: [codexId, agyId],
-      mode: "roundtable",
+      mode: "mention",
       maxTurns: 4,
     },
     projects: [
@@ -223,7 +222,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     id: "default",
     name: "默认群组",
     botIds: [],
-    mode: "roundtable",
+    mode: "mention",
     maxTurns: 4,
   });
   const projects = ref<ProjectItem[]>([]);
@@ -244,7 +243,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.3");
+  const appVersion = ref<string>("0.3.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const checkingAppUpdate = ref<boolean>(false);
   const appUpdateModalOpen = ref<boolean>(false);
@@ -434,7 +433,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     applyThemeToDom();
 
     bots.value = loaded.bots;
-    group.value = loaded.group;
+    group.value = { ...loaded.group, mode: "mention" };
     projects.value = loaded.projects.map((p) => ({
       ...p,
       icon: p.icon || "📁",
@@ -493,7 +492,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.3").then((ver) => {
+    void getAppVersionNative("0.3.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1242,7 +1241,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             group_member: memberSet.has(b.id),
             group_enabled: true,
             group_mode: group.value.mode,
-            group_max_turns: group.value.maxTurns,
           });
         }),
     );
@@ -1487,8 +1485,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const bot = bots.value.find((b) => b.id === botId);
     if (!bot) throw new Error("未找到对应 Bot 实例");
     const res = await runBotUpgrade(bot, target, expectedTag);
-    showToast(`✅ ${res.summary || "在线更新已完成"}`, 4500);
     if (res.restarting) {
+      showToast("Bot 正在重启，重新连接后请核对版本", 4500);
       connections.get(bot.id)?.disconnect(false);
       ensureRuntime(bot.id).status = "connecting";
       scheduleReconnectProbes(bot.id, [900, 2200, 4200, 6500]);
@@ -1542,16 +1540,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   // --- Default Group settings ---
-  async function updateGroupSettings(patch: {
-    botIds?: string[];
-    mode?: GroupMode;
-    maxTurns?: number;
-  }): Promise<void> {
-    if (patch.botIds) group.value.botIds = [...patch.botIds];
-    if (patch.mode) group.value.mode = patch.mode;
-    if (typeof patch.maxTurns === "number") {
-      group.value.maxTurns = Math.min(12, Math.max(1, patch.maxTurns));
-    }
+  async function updateGroupSettings(patch: { botIds: string[] }): Promise<void> {
+    group.value.botIds = [...patch.botIds];
     await saveState();
     if (activeRequirement.value) {
       await syncRequirementContext(activeRequirement.value.id);
