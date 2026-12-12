@@ -15,8 +15,15 @@ let resizeObserver: ResizeObserver | null = null;
 // Virtualized window slicing for long chats with anti-jitter bottom anchoring
 const WINDOW_SIZE = 120;
 const visibleStart = ref(0);
+const lastSelectedAnchorId = ref<string | null>(null);
+const batchConfirmKind = ref<"selected" | "all" | null>(null);
+const singleDeleteConfirmId = ref<string | null>(null);
 
 const totalMessages = computed(() => store.activeMessages.length);
+const selectedSet = computed(() => new Set(store.selectedMessageIds));
+const isAllSelected = computed(
+  () => totalMessages.value > 0 && store.selectedMessageIds.length >= totalMessages.value,
+);
 const renderedMessages = computed(() => {
   const list = store.activeMessages;
   if (list.length <= WINDOW_SIZE) return list;
@@ -75,6 +82,66 @@ function startReply(msg: ChatMessage): void {
   };
 }
 
+function startMultiSelectFrom(msg: ChatMessage): void {
+  singleDeleteConfirmId.value = null;
+  batchConfirmKind.value = null;
+  lastSelectedAnchorId.value = msg.id;
+  store.enterMessageSelectMode(msg.id);
+}
+
+function handleMessageRowClick(ev: MouseEvent, msg: ChatMessage): void {
+  if (!store.isSelectingMessages) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest("a, .mf-copy-btn")) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  batchConfirmKind.value = null;
+
+  const all = store.activeMessages;
+  if (ev.shiftKey && lastSelectedAnchorId.value) {
+    const anchorIdx = all.findIndex((m) => m.id === lastSelectedAnchorId.value);
+    const curIdx = all.findIndex((m) => m.id === msg.id);
+    if (anchorIdx >= 0 && curIdx >= 0) {
+      const [from, to] = anchorIdx <= curIdx ? [anchorIdx, curIdx] : [curIdx, anchorIdx];
+      const rangeIds = all.slice(from, to + 1).map((m) => m.id);
+      store.setMessagesSelected(rangeIds, true);
+      lastSelectedAnchorId.value = msg.id;
+      return;
+    }
+  }
+
+  store.toggleMessageSelected(msg.id);
+  lastSelectedAnchorId.value = msg.id;
+}
+
+function toggleSelectAll(): void {
+  batchConfirmKind.value = null;
+  if (isAllSelected.value) {
+    store.setMessagesSelected(
+      store.activeMessages.map((m) => m.id),
+      false,
+    );
+  } else {
+    store.selectAllActiveMessages();
+  }
+}
+
+async function confirmBatchDelete(): Promise<void> {
+  const mode = batchConfirmKind.value;
+  batchConfirmKind.value = null;
+  if (mode === "all") {
+    await store.clearActiveChatMessages();
+  } else if (mode === "selected") {
+    await store.deleteSelectedMessages();
+  }
+}
+
+async function confirmSingleDelete(msgId: string): Promise<void> {
+  singleDeleteConfirmId.value = null;
+  if (!store.activeChatId) return;
+  await store.deleteMessagesByIds(store.activeChatId, [msgId]);
+}
+
 function formatElapsed(startedAt: number): string {
   const secs = Math.max(1, Math.floor((nowTick.value - startedAt) / 1000));
   if (secs < 60) return `${secs}s`;
@@ -88,10 +155,25 @@ function isButtonPending(msg: ChatMessage, command: string): boolean {
 watch(
   () => store.activeChatId,
   async () => {
+    batchConfirmKind.value = null;
+    singleDeleteConfirmId.value = null;
+    lastSelectedAnchorId.value = null;
     stickToBottom.value = true;
     syncWindowToBottom();
     await nextTick();
     scrollToBottom(true);
+  },
+);
+
+watch(
+  () => store.isSelectingMessages,
+  (selecting) => {
+    if (!selecting) {
+      batchConfirmKind.value = null;
+      lastSelectedAnchorId.value = null;
+    } else {
+      singleDeleteConfirmId.value = null;
+    }
   },
 );
 
@@ -144,6 +226,56 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="containerRef" class="mf-message-list" @scroll="handleScroll" @click="handleContentClick">
+    <!-- Sticky Multi-Select Batch Deletion Bar -->
+    <div v-if="store.isSelectingMessages" class="mf-multiselect-bar" @click.stop>
+      <div class="mf-multiselect-info">
+        <span class="mf-multiselect-badge">
+          已选 {{ store.selectedMessageIds.length }} / {{ totalMessages }} 条
+        </span>
+        <span class="mf-multiselect-hint">点击消息勾选，按住 Shift 点击可连选区间</span>
+      </div>
+
+      <div v-if="batchConfirmKind" class="mf-multiselect-actions">
+        <span class="mf-multiselect-confirm-text">
+          {{
+            batchConfirmKind === "all"
+              ? `确认清空全部 ${totalMessages} 条本地消息？`
+              : `确认删除已选的 ${store.selectedMessageIds.length} 条消息？`
+          }}
+        </span>
+        <button type="button" class="mf-mini-btn" @click="batchConfirmKind = null">取消</button>
+        <button type="button" class="mf-mini-btn danger" @click="confirmBatchDelete">
+          确认删除
+        </button>
+      </div>
+
+      <div v-else class="mf-multiselect-actions">
+        <button type="button" class="mf-mini-btn" @click="toggleSelectAll">
+          {{ isAllSelected ? "取消全选" : "全选" }}
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :disabled="totalMessages === 0"
+          title="一键清空当前会话所有本地记录"
+          @click="batchConfirmKind = 'all'"
+        >
+          🧹 清空全部
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn danger"
+          :disabled="store.selectedMessageIds.length === 0"
+          @click="batchConfirmKind = 'selected'"
+        >
+          🗑 删除所选 ({{ store.selectedMessageIds.length }})
+        </button>
+        <button type="button" class="mf-mini-btn" @click="store.exitMessageSelectMode()">
+          完成
+        </button>
+      </div>
+    </div>
+
     <div v-if="hasOlderHidden" class="mf-load-older">
       <button type="button" class="mf-mini-btn" @click="loadOlderWindow">加载更早消息</button>
     </div>
@@ -187,9 +319,27 @@ onBeforeUnmount(() => {
       class="mf-msg-row"
       :class="[
         `mf-msg-${msg.senderType}`,
-        { highlighted: store.highlightedMessageId === msg.id },
+        {
+          highlighted: store.highlightedMessageId === msg.id,
+          'select-mode': store.isSelectingMessages,
+          selected: store.isSelectingMessages && selectedSet.has(msg.id),
+        },
       ]"
+      @click="handleMessageRowClick($event, msg)"
     >
+      <button
+        v-if="store.isSelectingMessages"
+        type="button"
+        class="mf-msg-checkbox"
+        :class="{ checked: selectedSet.has(msg.id) }"
+        :aria-checked="selectedSet.has(msg.id)"
+        role="checkbox"
+        title="勾选/取消勾选该条消息（Shift+点击连选）"
+        @click.stop="handleMessageRowClick($event, msg)"
+      >
+        <span v-if="selectedSet.has(msg.id)">✓</span>
+      </button>
+
       <div
         v-if="msg.senderType === 'bot'"
         class="mf-msg-avatar"
@@ -202,9 +352,54 @@ onBeforeUnmount(() => {
         <div class="mf-bubble-meta">
           <span class="mf-sender-name">{{ msg.senderName }}</span>
           <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
-          <button type="button" class="mf-reply-btn" title="引用回复" @click="startReply(msg)">
-            ↩ 回复
-          </button>
+
+          <template v-if="!store.isSelectingMessages">
+            <template v-if="singleDeleteConfirmId === msg.id">
+              <span class="mf-bubble-actions" @click.stop>
+                <span class="mf-msg-del-prompt">删除此条？</span>
+                <button
+                  type="button"
+                  class="mf-msg-action-btn"
+                  @click.stop="singleDeleteConfirmId = null"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="mf-msg-action-btn danger"
+                  @click.stop="confirmSingleDelete(msg.id)"
+                >
+                  确认
+                </button>
+              </span>
+            </template>
+            <span v-else class="mf-bubble-actions">
+              <button
+                type="button"
+                class="mf-msg-action-btn"
+                title="引用回复"
+                @click.stop="startReply(msg)"
+              >
+                ↩ 回复
+              </button>
+              <button
+                type="button"
+                class="mf-msg-action-btn"
+                title="多选批量删除消息"
+                @click.stop="startMultiSelectFrom(msg)"
+              >
+                ☑ 多选
+              </button>
+              <button
+                type="button"
+                class="mf-msg-action-btn"
+                title="删除此条消息"
+                @click.stop="singleDeleteConfirmId = msg.id"
+              >
+                🗑
+              </button>
+            </span>
+          </template>
         </div>
 
         <div v-if="msg.replyTo" class="mf-quote-box">

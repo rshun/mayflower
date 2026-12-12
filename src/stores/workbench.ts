@@ -37,6 +37,7 @@ import {
 } from "@/utils/id";
 import {
   acquireProjectWriteLock,
+  deletePersistedMessagesByIds,
   deletePersistedMessagesForChat,
   discoverLocalAiProjects,
   discoverLocalBots,
@@ -68,6 +69,30 @@ import {
 function isPlaceholderToken(token: string): boolean {
   const t = (token || "").trim();
   return !t || /^your_[a-z0-9_]+_here$/i.test(t);
+}
+
+/**
+ * Detects backend CLI replies indicating a cached session UUID does not exist remotely/locally
+ * (e.g. Grok CLI after `grok login` trying to `-r <uuid>` a pre-login unpersisted session).
+ */
+export function isMissingRemoteSessionReply(text: string): boolean {
+  const trimmed = (text || "").trim();
+  if (!trimmed) return false;
+  if (/no saved copy of session\s+\S+\s+was found/i.test(trimmed)) return true;
+  if (/run\s+grok\s+--resume\s+to\s+pick\s+a\s+session/i.test(trimmed)) return true;
+  return /^处理失败：.*\b(session|conversation|thread)\b.*(not found|was found remotely|does not exist|no such)/i.test(
+    trimmed,
+  );
+}
+
+function attachStaleSessionRecoveryButton(msg: ChatMessage): void {
+  if (msg.senderType !== "bot" || !isMissingRemoteSessionReply(msg.text)) return;
+  const hasNewBtn = msg.buttons?.some((row) => row.some((b) => b.command.trim() === "/new"));
+  if (hasNewBtn) return;
+  const resetRow: InlineButton[] = [
+    { label: "🔄 重置失效会话 (/new)", command: "/new", style: "primary" },
+  ];
+  msg.buttons = msg.buttons && msg.buttons.length > 0 ? [...msg.buttons, resetRow] : [resetRow];
 }
 
 function defaultAppearanceForEngine(
@@ -207,9 +232,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const highlightedMessageId = ref<string | null>(null);
   const lightboxImageUrl = ref<string | null>(null);
   const toastMessage = ref<string | null>(null);
+  const isSelectingMessages = ref<boolean>(false);
+  const selectedMessageIds = ref<string[]>([]);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
+  const staleSessionHealAt = new Map<string, number>();
   const connections = new Map<string, BotConnection>();
   let initialized = false;
   let toastTimer: number | null = null;
@@ -454,16 +482,114 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function loadChatHistory(chatId: string): Promise<void> {
     if (!chatId) return;
     const rows = await loadMessagesForChat(chatId, 500);
-    messagesByChat[chatId] = rows;
     for (const m of rows) {
+      attachStaleSessionRecoveryButton(m);
       if (m.botId && m.seqId) {
         seenBotSeqs.add(`${m.botId}:${m.seqId}`);
       }
     }
+    messagesByChat[chatId] = rows;
+  }
+
+  function enterMessageSelectMode(initialMsgId?: string): void {
+    isSelectingMessages.value = true;
+    selectedMessageIds.value = initialMsgId ? [initialMsgId] : [];
+  }
+
+  function exitMessageSelectMode(): void {
+    isSelectingMessages.value = false;
+    selectedMessageIds.value = [];
+  }
+
+  function toggleMessageSelectMode(): void {
+    if (isSelectingMessages.value) {
+      exitMessageSelectMode();
+    } else {
+      enterMessageSelectMode();
+    }
+  }
+
+  function toggleMessageSelected(msgId: string): void {
+    if (!msgId) return;
+    const idx = selectedMessageIds.value.indexOf(msgId);
+    if (idx >= 0) {
+      selectedMessageIds.value.splice(idx, 1);
+    } else {
+      selectedMessageIds.value.push(msgId);
+    }
+  }
+
+  function setMessagesSelected(msgIds: string[], selected: boolean): void {
+    if (msgIds.length === 0) return;
+    const set = new Set(selectedMessageIds.value);
+    for (const id of msgIds) {
+      if (!id) continue;
+      if (selected) {
+        set.add(id);
+      } else {
+        set.delete(id);
+      }
+    }
+    selectedMessageIds.value = Array.from(set);
+  }
+
+  function selectAllActiveMessages(): void {
+    selectedMessageIds.value = activeMessages.value.map((m) => m.id);
+  }
+
+  async function deleteMessagesByIds(chatId: string, messageIds: string[]): Promise<number> {
+    const cleanIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
+    if (!chatId || cleanIds.length === 0) return 0;
+
+    const idSet = new Set(cleanIds);
+    const curList = messagesByChat[chatId] || [];
+    const beforeCount = curList.length;
+    messagesByChat[chatId] = curList.filter((m) => !idSet.has(m.id));
+    const removedInMem = beforeCount - messagesByChat[chatId].length;
+
+    if (replyDraft.value && idSet.has(replyDraft.value.messageId)) {
+      replyDraft.value = null;
+    }
+    if (highlightedMessageId.value && idSet.has(highlightedMessageId.value)) {
+      highlightedMessageId.value = null;
+    }
+
+    const persistedRemoved = await deletePersistedMessagesByIds(chatId, cleanIds);
+    selectedMessageIds.value = selectedMessageIds.value.filter((id) => !idSet.has(id));
+    if (selectedMessageIds.value.length === 0 || (messagesByChat[chatId]?.length || 0) === 0) {
+      exitMessageSelectMode();
+    }
+
+    const count = Math.max(removedInMem, persistedRemoved);
+    showToast(`🗑 已删除 ${count} 条消息`);
+    return count;
+  }
+
+  async function deleteSelectedMessages(): Promise<number> {
+    const cid = activeChatId.value;
+    if (!cid || selectedMessageIds.value.length === 0) return 0;
+    const ids = [...selectedMessageIds.value];
+    const count = await deleteMessagesByIds(cid, ids);
+    exitMessageSelectMode();
+    return count;
+  }
+
+  async function clearActiveChatMessages(): Promise<void> {
+    const cid = activeChatId.value;
+    if (!cid) return;
+    messagesByChat[cid] = [];
+    if (replyDraft.value) {
+      replyDraft.value = null;
+    }
+    highlightedMessageId.value = null;
+    await deletePersistedMessagesForChat(cid);
+    exitMessageSelectMode();
+    showToast("🧹 已清空当前会话的全部本地消息");
   }
 
   async function selectDM(botId: string): Promise<void> {
     const cid = dmChatId(botId);
+    exitMessageSelectMode();
     activeTarget.value = { kind: "dm", botId, chatId: cid };
     unreadByChat[cid] = 0;
     replyDraft.value = null;
@@ -475,6 +601,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function selectRequirement(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    exitMessageSelectMode();
     activeTarget.value = {
       kind: "requirement",
       groupId: req.groupId,
@@ -527,6 +654,95 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       list.push(msg);
     }
     await persistMessage(msg);
+  }
+
+  async function maybeAutoHealStaleSession(
+    botId: string,
+    chatId: string,
+    errorMsg: ChatMessage,
+  ): Promise<void> {
+    if (!isMissingRemoteSessionReply(errorMsg.text)) return;
+
+    // Only auto-heal live events (within 45s) so historical catch-up events never trigger /new on boot
+    const createdMs = Date.parse(errorMsg.createdAt);
+    if (Number.isFinite(createdMs) && Math.abs(Date.now() - createdMs) > 45_000) {
+      return;
+    }
+
+    const healKey = `${botId}:${chatId}`;
+    const lastHeal = staleSessionHealAt.get(healKey) || 0;
+    if (Date.now() - lastHeal < 30_000) {
+      return;
+    }
+    staleSessionHealAt.set(healKey, Date.now());
+
+    const conn = connections.get(botId);
+    if (!conn || ensureRuntime(botId).status !== "online") {
+      return;
+    }
+
+    const bot = bots.value.find((b) => b.id === botId);
+    const isGroup = chatId.startsWith("grp:");
+    const list = messagesByChat[chatId] || [];
+    let retryCandidate: ChatMessage | undefined;
+    if (!isGroup) {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const cand = list[i];
+        if (cand.senderType === "user") {
+          const candMs = Date.parse(cand.createdAt);
+          const freshEnough = !Number.isFinite(candMs) || Date.now() - candMs < 90_000;
+          const plainText = cand.text.trim();
+          const hasAttachments = Boolean(cand.attachments && cand.attachments.length > 0);
+          if (freshEnough && plainText && !plainText.startsWith("/") && !hasAttachments) {
+            retryCandidate = cand;
+          }
+          break;
+        }
+      }
+    }
+
+    try {
+      await conn.sendMessage({
+        chat_id: chatId,
+        message_id: createId("heal_new"),
+        idempotency_key: createIdempotencyKey("heal_new"),
+        sender_name: "你",
+        is_group: isGroup,
+        text: "/new",
+        direct_bot_callback: true,
+      });
+
+      if (retryCandidate) {
+        showToast(
+          `🔄 检测到「${bot?.name || botId}」旧会话 ID 未在远端保存，已自动重置会话并重新发送…`,
+          4200,
+        );
+        await new Promise((resolve) => window.setTimeout(resolve, 240));
+        await conn.sendMessage({
+          chat_id: chatId,
+          message_id: createId("heal_retry"),
+          idempotency_key: createIdempotencyKey("heal_retry"),
+          sender_name: "你",
+          is_group: false,
+          text: retryCandidate.text,
+          reply_to_text: retryCandidate.replyTo?.excerpt,
+          mentions: extractMentions(retryCandidate.text),
+        });
+      } else {
+        showToast(
+          `🔄 已自动重置「${bot?.name || botId}」失效的旧会话 ID，直接继续发送消息即可正常对话`,
+          4200,
+        );
+      }
+    } catch {
+      // Keep the inline [🔄 重置失效会话 (/new)] button available for manual retry
+    }
+  }
+
+  async function resetActiveDmSession(): Promise<void> {
+    const target = activeTarget.value;
+    if (!target || target.kind !== "dm") return;
+    await sendChatMessage("/new");
   }
 
   async function handleBotEvent(botId: string, ev: DesktopEventEnvelope): Promise<void> {
@@ -603,9 +819,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           text: String(p.text || ""),
           createdAt: ev.created_at || new Date().toISOString(),
         };
+        attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
         await maybeReleaseProjectLock(chatId);
         notifyIfInactive(chatId, senderName, msg.text);
+        void maybeAutoHealStaleSession(botId, chatId, msg);
         break;
       }
       case "progress_delete": {
@@ -654,9 +872,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           buttons: rawButtons,
           createdAt: ev.created_at || new Date().toISOString(),
         };
+        attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
         await maybeReleaseProjectLock(chatId);
         notifyIfInactive(chatId, senderName, msg.text);
+        void maybeAutoHealStaleSession(botId, chatId, msg);
         break;
       }
       case "file": {
@@ -1657,6 +1877,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     highlightedMessageId,
     lightboxImageUrl,
     toastMessage,
+    isSelectingMessages,
+    selectedMessageIds,
     pendingButtonKeys,
     bootstrap,
     setThemeMode,
@@ -1665,6 +1887,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     selectDM,
     selectRequirement,
     navigateToChatId,
+    enterMessageSelectMode,
+    exitMessageSelectMode,
+    toggleMessageSelectMode,
+    toggleMessageSelected,
+    setMessagesSelected,
+    selectAllActiveMessages,
+    deleteMessagesByIds,
+    deleteSelectedMessages,
+    clearActiveChatMessages,
+    resetActiveDmSession,
     sendChatMessage,
     clickInlineButton,
     cancelActiveExecution,
