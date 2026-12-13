@@ -151,6 +151,14 @@ export async function setWebviewZoomNative(scale: number): Promise<number> {
   }
   return clamped;
 }
+
+export async function listenWindowMetricsChanged(onChange: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("window-metrics-changed", () => {
+    onChange();
+  });
+}
 const LS_MSGS_PREFIX = "mayflower:msgs:";
 const LS_CURSOR_PREFIX = "mayflower:cursor:";
 const browserLocks = new Map<string, ProjectWriteLock>();
@@ -487,7 +495,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.4.2"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.4.3"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -499,7 +507,7 @@ export async function getAppVersionNative(fallback = "0.4.2"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.4.2"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.4.3"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
