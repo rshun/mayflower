@@ -25,6 +25,9 @@ const categoryIcons = computed(() => {
   return found ? found.icons : ICON_CATEGORIES[0].icons;
 });
 
+const bgCharCount = computed(() => background.value.length);
+const bgLineCount = computed(() => (background.value ? background.value.split(/\r?\n/).length : 0));
+
 watch(
   () => [props.open, props.editingProject],
   () => {
@@ -125,103 +128,115 @@ async function handleSave(): Promise<void> {
 
 <template>
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
-    <div class="mf-modal mf-modal-wide">
+    <div class="mf-modal mf-modal-project">
       <div class="mf-modal-header">
         <h3>{{ editingProject ? "工作项目设置" : "新建工作项目" }} · {{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-modal-body">
-        <div class="mf-field">
-          <label for="project-name">项目图标与名称</label>
-          <div class="mf-project-title-row">
-            <input
-              v-model="icon"
-              type="text"
-              aria-label="项目图标"
-              @focus="($event.target as HTMLInputElement).select()"
-              class="mf-input mf-project-icon-input"
-              title="输入任意 Emoji 或从下方分类选择"
-            />
-            <input
-              id="project-name"
-              v-model="name"
-              type="text"
-              class="mf-input"
-              placeholder="项目名称，例如 mayflower-app"
-              ref="nameInput"
-            />
+      <div class="mf-modal-body mf-project-modal-body">
+        <div class="mf-project-modal-grid">
+          <div class="mf-project-col-left">
+            <div class="mf-field">
+              <label for="project-name">项目图标与名称</label>
+              <div class="mf-project-title-row">
+                <input
+                  v-model="icon"
+                  type="text"
+                  aria-label="项目图标"
+                  @focus="($event.target as HTMLInputElement).select()"
+                  class="mf-input mf-project-icon-input"
+                  title="输入任意 Emoji 或从下方分类选择"
+                />
+                <input
+                  id="project-name"
+                  v-model="name"
+                  type="text"
+                  class="mf-input"
+                  placeholder="项目名称，例如 mayflower-app"
+                  ref="nameInput"
+                />
+              </div>
+
+              <div class="mf-icon-cat-tabs" style="margin-top: 4px; margin-bottom: 2px">
+                <button
+                  v-for="cat in ICON_CATEGORIES"
+                  :key="cat.id"
+                  type="button"
+                  class="mf-icon-cat-tab"
+                  :class="{ active: activeIconCat === cat.id }"
+                  @click="activeIconCat = cat.id"
+                >
+                  {{ cat.label }}
+                </button>
+              </div>
+              <div class="mf-modal-icon-strip">
+                <button
+                  v-for="ic in categoryIcons"
+                  :key="ic"
+                  type="button"
+                  class="mf-icon-choice"
+                  :class="{ selected: icon === ic }"
+                  style="width: 30px"
+                  @click="icon = ic"
+                >
+                  {{ ic }}
+                </button>
+              </div>
+            </div>
+
+            <div class="mf-field">
+              <label>绑定本机工作目录（作为本项目文件相对路径根目录）</label>
+              <div class="mf-input-with-btn">
+                <input
+                  v-model="workDir"
+                  type="text"
+                  class="mf-input"
+                  placeholder="绝对路径，例如 /Users/you/src/project 或 C:\\src\\project"
+                />
+                <button type="button" class="mf-btn" @click="browseWorkDir">选择目录</button>
+              </div>
+            </div>
+
+            <div class="mf-field">
+              <div class="mf-label-row">
+                <label>项目级可写目录边界（每行一个绝对路径，留空表示仅只读）</label>
+                <button type="button" class="mf-mini-btn" @click="addWorkDirToWritable">
+                  + 将工作目录加入可写边界
+                </button>
+              </div>
+              <textarea
+                v-model="writeDirsText"
+                rows="3"
+                class="mf-textarea-field"
+                placeholder="仅列入此名单的目录允许 Bot 写入，不同项目之间完全隔离"
+              />
+            </div>
+
+            <label v-if="editingProject" class="mf-checkbox-line">
+              <input v-model="archived" type="checkbox" />
+              <span>归档该项目</span>
+            </label>
           </div>
 
-          <div class="mf-icon-cat-tabs" style="margin-top: 4px; margin-bottom: 2px">
-            <button
-              v-for="cat in ICON_CATEGORIES"
-              :key="cat.id"
-              type="button"
-              class="mf-icon-cat-tab"
-              :class="{ active: activeIconCat === cat.id }"
-              @click="activeIconCat = cat.id"
-            >
-              {{ cat.label }}
-            </button>
-          </div>
-          <div class="mf-modal-icon-strip">
-            <button
-              v-for="ic in categoryIcons"
-              :key="ic"
-              type="button"
-              class="mf-icon-choice"
-              :class="{ selected: icon === ic }"
-              style="width: 30px"
-              @click="icon = ic"
-            >
-              {{ ic }}
-            </button>
+          <div class="mf-project-col-right">
+            <div class="mf-field mf-project-bg-field">
+              <div class="mf-label-row">
+                <label for="project-bg-input">项目级背景说明（本项目下所有“话题”自动继承）</label>
+                <span class="mf-muted">{{ bgLineCount }} 行 · {{ bgCharCount }} 字</span>
+              </div>
+              <textarea
+                id="project-bg-input"
+                v-model="background"
+                class="mf-textarea-field mf-project-bg-textarea"
+                placeholder="填写架构约定、代码风格、业务背景、开发分支规范或 Skill/MCP 约束等共享上下文…"
+              />
+              <div class="mf-muted">
+                提示：在各话题顶部可通过「📎 项目背景: 开/关」按需控制是否随提问发送给模型。
+              </div>
+            </div>
           </div>
         </div>
-
-        <div class="mf-field">
-          <label>绑定本机工作目录（作为本项目文件相对路径根目录）</label>
-          <div class="mf-input-with-btn">
-            <input
-              v-model="workDir"
-              type="text"
-              class="mf-input"
-              placeholder="绝对路径，例如 /Users/you/src/project 或 C:\\src\\project"
-            />
-            <button type="button" class="mf-btn" @click="browseWorkDir">选择目录</button>
-          </div>
-        </div>
-
-        <div class="mf-field">
-          <div class="mf-label-row">
-            <label>项目级可写目录边界（每行一个绝对路径，留空表示仅只读）</label>
-            <button type="button" class="mf-mini-btn" @click="addWorkDirToWritable">
-              + 将工作目录加入可写边界
-            </button>
-          </div>
-          <textarea
-            v-model="writeDirsText"
-            rows="3"
-            class="mf-textarea-field"
-            placeholder="仅列入此名单的目录允许 Bot 写入，不同项目之间完全隔离"
-          />
-        </div>
-
-        <div class="mf-field">
-          <label>项目级背景说明（本项目下所有“话题”自动继承）</label>
-          <textarea
-            v-model="background"
-            rows="4"
-            class="mf-textarea-field"
-            placeholder="填写架构约定、代码风格、开发分支规范等共享上下文…"
-          />
-        </div>
-
-        <label v-if="editingProject" class="mf-checkbox-line">
-          <input v-model="archived" type="checkbox" />
-          <span>归档该项目</span>
-        </label>
       </div>
 
       <div class="mf-modal-footer">

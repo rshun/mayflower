@@ -481,3 +481,48 @@ export function apiTurns(
   }
   return recent;
 }
+
+export function resolveOrderedTargetBots<T extends { id: string }>(
+  availableBots: readonly T[],
+  explicitOrderIds?: readonly string[],
+): T[] {
+  if (!explicitOrderIds || explicitOrderIds.length === 0) {
+    return [...availableBots];
+  }
+  const byId = new Map<string, T>();
+  for (const bot of availableBots) {
+    byId.set(bot.id, bot);
+  }
+  const ordered: T[] = [];
+  const seen = new Set<string>();
+  for (const id of explicitOrderIds) {
+    if (seen.has(id)) continue;
+    const bot = byId.get(id);
+    if (bot) {
+      seen.add(id);
+      ordered.push(bot);
+    }
+  }
+  return ordered;
+}
+
+export function filterChatMessagesByBots(
+  messages: readonly ChatMessage[],
+  selectedBotIds: readonly string[],
+  opts?: { includeUser?: boolean },
+): ChatMessage[] {
+  if (selectedBotIds.length === 0) {
+    return [...messages];
+  }
+  const allowed = new Set(selectedBotIds);
+  const includeUser = Boolean(opts?.includeUser);
+  return messages.filter((msg) => {
+    if (msg.senderType === "bot") {
+      return Boolean(msg.botId && allowed.has(msg.botId));
+    }
+    if (includeUser && msg.senderType === "user") {
+      return true;
+    }
+    return false;
+  });
+}

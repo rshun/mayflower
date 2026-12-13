@@ -12,6 +12,7 @@ import {
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
+  resolveOrderedTargetBots,
 } from "@/services/apiChat";
 import {
   cancelApiChat,
@@ -43,6 +44,7 @@ import type {
   DiscoveredAiProject,
   DiscoveredLocalBot,
   InlineButton,
+  MultiBotDispatchMode,
   PersistedWorkbenchState,
   ProjectExportBundle,
   ProjectExportTopicEntry,
@@ -244,6 +246,7 @@ export interface PendingExternalSend {
   stagedProjectFiles?: ProjectFileEntry[];
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
+  dispatchMode?: MultiBotDispatchMode;
   bots: BotConfig[];
   firstTimeBots: BotConfig[];
   crossBotQuote?: {
@@ -292,7 +295,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.4.3");
+  const appVersion = ref<string>("0.4.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -306,6 +309,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const chatSystemPrompts = reactive<Record<string, string>>({});
   const includeProjectBgByChat = reactive<Record<string, boolean>>({});
   const shareGroupContextByChat = reactive<Record<string, boolean>>({});
+  const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
+  const dmGroupFolded = ref<boolean>(false);
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
@@ -574,6 +579,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       chatSystemPrompts: { ...chatSystemPrompts },
       includeProjectBgByChat: { ...includeProjectBgByChat },
       shareGroupContextByChat: { ...shareGroupContextByChat },
+      multiBotDispatchMode: multiBotDispatchMode.value,
+      dmGroupFolded: dmGroupFolded.value,
       bots: snapshotBots,
       group: group.value,
       projects: projects.value,
@@ -635,6 +642,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (loaded.shareGroupContextByChat) {
       Object.assign(shareGroupContextByChat, loaded.shareGroupContextByChat);
     }
+    multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
+    dmGroupFolded.value = loaded.dmGroupFolded === true;
     applyThemeToDom();
     void syncUiZoom();
     if (typeof window !== "undefined") {
@@ -730,7 +739,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
-    void getAppVersionNative("0.4.3").then((ver) => {
+    void getAppVersionNative("0.4.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1327,6 +1336,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   const apiPending = new Map<string, string>();
+  const sequentialQueues = new Map<string, { cancelled: boolean; botIds: Set<string> }>();
 
   async function readFileAsDataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
     return new Promise((resolve, reject) => {
@@ -1410,6 +1420,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         requestId,
         (chunk) => {
           if (apiPending.get(key) !== requestId) return;
+          if (chunk.reset) {
+            if (flushTimer !== null) {
+              window.clearTimeout(flushTimer);
+              flushTimer = null;
+            }
+            pendingDelta = "";
+            pendingReasoning = "";
+            flushedOnce = false;
+            const prog = progressByKey[key];
+            if (prog) {
+              prog.streamingText = "";
+              prog.streamingReasoning = "";
+              prog.text = chunk.statusText || "正在纯只读模式重新生成…";
+              prog.updatedAt = Date.now();
+            }
+            return;
+          }
           if (chunk.reasoningDelta) pendingReasoning += chunk.reasoningDelta;
           if (chunk.delta) pendingDelta += chunk.delta;
           if (!flushedOnce) {
@@ -1487,6 +1514,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       onConfirmed?: () => void;
       explicitTargetBotIds?: string[];
       stagedProjectFiles?: ProjectFileEntry[];
+      dispatchMode?: MultiBotDispatchMode;
     },
   ): Promise<boolean> {
     const target = activeTarget.value;
@@ -1498,25 +1526,30 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
     const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
-    const explicitSet =
-      opts?.explicitTargetBotIds && opts.explicitTargetBotIds.length > 0
-        ? new Set(opts.explicitTargetBotIds)
-        : null;
+    const explicitOrderIds =
+      !privateChat && opts?.explicitTargetBotIds && opts.explicitTargetBotIds.length > 0
+        ? opts.explicitTargetBotIds
+        : undefined;
+    const explicitSet = explicitOrderIds ? new Set(explicitOrderIds) : null;
 
     const mentions = extractMentions(text);
-    const apiBots = targetBots.filter(
-      (b) =>
-        b.api &&
-        (privateChat || (explicitSet ? explicitSet.has(b.id) : mentionsApi(text, b.api.handle))),
-    );
+    const apiBots = explicitOrderIds
+      ? resolveOrderedTargetBots(
+          targetBots.filter((b): b is BotConfig & { api: ApiProfile } => Boolean(b.api)),
+          explicitOrderIds,
+        )
+      : targetBots.filter(
+          (b) => b.api && (privateChat || mentionsApi(text, b.api.handle)),
+        );
+    const activeQueue = sequentialQueues.get(target.chatId);
     for (const b of apiBots) {
       const rt = ensureRuntime(b.id);
       if (rt.status !== "online") {
         showToast(rt.lastError || `请先启用并配置 ${b.name}`);
         return false;
       }
-      if (apiPending.has(`${b.id}:${target.chatId}`)) {
-        showToast(`${b.name} 仍在回复，请稍候或先停止请求`);
+      if (apiPending.has(`${b.id}:${target.chatId}`) || activeQueue?.botIds.has(b.id)) {
+        showToast(`${b.name} 仍在回复或排队中，请稍候或先停止请求`);
         return false;
       }
       if (text.startsWith("/")) {
@@ -1704,6 +1737,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           stagedProjectFiles: incomingProjectFiles,
           forceLockOverride,
           explicitTargetBotIds: opts?.explicitTargetBotIds,
+          dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
           bots: apiBots,
           firstTimeBots,
           crossBotQuote,
@@ -1713,19 +1747,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
-    const localBots = targetBots.filter(
-      (b) =>
-        !b.api &&
-        ensureRuntime(b.id).status === "online" &&
-        (explicitSet
-          ? explicitSet.has(b.id)
-          : !apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())),
-    );
-    const onlineBots = [...localBots, ...apiBots];
+    const localBots = explicitOrderIds
+      ? resolveOrderedTargetBots(
+          targetBots.filter((b) => !b.api && ensureRuntime(b.id).status === "online"),
+          explicitOrderIds,
+        )
+      : targetBots.filter(
+          (b) =>
+            !b.api &&
+            ensureRuntime(b.id).status === "online" &&
+            (!apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())),
+        );
+    const onlineBots = explicitOrderIds
+      ? resolveOrderedTargetBots([...localBots, ...apiBots], explicitOrderIds)
+      : [...localBots, ...apiBots];
     if (onlineBots.length === 0) {
       showToast(!privateChat && targetBots.some((b) => b.api)
         ? "请使用 @点名或在输入框上方勾选要回复的 Bot" : "当前会话没有在线的 Bot，请检查连接。");
       return false;
+    }
+    if (activeQueue) {
+      const busyBot = onlineBots.find((b) => activeQueue.botIds.has(b.id));
+      if (busyBot) {
+        showToast(`${busyBot.name} 仍在排队中，请等待当前队列完成或先停止`);
+        return false;
+      }
     }
 
     // Project-level write lock check for concurrent requirements in the same project
@@ -1807,6 +1853,91 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
     await appendAndPersistMessage(localMsg);
 
+    const effectiveDispatchMode: MultiBotDispatchMode =
+      !privateChat && onlineBots.length > 1
+        ? (opts?.dispatchMode ?? multiBotDispatchMode.value)
+        : "parallel";
+
+    if (effectiveDispatchMode === "sequential") {
+      const queueState = {
+        cancelled: false,
+        botIds: new Set(onlineBots.map((b) => b.id)),
+      };
+      sequentialQueues.set(target.chatId, queueState);
+      const totalCount = onlineBots.length;
+      const queueBaseNow = Date.now();
+      for (let idx = 1; idx < totalCount; idx += 1) {
+        const qBot = onlineBots[idx];
+        const qKey = `${qBot.id}:${target.chatId}`;
+        progressByKey[qKey] = {
+          botId: qBot.id,
+          chatId: target.chatId,
+          progressId: createId("queue"),
+          displayName: qBot.name,
+          text: `排队中（第 ${idx + 1} / ${totalCount} 位，等待前序 AI 回复）`,
+          streamingText: "",
+          streamingReasoning: "",
+          startedAt: queueBaseNow + idx,
+          updatedAt: queueBaseNow + idx,
+          cancelPhase: "idle",
+        };
+      }
+
+      const dispatchBot = async (bot: BotConfig) => {
+        if (bot.api) {
+          await runApiTurn(bot, target.chatId, {
+            latestImages: apiImages.length > 0 ? apiImages : undefined,
+          });
+          return;
+        }
+        const conn = connections.get(bot.id);
+        if (!conn) throw new Error("Bot 已断开连接");
+        await conn.sendMessage({
+          chat_id: target.chatId,
+          message_id: messageId,
+          idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
+          sender_name: "你",
+          is_group: !privateChat,
+          text,
+          reply_to_text: replyQuote?.excerpt,
+          mentions: effectiveMentions,
+          attachment_ids: attachmentsByBot.get(bot.id),
+        });
+      };
+
+      void (async () => {
+        try {
+          for (const bot of onlineBots) {
+            if (queueState.cancelled) break;
+            const bKey = `${bot.id}:${target.chatId}`;
+            queueState.botIds.delete(bot.id);
+            if (!apiPending.has(bKey)) {
+              delete progressByKey[bKey];
+            }
+            try {
+              await dispatchBot(bot);
+            } catch (err) {
+              showToast(
+                `${bot.name} 发送失败：${err instanceof Error ? err.message : "请检查连接状态"}`,
+                4500,
+              );
+            }
+          }
+        } finally {
+          for (const leftoverId of queueState.botIds) {
+            const bKey = `${leftoverId}:${target.chatId}`;
+            if (!apiPending.has(bKey)) {
+              delete progressByKey[bKey];
+            }
+          }
+          if (sequentialQueues.get(target.chatId) === queueState) {
+            sequentialQueues.delete(target.chatId);
+          }
+        }
+      })();
+      return true;
+    }
+
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
         if (bot.api) {
@@ -1875,6 +2006,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function cancelActiveExecution(): Promise<void> {
     const target = activeTarget.value;
     if (!target) return;
+    const queue = sequentialQueues.get(target.chatId);
+    if (queue) {
+      queue.cancelled = true;
+      for (const queuedBotId of queue.botIds) {
+        const qKey = `${queuedBotId}:${target.chatId}`;
+        if (!apiPending.has(qKey)) {
+          delete progressByKey[qKey];
+        }
+      }
+      queue.botIds.clear();
+      sequentialQueues.delete(target.chatId);
+    }
     cancelPhaseByChat[target.chatId] = "cancelling";
     for (const prog of Object.values(progressByKey)) {
       if (prog.chatId === target.chatId) {
@@ -2225,6 +2368,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         confirmedExternal: true,
         explicitTargetBotIds: pending.explicitTargetBotIds,
         stagedProjectFiles: pending.stagedProjectFiles,
+        dispatchMode: pending.dispatchMode,
       },
     );
     if (ok) {
@@ -2289,6 +2433,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     autoCheckUpdates.value = !autoCheckUpdates.value;
     await saveState();
     showToast(autoCheckUpdates.value ? "已开启启动自动检查更新" : "已关闭启动自动检查更新（仍可手动点击检查）");
+  }
+
+  async function setMultiBotDispatchMode(mode: MultiBotDispatchMode): Promise<void> {
+    if (multiBotDispatchMode.value === mode) return;
+    multiBotDispatchMode.value = mode;
+    await saveState();
+  }
+
+  async function toggleDmGroupFolded(): Promise<void> {
+    dmGroupFolded.value = !dmGroupFolded.value;
+    await saveState();
   }
 
   function prefillComposer(text: string): void {
@@ -2906,6 +3061,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     chatSystemPrompts,
     includeProjectBgByChat,
     shareGroupContextByChat,
+    multiBotDispatchMode,
+    dmGroupFolded,
     composerPrefillText,
     pendingExternalSend,
     pendingButtonKeys,
@@ -2918,6 +3075,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     setDesktopNotifications,
     toggleDesktopNotifications,
     toggleAutoCheckUpdates,
+    setMultiBotDispatchMode,
+    toggleDmGroupFolded,
     syncAllConnections,
     selectDM,
     selectRequirement,

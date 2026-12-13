@@ -70,10 +70,22 @@ async function handleConfirm(): Promise<void> {
         </div>
 
         <div class="mf-field">
-          <label>本次将接收消息的外部 / 直连 Bot</label>
+          <label>
+            {{
+              pending.bots.length > 1 && pending.dispatchMode === "sequential"
+                ? "本次将按以下顺序依次接收消息的外部 / 直连 Bot"
+                : "本次将接收消息的外部 / 直连 Bot"
+            }}
+          </label>
           <div class="mf-ext-bot-list">
-            <div v-for="bot in pending.bots" :key="bot.id" class="mf-ext-bot-item">
+            <div v-for="(bot, idx) in pending.bots" :key="bot.id" class="mf-ext-bot-item">
               <div class="mf-ext-bot-head">
+                <span
+                  v-if="pending.bots.length > 1 && pending.dispatchMode === 'sequential'"
+                  class="mf-target-order"
+                >
+                  {{ idx + 1 }}
+                </span>
                 <BotAvatar :bot-id="bot.id" />
                 <strong>{{ bot.name }}</strong>
                 <span class="mf-pill-subtle">{{ bot.api ? displayBotModeLabel(bot.api) : "" }}</span>
@@ -84,7 +96,7 @@ async function handleConfirm(): Promise<void> {
         </div>
 
         <div class="mf-ops-hint-box">
-          Mayflower 仅由本机直接发送本次文字、显式引用、你附带的文件/项目文档以及本话题近期对话（群聊开启「共享群上下文」时包含同话题其他 Bot 的回复；不经过第三方中转服务器，也不会擅自读取未引用文件）。
+          Mayflower 仅由本机直接发送本次文字、显式引用、你附带的文件/项目文档以及本话题近期对话（群聊开启「共享群上下文」时包含同话题其他 Bot 的回复；顺序模式下后续 Bot 将按该开关决定是否参考前序 Bot 回复，点击「中断」会立即取消尚未开始的队列；不经过第三方中转服务器，也不会擅自读取未引用文件）。
           外部模型调用可能产生费用或被服务商留存日志；中断本地等待不保证远端立即停费。
         </div>
 

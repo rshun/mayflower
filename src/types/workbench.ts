@@ -6,6 +6,7 @@ export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
 export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
 export type UiZoomMode = "auto" | "manual";
+export type MultiBotDispatchMode = "sequential" | "parallel";
 
 export interface WindowZoomMetrics {
   maximized: boolean;
@@ -52,6 +53,8 @@ export interface ApiChatChunkEvent {
   requestId: string;
   delta?: string | null;
   reasoningDelta?: string | null;
+  reset?: boolean | null;
+  statusText?: string | null;
 }
 
 export interface SystemPromptPreset {
@@ -327,6 +330,8 @@ export interface PersistedWorkbenchState {
   chatSystemPrompts?: Record<string, string>;
   includeProjectBgByChat?: Record<string, boolean>;
   shareGroupContextByChat?: Record<string, boolean>;
+  multiBotDispatchMode?: MultiBotDispatchMode;
+  dmGroupFolded?: boolean;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

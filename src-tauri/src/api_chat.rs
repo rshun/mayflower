@@ -64,6 +64,10 @@ pub struct ApiChatChunkEvent {
     pub request_id: String,
     pub delta: Option<String>,
     pub reasoning_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -94,6 +98,24 @@ pub(super) fn emit_chunk(
             request_id: request_id.to_owned(),
             delta: delta.filter(|s| !s.is_empty()),
             reasoning_delta: reasoning_delta.filter(|s| !s.is_empty()),
+            reset: None,
+            status_text: None,
+        },
+    );
+}
+
+pub(super) fn emit_status_reset(app: Option<&AppHandle>, request_id: &str, status_text: &str) {
+    let Some(handle) = app else {
+        return;
+    };
+    let _ = handle.emit(
+        "api-chat-chunk",
+        ApiChatChunkEvent {
+            request_id: request_id.to_owned(),
+            delta: None,
+            reasoning_delta: None,
+            reset: Some(true),
+            status_text: Some(status_text.to_owned()),
         },
     );
 }
@@ -637,6 +659,11 @@ fn send(
     parse_non_stream_json(resp_body, &key, duration_ms)
 }
 
+pub(super) struct ExchangeOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 pub(super) fn exchange(
     cmd: Command,
     id: String,
@@ -648,31 +675,71 @@ pub(super) fn exchange(
 }
 
 pub(super) fn exchange_streaming<F>(
+    cmd: Command,
+    id: String,
+    config: String,
+    start_error: &str,
+    run_error: &str,
+    on_line: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&[u8]),
+{
+    exchange_streaming_with_stderr(cmd, id, config, start_error, run_error, on_line)
+        .map(|out| out.stdout)
+}
+
+pub(super) fn exchange_streaming_with_stderr<F>(
     mut cmd: Command,
     id: String,
     config: String,
     start_error: &str,
     run_error: &str,
     mut on_line: F,
-) -> Result<Vec<u8>, String>
+) -> Result<ExchangeOutput, String>
 where
     F: FnMut(&[u8]),
 {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let (mut input, output) = {
+        .stderr(Stdio::piped());
+    let (mut input, output, err_output) = {
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
         if requests.contains_key(&id) {
             return Err("请求已发送".into());
         }
         let mut child = cmd.spawn().map_err(|_| start_error)?;
-        let pipes = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let pipes = (
+            child.stdin.take().unwrap(),
+            child.stdout.take().unwrap(),
+            child.stderr.take().unwrap(),
+        );
         requests.insert(id.clone(), child);
         pipes
     };
 
     const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    const MAX_STDERR: usize = 16 * 1024;
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut reader = BufReader::new(err_output);
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_STDERR {
+                        let room = MAX_STDERR - captured.len();
+                        let take = n.min(room);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        captured
+    });
+
     let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
     std::thread::spawn(move || {
         let mut reader = BufReader::new(output);
@@ -779,7 +846,11 @@ where
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                 }
             }
-            return Ok(raw);
+            let stderr = stderr_handle.join().unwrap_or_default();
+            return Ok(ExchangeOutput {
+                stdout: raw,
+                stderr,
+            });
         }
         drop(requests);
     }
@@ -1079,5 +1150,34 @@ mod tests {
         assert!(!check_http_status(b"example_key\n401")
             .unwrap_err()
             .contains("example_key"));
+    }
+
+    #[test]
+    fn exchange_streaming_with_stderr_captures_bounded_stderr() {
+        const MARK: &str = "MAYFLOWER_STDERR_TEST";
+        if std::env::var_os(MARK).is_some() {
+            println!("out-line");
+            eprintln!("permission required: rag-mcp__get_index_stats");
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.env(MARK, "1").args([
+            "exchange_streaming_with_stderr_captures_bounded_stderr",
+            "--nocapture",
+        ]);
+        let mut streamed_lines = Vec::new();
+        let res = exchange_streaming_with_stderr(
+            cmd,
+            "stderr_test".into(),
+            String::new(),
+            "spawn",
+            "run",
+            |line| streamed_lines.push(String::from_utf8_lossy(line).into_owned()),
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&res.stdout).contains("out-line"));
+        assert!(streamed_lines.iter().any(|l| l.contains("out-line")));
+        assert!(String::from_utf8_lossy(&res.stderr)
+            .contains("permission required: rag-mcp__get_index_stats"));
     }
 }

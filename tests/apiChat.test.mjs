@@ -12,6 +12,7 @@ import {
   displayBotModelLabel,
   effectiveAuthMode,
   extractAtFileMentions,
+  filterChatMessagesByBots,
   formatDurationMs,
   formatUsageSummary,
   isDirect,
@@ -19,6 +20,7 @@ import {
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
+  resolveOrderedTargetBots,
   splitAttachmentTextBlocks,
   stripAttachmentTextBlocks,
   SYSTEM_PROMPT_PRESETS,
@@ -328,4 +330,38 @@ test("shareGroupContext shares docs and peer Bot replies without consecutive use
   assert.equal(isolatedTurns.length, 1);
   assert.ok(isolatedTurns[0].content.includes("引用 OpenCode 的消息："));
   assert.ok(isolatedTurns[0].content.includes("缺点是退货率估算偏低"));
+});
+
+test("resolveOrderedTargetBots preserves explicit user click order and filterChatMessagesByBots filters selected AI replies", () => {
+  const bots = [
+    { id: "b1", name: "DeepSeek" },
+    { id: "b2", name: "OpenCode" },
+    { id: "b3", name: "Grok" },
+  ];
+  assert.deepEqual(
+    resolveOrderedTargetBots(bots, ["b2", "b1", "b2", "missing"]).map((b) => b.id),
+    ["b2", "b1"],
+  );
+  assert.deepEqual(
+    resolveOrderedTargetBots(bots, undefined).map((b) => b.id),
+    ["b1", "b2", "b3"],
+  );
+
+  const msgs = [
+    { id: "u1", senderType: "user", text: "hi" },
+    { id: "m1", senderType: "bot", botId: "b1", text: "ds" },
+    { id: "m2", senderType: "bot", botId: "b2", text: "oc" },
+    { id: "s1", senderType: "system", kind: "context_divider", text: "reset" },
+    { id: "m3", senderType: "bot", botId: "b3", text: "grok" },
+  ];
+
+  assert.equal(filterChatMessagesByBots(msgs, []).length, 5);
+  assert.deepEqual(
+    filterChatMessagesByBots(msgs, ["b2", "b1"]).map((m) => m.id),
+    ["m1", "m2"],
+  );
+  assert.deepEqual(
+    filterChatMessagesByBots(msgs, ["b3"], { includeUser: true }).map((m) => m.id),
+    ["u1", "m3"],
+  );
 });
