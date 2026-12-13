@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import type { PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
@@ -14,6 +15,8 @@ const emit = defineEmits<{
   (e: "open-group-modal"): void;
   (e: "open-project-modal", project?: ProjectItem): void;
   (e: "open-import-projects"): void;
+  (e: "open-settings"): void;
+  (e: "open-preset-modal", target: PresetModalTarget): void;
 }>();
 
 const store = useWorkbenchStore();
@@ -37,6 +40,58 @@ const newReqTitle = ref("");
 const newReqIcon = ref("💬");
 const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
+
+type SidebarContextMenuState =
+  | { kind: "topic"; x: number; y: number; req: RequirementItem; isPrivate: boolean }
+  | { kind: "group"; x: number; y: number };
+
+const contextMenu = ref<SidebarContextMenuState | null>(null);
+const contextMenuRef = ref<HTMLElement | null>(null);
+
+function clampMenuCoords(x: number, y: number): { x: number; y: number } {
+  if (typeof window === "undefined") return { x, y };
+  return {
+    x: Math.max(8, Math.min(x, window.innerWidth - 230)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 280)),
+  };
+}
+
+function openTopicContextMenu(ev: MouseEvent, req: RequirementItem, isPrivate: boolean): void {
+  const pos = clampMenuCoords(ev.clientX, ev.clientY);
+  contextMenu.value = { kind: "topic", x: pos.x, y: pos.y, req, isPrivate };
+}
+
+function openGroupContextMenu(ev: MouseEvent): void {
+  const pos = clampMenuCoords(ev.clientX, ev.clientY);
+  contextMenu.value = { kind: "group", x: pos.x, y: pos.y };
+}
+
+function closeContextMenu(): void {
+  contextMenu.value = null;
+}
+
+function handleGlobalMouseDown(ev: MouseEvent): void {
+  if (!contextMenu.value) return;
+  const el = contextMenuRef.value;
+  if (el && ev.target instanceof Node && el.contains(ev.target)) return;
+  closeContextMenu();
+}
+
+function handleGlobalKeydown(ev: KeyboardEvent): void {
+  if (ev.key === "Escape" && contextMenu.value) {
+    closeContextMenu();
+  }
+}
+
+onMounted(() => {
+  document.addEventListener("mousedown", handleGlobalMouseDown);
+  document.addEventListener("keydown", handleGlobalKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", handleGlobalMouseDown);
+  document.removeEventListener("keydown", handleGlobalKeydown);
+});
 
 const botSections = computed(() =>
   store.bots.map((bot) => {
@@ -410,7 +465,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </div>
         </div>
       <div v-if="!bot || !foldedBots[scope]" :class="{ 'mf-private-projects': bot }">
-      <div class="mf-section-header">
+      <div
+        class="mf-section-header"
+        :title="!bot ? '右键点击可配置群组预设、项目背景、共享群上下文、导出 JSON 与群内 Bot' : undefined"
+        @contextmenu.prevent="!bot && openGroupContextMenu($event)"
+      >
         <span v-if="bot" class="mf-group-name">私聊项目</span>
         <span v-else class="mf-group-title">
           <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
@@ -638,7 +697,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
                     store.activeTarget?.kind === 'requirement' &&
                     store.activeTarget.requirementId === req.id,
                 }"
+                title="点击打开话题 · 右键菜单：新上下文 / 预设 / 项目背景 / 共享上下文 / 导出 JSON"
                 @click="store.selectRequirement(req.id)"
+                @contextmenu.prevent="openTopicContextMenu($event, req, Boolean(bot))"
               >
                 <template v-if="renamingReqId === req.id">
                   <input
@@ -736,43 +797,179 @@ function statusBadgeLabel(status: RequirementStatus): string {
     </div>
 
     <div class="mf-sidebar-footer">
-      <div class="mf-sidebar-footer-left">
-        <span class="mf-sidebar-ver">Mayflower v{{ store.appVersion }}</span>
-        <button
-          type="button"
-          class="mf-mini-btn mf-auto-update-btn"
-          :class="{ active: store.autoCheckUpdates }"
-          title="切换启动时及每 6 小时自动静默检查新版本"
-          @click="store.toggleAutoCheckUpdates()"
-        >
-          {{ store.autoCheckUpdates ? "自动查更新: 开" : "自动查更新: 关" }}
-        </button>
-      </div>
       <button
-        v-if="store.appUpdateInfo?.update_available"
         type="button"
-        class="mf-mini-btn mf-update-action has-update"
-        :title="`发现新版本 v${store.appUpdateInfo.latest_version}，点击查看详情并一键更新`"
-        @click="store.openAppUpdateModal()"
+        class="mf-settings-trigger-btn"
+        title="设置（主题配色 / 字体大小 / 明暗外观 / 自动更新 / 推送通知）"
+        @click="emit('open-settings')"
       >
-        ⬆ 发现 v{{ store.appUpdateInfo.latest_version }}
+        <span>⚙️ 设置</span>
+        <span
+          v-if="store.appUpdateInfo?.update_available"
+          class="mf-update-dot"
+          :title="`发现新版本 v${store.appUpdateInfo.latest_version}`"
+        />
       </button>
-      <button
-        v-else
-        type="button"
-        class="mf-mini-btn mf-update-action"
-        :disabled="store.checkingAppUpdate"
-        title="从 GitHub Releases 检查 Mayflower 新版本"
-        @click="store.checkAppUpdate({ silent: false })"
-      >
-        {{
-          store.checkingAppUpdate
-            ? "检查中…"
-            : store.appUpdateLastStatus === "latest"
-              ? "✓ 已是最新 · 再检查"
-              : "🔍 检查更新"
-        }}
-      </button>
+      <span class="mf-sidebar-ver">v{{ store.appVersion }}</span>
     </div>
+
+    <!-- Topic & Group Right-Click Context Menu -->
+    <Teleport to="body">
+      <div
+        v-if="contextMenu"
+        ref="contextMenuRef"
+        class="mf-context-menu"
+        :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+        @click.stop
+      >
+        <template v-if="contextMenu.kind === 'topic'">
+          <div class="mf-context-menu-head">
+            {{ contextMenu.req.icon || "💬" }} {{ contextMenu.req.title }}
+          </div>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.insertContextDivider(contextMenu.req.chatId);
+              closeContextMenu();
+            "
+          >
+            <span>🧹 新上下文</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-preset-modal', {
+                scope: 'topic',
+                chatId: contextMenu.req.chatId,
+                title: contextMenu.req.title,
+              });
+              closeContextMenu();
+            "
+          >
+            <span>🎭 预设</span>
+            <span class="mf-context-menu-state">
+              {{ store.chatSystemPrompts[contextMenu.req.chatId]?.trim() ? "已设" : "默认" }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.toggleChatProjectBackground(contextMenu.req.chatId);
+              closeContextMenu();
+            "
+          >
+            <span>📎 项目背景</span>
+            <span class="mf-context-menu-state">
+              {{ store.isChatProjectBackgroundEnabled(contextMenu.req.chatId) ? "开" : "关" }}
+            </span>
+          </button>
+          <button
+            v-if="!contextMenu.isPrivate"
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.toggleChatGroupContext(contextMenu.req.chatId);
+              closeContextMenu();
+            "
+          >
+            <span>🔗 共享群上下文</span>
+            <span class="mf-context-menu-state">
+              {{ store.isGroupContextShared(contextMenu.req.chatId) ? "开" : "关" }}
+            </span>
+          </button>
+          <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.exportProjectToJson(contextMenu.req.projectId);
+              closeContextMenu();
+            "
+          >
+            <span>📤 导出 JSON</span>
+          </button>
+          <button
+            v-if="!contextMenu.isPrivate"
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-group-modal');
+              closeContextMenu();
+            "
+          >
+            <span>👥 群内 Bot</span>
+            <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
+          </button>
+        </template>
+
+        <template v-else>
+          <div class="mf-context-menu-head">👥 {{ store.group.name }}</div>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-preset-modal', { scope: 'group', title: store.group.name });
+              closeContextMenu();
+            "
+          >
+            <span>🎭 预设</span>
+            <span class="mf-context-menu-state">
+              {{ store.chatSystemPrompts[store.group.id]?.trim() ? "已设" : "默认" }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.toggleGroupProjectBackground();
+              closeContextMenu();
+            "
+          >
+            <span>📎 项目背景</span>
+            <span class="mf-context-menu-state">
+              {{ store.includeProjectBgByChat[store.group.id] ? "开" : "关" }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.toggleGroupShareContext();
+              closeContextMenu();
+            "
+          >
+            <span>🔗 共享群上下文</span>
+            <span class="mf-context-menu-state">
+              {{ store.shareGroupContextByChat[store.group.id] !== false ? "开" : "关" }}
+            </span>
+          </button>
+          <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.exportGroupProjectsToJson();
+              closeContextMenu();
+            "
+          >
+            <span>📤 导出 JSON</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-group-modal');
+              closeContextMenu();
+            "
+          >
+            <span>👥 群内 Bot</span>
+            <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
+          </button>
+        </template>
+      </div>
+    </Teleport>
   </aside>
 </template>

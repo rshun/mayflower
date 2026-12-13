@@ -30,9 +30,7 @@ const singleDeleteConfirmId = ref<string | null>(null);
 const expandedDocKeys = ref<Record<string, boolean>>({});
 const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
-const showJumpTop = ref(false);
-const filteredBotIds = ref<string[]>([]);
-const includeUserInFilter = ref(false);
+const canScrollTop = ref(false);
 
 function isDocExpanded(key: string): boolean {
   return Boolean(expandedDocKeys.value[key]);
@@ -59,52 +57,10 @@ async function copyDocContent(key: string, content: string): Promise<void> {
   }
 }
 
-const isFilterActive = computed(() => filteredBotIds.value.length > 0);
-const filterableBots = computed(() => {
-  const counts = new Map<string, number>();
-  const metaMap = new Map<string, { id: string; name: string; avatar?: string; color?: string }>();
-  for (const m of store.activeMessages) {
-    if (m.senderType === "bot" && m.botId) {
-      counts.set(m.botId, (counts.get(m.botId) || 0) + 1);
-      if (!metaMap.has(m.botId)) {
-        metaMap.set(m.botId, {
-          id: m.botId,
-          name: m.senderName || "Bot",
-          avatar: m.senderAvatar,
-          color: m.senderColor,
-        });
-      }
-    }
-  }
-  const ordered: Array<{ id: string; name: string; avatar?: string; color?: string; count: number }> = [];
-  const seen = new Set<string>();
-  for (const b of store.chatBots) {
-    if (!store.isPrivate || (counts.get(b.id) || 0) > 0) {
-      seen.add(b.id);
-      ordered.push({
-        id: b.id,
-        name: b.name,
-        avatar: b.avatar,
-        color: b.color,
-        count: counts.get(b.id) || 0,
-      });
-    }
-  }
-  for (const [id, meta] of metaMap.entries()) {
-    if (!seen.has(id)) {
-      ordered.push({ ...meta, count: counts.get(id) || 0 });
-    }
-  }
-  return ordered;
-});
-const showAiFilterBar = computed(
-  () =>
-    filterableBots.value.length > 0 &&
-    (!store.isPrivate || filterableBots.value.some((b) => b.count > 0)),
-);
+const isFilterActive = computed(() => store.aiFilterBotIds.length > 0);
 const filteredMessages = computed(() =>
-  filterChatMessagesByBots(store.activeMessages, filteredBotIds.value, {
-    includeUser: includeUserInFilter.value,
+  filterChatMessagesByBots(store.activeMessages, store.aiFilterBotIds, {
+    includeUser: store.aiFilterIncludeUser,
   }),
 );
 const totalMessages = computed(() => filteredMessages.value.length);
@@ -132,19 +88,8 @@ function pruneHiddenSelection(): void {
   }
 }
 
-function toggleFilterBot(botId: string): void {
-  const idx = filteredBotIds.value.indexOf(botId);
-  if (idx >= 0) {
-    filteredBotIds.value = filteredBotIds.value.filter((id) => id !== botId);
-  } else {
-    filteredBotIds.value = [...filteredBotIds.value, botId];
-  }
-  pruneHiddenSelection();
-}
-
 function resetAiFilter(): void {
-  filteredBotIds.value = [];
-  includeUserInFilter.value = false;
+  store.resetAiFilter();
   pruneHiddenSelection();
 }
 
@@ -163,12 +108,24 @@ function loadOlderWindow(): void {
   });
 }
 
+function updateScrollIndicators(): void {
+  const el = containerRef.value;
+  if (!el) {
+    canScrollTop.value = false;
+    return;
+  }
+  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  stickToBottom.value = distFromBottom < 72;
+  canScrollTop.value = el.scrollTop > 40 || hasOlderHidden.value;
+}
+
 function scrollToBottom(force = false): void {
   const el = containerRef.value;
   if (!el) return;
   if (force || stickToBottom.value) {
     el.scrollTop = el.scrollHeight;
   }
+  updateScrollIndicators();
 }
 
 async function scrollToTop(): Promise<void> {
@@ -193,9 +150,7 @@ function scheduleScrollToBottom(): void {
 function handleScroll(): void {
   const el = containerRef.value;
   if (!el) return;
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-  stickToBottom.value = distFromBottom < 72;
-  showJumpTop.value = el.scrollTop > 240 || hasOlderHidden.value;
+  updateScrollIndicators();
   if (el.scrollTop < 120 && hasOlderHidden.value) {
     loadOlderWindow();
   }
@@ -310,9 +265,7 @@ watch(
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
     expandedDocKeys.value = {};
-    filteredBotIds.value = [];
-    includeUserInFilter.value = false;
-    showJumpTop.value = false;
+    canScrollTop.value = false;
     stickToBottom.value = true;
     syncWindowToBottom();
     await nextTick();
@@ -321,16 +274,16 @@ watch(
 );
 
 watch(
-  () => [filteredBotIds.value.join(","), includeUserInFilter.value] as const,
+  () => [store.aiFilterBotIds.join(","), store.aiFilterIncludeUser] as const,
   async () => {
     pruneHiddenSelection();
     syncWindowToBottom();
     await nextTick();
     if (stickToBottom.value) {
       scrollToBottom(true);
+    } else {
+      updateScrollIndicators();
     }
-    const el = containerRef.value;
-    showJumpTop.value = Boolean(el && (el.scrollTop > 240 || hasOlderHidden.value));
   },
 );
 
@@ -395,6 +348,8 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => {
       if (stickToBottom.value) {
         scrollToBottom(true);
+      } else {
+        updateScrollIndicators();
       }
     });
     resizeObserver.observe(containerRef.value);
@@ -410,6 +365,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <div class="mf-message-stage">
   <div ref="containerRef" class="mf-message-list" @scroll="handleScroll" @click="handleContentClick">
     <!-- Sticky Multi-Select Batch Deletion Bar -->
     <div v-if="store.isSelectingMessages" class="mf-multiselect-bar" @click.stop>
@@ -463,52 +419,13 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Sticky AI Reply Filter Bar -->
-    <div v-if="showAiFilterBar && !store.isSelectingMessages" class="mf-ai-filter-bar" @click.stop>
-      <span class="mf-ai-filter-label">只看 AI：</span>
-      <button
-        type="button"
-        class="mf-ai-filter-chip"
-        :class="{ active: !isFilterActive }"
-        @click="resetAiFilter"
-      >
-        全部 ({{ store.activeMessages.length }})
-      </button>
-      <button
-        v-for="fb in filterableBots"
-        :key="fb.id"
-        type="button"
-        class="mf-ai-filter-chip"
-        :class="{ active: filteredBotIds.includes(fb.id) }"
-        :title="`筛选只看 ${fb.name} 的回复（支持多选）`"
-        @click="toggleFilterBot(fb.id)"
-      >
-        <BotAvatar :bot-id="fb.id" :fallback="fb.avatar" :color="fb.color" />
-        <span>{{ fb.name }}</span>
-        <span class="mf-ai-filter-count">{{ fb.count }}</span>
-      </button>
-      <button
-        v-if="isFilterActive"
-        type="button"
-        class="mf-ai-filter-chip"
-        :class="{ active: includeUserInFilter }"
-        title="切换是否同时显示自己的提问"
-        @click="includeUserInFilter = !includeUserInFilter"
-      >
-        含我的提问
-      </button>
-      <button v-if="isFilterActive" type="button" class="mf-mini-btn" @click="resetAiFilter">
-        重置
-      </button>
-    </div>
-
     <div v-if="hasOlderHidden" class="mf-load-older">
       <button type="button" class="mf-mini-btn" @click="loadOlderWindow">加载更早消息</button>
     </div>
 
     <div v-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
       <div class="mf-empty-title">当前筛选的 AI 暂无回复</div>
-      <div class="mf-empty-sub">可以切换其他 AI 芯片、勾选「含我的提问」，或恢复查看全部消息。</div>
+      <div class="mf-empty-sub">可在右上角「只看 AI」切换其他 AI、勾选「含我的提问」，或恢复查看全部消息。</div>
       <button type="button" class="mf-btn primary" @click="resetAiFilter">显示全部消息</button>
     </div>
 
@@ -847,31 +764,28 @@ onBeforeUnmount(() => {
     <div v-if="store.activeCancelPhase === 'cancelled'" class="mf-cancelled-pill">
       ⏹ 已取消当前执行
     </div>
+  </div>
 
-    <!-- Floating jump controls (back to top / jump to bottom) -->
-    <div
-      v-if="(showJumpTop || !stickToBottom) && renderedMessages.length > 0"
-      class="mf-jump-controls"
-      @click.stop
+  <!-- Right-side Scroll Rail (outside message content viewport) -->
+  <div class="mf-scroll-rail" aria-label="对话快捷滚动">
+    <button
+      type="button"
+      class="mf-rail-btn"
+      :disabled="!canScrollTop || renderedMessages.length === 0"
+      title="回到顶部"
+      @click="scrollToTop"
     >
-      <button
-        v-if="showJumpTop"
-        type="button"
-        class="mf-jump-btn secondary"
-        title="回到当前会话顶部"
-        @click="scrollToTop"
-      >
-        ↑ 回到顶部
-      </button>
-      <button
-        v-if="!stickToBottom"
-        type="button"
-        class="mf-jump-btn"
-        title="回到底部最新消息"
-        @click="scrollToBottom(true)"
-      >
-        ↓ 回到底部
-      </button>
-    </div>
+      ↑
+    </button>
+    <button
+      type="button"
+      class="mf-rail-btn"
+      :disabled="stickToBottom || renderedMessages.length === 0"
+      title="回到底部"
+      @click="scrollToBottom(true)"
+    >
+      ↓
+    </button>
+  </div>
   </div>
 </template>

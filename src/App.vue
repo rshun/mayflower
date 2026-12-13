@@ -16,6 +16,8 @@ import LightboxModal from "@/components/LightboxModal.vue";
 import AppUpdateModal from "@/components/AppUpdateModal.vue";
 import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue";
 import QuickSwitchModal from "@/components/QuickSwitchModal.vue";
+import SettingsModal from "@/components/SettingsModal.vue";
+import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
 
 const store = useWorkbenchStore();
 
@@ -28,6 +30,8 @@ const projectModalOpen = ref(false);
 const editingProject = ref<ProjectItem | null>(null);
 const importModalOpen = ref(false);
 const quickSwitchOpen = ref(false);
+const settingsModalOpen = ref(false);
+const presetModalTarget = ref<PresetModalTarget | null>(null);
 
 function openBotModal(bot?: BotConfig): void {
   editingBot.value = bot || null;
@@ -86,12 +90,13 @@ onBeforeUnmount(() => {
       @open-group-modal="groupModalOpen = true"
       @open-project-modal="openProjectModal"
       @open-import-projects="importModalOpen = true"
+      @open-settings="settingsModalOpen = true"
+      @open-preset-modal="(t) => (presetModalTarget = t)"
     />
 
     <main class="mf-main">
       <ChatHeader
         @toggle-search="searchOpen = !searchOpen"
-        @open-group-modal="groupModalOpen = true"
         @open-project-modal="openProjectModal"
         @open-quick-switch="quickSwitchOpen = true"
       />
@@ -133,6 +138,12 @@ onBeforeUnmount(() => {
     <AppUpdateModal />
     <ExternalSendConfirmModal />
     <QuickSwitchModal :open="quickSwitchOpen" @close="quickSwitchOpen = false" />
+    <SettingsModal :open="settingsModalOpen" @close="settingsModalOpen = false" />
+    <PromptPresetModal
+      :open="Boolean(presetModalTarget)"
+      :target="presetModalTarget"
+      @close="presetModalTarget = null"
+    />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
   </div>
