@@ -38,15 +38,37 @@ const newReqIcon = ref("💬");
 const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
 
-const sections = computed(() => {
-  const owners: (BotConfig | null)[] = [...store.bots, null];
-  return owners.map((bot) => {
-    const scope = bot ? dmChatId(bot.id) : store.group.id;
-    const projects = store.projects.filter((p) => p.groupId === scope);
-    return { bot, scope, projects: projects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
-      hasArchived: projects.some((p) => p.archived) };
-  });
+const botSections = computed(() =>
+  store.bots.map((bot) => {
+    const scope = dmChatId(bot.id);
+    const allProjects = store.projects.filter((p) => p.groupId === scope);
+    return {
+      bot,
+      scope,
+      projects: allProjects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
+      hasArchived: allProjects.some((p) => p.archived),
+    };
+  }),
+);
+
+const groupSection = computed(() => {
+  const scope = store.group.id;
+  const allProjects = store.projects.filter((p) => p.groupId === scope);
+  return {
+    bot: null as BotConfig | null,
+    scope,
+    projects: allProjects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
+    hasArchived: allProjects.some((p) => p.archived),
+  };
 });
+
+const visibleSections = computed(() =>
+  store.dmGroupFolded ? [groupSection.value] : [...botSections.value, groupSection.value],
+);
+
+const totalPrivateUnread = computed(() =>
+  store.bots.reduce((sum, bot) => sum + privateUnread(bot.id), 0),
+);
 
 async function openInScope(scope: string, action: "new" | "import", project?: ProjectItem) {
   if (store.projectScope !== scope) {
@@ -295,7 +317,20 @@ function statusBadgeLabel(status: RequirementStatus): string {
     <!-- Section 1: Direct Bot Instances (1-on-1 isolated DM & Auto-Discovery) -->
     <div class="mf-section mf-section-grow">
       <div class="mf-section-header">
-        <span>Bot 私聊</span>
+        <button
+          type="button"
+          class="mf-section-collapse-toggle"
+          :aria-expanded="!store.dmGroupFolded"
+          title="点击折叠或展开所有 Bot 私聊"
+          @click="store.toggleDmGroupFolded()"
+        >
+          <span class="mf-section-chevron">{{ store.dmGroupFolded ? "▸" : "▾" }}</span>
+          <span>Bot 私聊</span>
+          <span class="mf-section-count">({{ store.bots.length }})</span>
+          <span v-if="store.dmGroupFolded && totalPrivateUnread > 0" class="mf-unread-pill">
+            {{ totalPrivateUnread }}
+          </span>
+        </button>
         <div class="mf-header-actions">
           <button
             type="button"
@@ -310,7 +345,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </div>
       </div>
       <div class="mf-conversations">
-      <section v-for="{ bot, scope, projects, hasArchived } in sections" :key="scope" :class="{ 'mf-group-section': !bot }">
+      <section
+        v-for="{ bot, scope, projects, hasArchived } in visibleSections"
+        :key="scope"
+        :class="{ 'mf-group-section': !bot, 'is-top': !bot && store.dmGroupFolded }"
+      >
         <div v-if="bot"
           class="mf-bot-row"
           :class="{

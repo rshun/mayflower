@@ -189,6 +189,16 @@ function selectAllGroupTargets(): void {
   }
 }
 
+function selectedGroupOrder(botId: string): number {
+  return selectedGroupBotIds.value.indexOf(botId);
+}
+
+const selectedOrderSummary = computed(() =>
+  selectedGroupBotIds.value
+    .map((id, idx) => `${idx + 1}. ${store.groupBots.find((b) => b.id === id)?.name || id}`)
+    .join(" → "),
+);
+
 watch(
   () => store.groupBots.map((b) => b.id).join(","),
   () => {
@@ -660,6 +670,7 @@ async function submit(forceLockOverride = false): Promise<void> {
         isGroupChat.value && selectedGroupBotIds.value.length > 0
           ? [...selectedGroupBotIds.value]
           : undefined,
+      dispatchMode: store.multiBotDispatchMode,
     });
     if (ok) {
       clearComposer();
@@ -715,24 +726,51 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Group multi-bot concurrent selector -->
+    <!-- Group multi-bot sequential / parallel selector -->
     <div v-if="isGroupChat && store.groupBots.length > 0" class="mf-multi-target-bar">
-      <span class="mf-multi-target-label">并发对比：</span>
+      <span class="mf-multi-target-label">多 AI 对比：</span>
+      <div class="mf-dispatch-switch" role="group" aria-label="多 AI 回复顺序设置">
+        <button
+          type="button"
+          :class="{ active: store.multiBotDispatchMode === 'sequential' }"
+          title="按勾选序号 1 → 2 → 3 依次等待上一位回复后再触发下一位"
+          @click="store.setMultiBotDispatchMode('sequential')"
+        >
+          🔢 顺序
+        </button>
+        <button
+          type="button"
+          :class="{ active: store.multiBotDispatchMode === 'parallel' }"
+          title="同时并发发送给所有已勾选的 Bot"
+          @click="store.setMultiBotDispatchMode('parallel')"
+        >
+          ⚡ 并发
+        </button>
+      </div>
       <button
         v-for="b in store.groupBots"
         :key="b.id"
         type="button"
         class="mf-target-chip"
-        :class="{ active: selectedGroupBotIds.includes(b.id) }"
-        :title="`点击切换是否同时发送给 ${b.name}`"
+        :class="{ active: selectedGroupOrder(b.id) >= 0 }"
+        :title="`点击按先后顺序勾选/取消 ${b.name}`"
         @click="toggleGroupTargetBot(b.id)"
       >
+        <span v-if="selectedGroupOrder(b.id) >= 0" class="mf-target-order">
+          {{ selectedGroupOrder(b.id) + 1 }}
+        </span>
         <BotAvatar :bot-id="b.id" />
         <span>{{ b.name }}</span>
       </button>
       <button type="button" class="mf-mini-btn" @click="selectAllGroupTargets">
         {{ selectedGroupBotIds.length === store.groupBots.length ? "清空" : "全选" }}
       </button>
+      <span
+        v-if="selectedGroupBotIds.length >= 2 && store.multiBotDispatchMode === 'sequential'"
+        class="mf-multi-order-preview"
+      >
+        依次回复：{{ selectedOrderSummary }}
+      </span>
     </div>
 
     <!-- Reply Quote Bar -->

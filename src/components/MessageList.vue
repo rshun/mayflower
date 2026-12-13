@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import {
+  filterChatMessagesByBots,
   formatUsageSummary,
   isDirect,
   splitAttachmentTextBlocks,
@@ -29,6 +30,9 @@ const singleDeleteConfirmId = ref<string | null>(null);
 const expandedDocKeys = ref<Record<string, boolean>>({});
 const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
+const showJumpTop = ref(false);
+const filteredBotIds = ref<string[]>([]);
+const includeUserInFilter = ref(false);
 
 function isDocExpanded(key: string): boolean {
   return Boolean(expandedDocKeys.value[key]);
@@ -55,21 +59,97 @@ async function copyDocContent(key: string, content: string): Promise<void> {
   }
 }
 
-const totalMessages = computed(() => store.activeMessages.length);
+const isFilterActive = computed(() => filteredBotIds.value.length > 0);
+const filterableBots = computed(() => {
+  const counts = new Map<string, number>();
+  const metaMap = new Map<string, { id: string; name: string; avatar?: string; color?: string }>();
+  for (const m of store.activeMessages) {
+    if (m.senderType === "bot" && m.botId) {
+      counts.set(m.botId, (counts.get(m.botId) || 0) + 1);
+      if (!metaMap.has(m.botId)) {
+        metaMap.set(m.botId, {
+          id: m.botId,
+          name: m.senderName || "Bot",
+          avatar: m.senderAvatar,
+          color: m.senderColor,
+        });
+      }
+    }
+  }
+  const ordered: Array<{ id: string; name: string; avatar?: string; color?: string; count: number }> = [];
+  const seen = new Set<string>();
+  for (const b of store.chatBots) {
+    if (!store.isPrivate || (counts.get(b.id) || 0) > 0) {
+      seen.add(b.id);
+      ordered.push({
+        id: b.id,
+        name: b.name,
+        avatar: b.avatar,
+        color: b.color,
+        count: counts.get(b.id) || 0,
+      });
+    }
+  }
+  for (const [id, meta] of metaMap.entries()) {
+    if (!seen.has(id)) {
+      ordered.push({ ...meta, count: counts.get(id) || 0 });
+    }
+  }
+  return ordered;
+});
+const showAiFilterBar = computed(
+  () =>
+    filterableBots.value.length > 0 &&
+    (!store.isPrivate || filterableBots.value.some((b) => b.count > 0)),
+);
+const filteredMessages = computed(() =>
+  filterChatMessagesByBots(store.activeMessages, filteredBotIds.value, {
+    includeUser: includeUserInFilter.value,
+  }),
+);
+const totalMessages = computed(() => filteredMessages.value.length);
 const selectedSet = computed(() => new Set(store.selectedMessageIds));
+const visibleSelectedCount = computed(() =>
+  filteredMessages.value.reduce((n, m) => n + (selectedSet.value.has(m.id) ? 1 : 0), 0),
+);
 const isAllSelected = computed(
-  () => totalMessages.value > 0 && store.selectedMessageIds.length >= totalMessages.value,
+  () => totalMessages.value > 0 && visibleSelectedCount.value >= totalMessages.value,
 );
 const renderedMessages = computed(() => {
-  const list = store.activeMessages;
+  const list = filteredMessages.value;
   if (list.length <= WINDOW_SIZE) return list;
   const start = Math.max(0, Math.min(visibleStart.value, list.length - WINDOW_SIZE));
   return list.slice(start);
 });
 const hasOlderHidden = computed(() => totalMessages.value > renderedMessages.value.length);
 
+function pruneHiddenSelection(): void {
+  if (!store.isSelectingMessages || !isFilterActive.value) return;
+  const visibleIds = new Set(filteredMessages.value.map((m) => m.id));
+  const hiddenSelected = store.selectedMessageIds.filter((id) => !visibleIds.has(id));
+  if (hiddenSelected.length > 0) {
+    store.setMessagesSelected(hiddenSelected, false);
+  }
+}
+
+function toggleFilterBot(botId: string): void {
+  const idx = filteredBotIds.value.indexOf(botId);
+  if (idx >= 0) {
+    filteredBotIds.value = filteredBotIds.value.filter((id) => id !== botId);
+  } else {
+    filteredBotIds.value = [...filteredBotIds.value, botId];
+  }
+  pruneHiddenSelection();
+}
+
+function resetAiFilter(): void {
+  filteredBotIds.value = [];
+  includeUserInFilter.value = false;
+  pruneHiddenSelection();
+}
+
 function syncWindowToBottom(): void {
-  visibleStart.value = Math.max(0, store.activeMessages.length - WINDOW_SIZE);
+  visibleStart.value = Math.max(0, filteredMessages.value.length - WINDOW_SIZE);
 }
 
 function loadOlderWindow(): void {
@@ -91,6 +171,17 @@ function scrollToBottom(force = false): void {
   }
 }
 
+async function scrollToTop(): Promise<void> {
+  stickToBottom.value = false;
+  if (visibleStart.value > 0) {
+    visibleStart.value = 0;
+    await nextTick();
+  }
+  const el = containerRef.value;
+  if (!el) return;
+  el.scrollTo({ top: 0, behavior: "smooth" });
+}
+
 function scheduleScrollToBottom(): void {
   if (scrollRafId !== null || typeof window === "undefined") return;
   scrollRafId = window.requestAnimationFrame(() => {
@@ -104,6 +195,7 @@ function handleScroll(): void {
   if (!el) return;
   const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
   stickToBottom.value = distFromBottom < 72;
+  showJumpTop.value = el.scrollTop > 240 || hasOlderHidden.value;
   if (el.scrollTop < 120 && hasOlderHidden.value) {
     loadOlderWindow();
   }
@@ -141,7 +233,7 @@ function handleMessageRowClick(ev: MouseEvent, msg: ChatMessage): void {
   ev.stopPropagation();
   batchConfirmKind.value = null;
 
-  const all = store.activeMessages;
+  const all = filteredMessages.value;
   if (ev.shiftKey && lastSelectedAnchorId.value) {
     const anchorIdx = all.findIndex((m) => m.id === lastSelectedAnchorId.value);
     const curIdx = all.findIndex((m) => m.id === msg.id);
@@ -160,13 +252,11 @@ function handleMessageRowClick(ev: MouseEvent, msg: ChatMessage): void {
 
 function toggleSelectAll(): void {
   batchConfirmKind.value = null;
+  const visibleIds = filteredMessages.value.map((m) => m.id);
   if (isAllSelected.value) {
-    store.setMessagesSelected(
-      store.activeMessages.map((m) => m.id),
-      false,
-    );
+    store.setMessagesSelected(visibleIds, false);
   } else {
-    store.selectAllActiveMessages();
+    store.setMessagesSelected(visibleIds, true);
   }
 }
 
@@ -220,10 +310,27 @@ watch(
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
     expandedDocKeys.value = {};
+    filteredBotIds.value = [];
+    includeUserInFilter.value = false;
+    showJumpTop.value = false;
     stickToBottom.value = true;
     syncWindowToBottom();
     await nextTick();
     scrollToBottom(true);
+  },
+);
+
+watch(
+  () => [filteredBotIds.value.join(","), includeUserInFilter.value] as const,
+  async () => {
+    pruneHiddenSelection();
+    syncWindowToBottom();
+    await nextTick();
+    if (stickToBottom.value) {
+      scrollToBottom(true);
+    }
+    const el = containerRef.value;
+    showJumpTop.value = Boolean(el && (el.scrollTop > 240 || hasOlderHidden.value));
   },
 );
 
@@ -241,7 +348,7 @@ watch(
 
 watch(
   () => [
-    store.activeMessages.length,
+    filteredMessages.value.length,
     store.activeProgressList.length,
     store.activeProgressList
       .map((p) => `${p.streamingText?.length || 0}:${p.streamingReasoning?.length || 0}`)
@@ -260,7 +367,13 @@ watch(
   () => store.highlightedMessageId,
   async (msgId) => {
     if (!msgId) return;
-    const idx = store.activeMessages.findIndex((m) => m.id === msgId);
+    if (
+      store.activeMessages.some((m) => m.id === msgId) &&
+      !filteredMessages.value.some((m) => m.id === msgId)
+    ) {
+      resetAiFilter();
+    }
+    const idx = filteredMessages.value.findIndex((m) => m.id === msgId);
     if (idx >= 0 && idx < visibleStart.value) {
       visibleStart.value = Math.max(0, idx - 10);
     }
@@ -304,7 +417,9 @@ onBeforeUnmount(() => {
         <span class="mf-multiselect-badge">
           已选 {{ store.selectedMessageIds.length }} / {{ totalMessages }} 条
         </span>
-        <span class="mf-multiselect-hint">点击消息勾选，按住 Shift 点击可连选区间</span>
+        <span class="mf-multiselect-hint">
+          {{ isFilterActive ? `当前筛选可见 ${totalMessages} 条 · 仅可勾选可见消息` : "点击消息勾选，按住 Shift 点击可连选区间" }}
+        </span>
       </div>
 
       <div v-if="batchConfirmKind" class="mf-multiselect-actions">
@@ -328,8 +443,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="mf-mini-btn"
-          :disabled="totalMessages === 0"
-          title="一键清空当前会话所有本地记录"
+          :disabled="totalMessages === 0 || isFilterActive"
+          :title="isFilterActive ? '请先取消 AI 筛选后再清空全部消息' : '一键清空当前会话所有本地记录'"
           @click="batchConfirmKind = 'all'"
         >
           🧹 清空全部
@@ -348,11 +463,56 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Sticky AI Reply Filter Bar -->
+    <div v-if="showAiFilterBar && !store.isSelectingMessages" class="mf-ai-filter-bar" @click.stop>
+      <span class="mf-ai-filter-label">只看 AI：</span>
+      <button
+        type="button"
+        class="mf-ai-filter-chip"
+        :class="{ active: !isFilterActive }"
+        @click="resetAiFilter"
+      >
+        全部 ({{ store.activeMessages.length }})
+      </button>
+      <button
+        v-for="fb in filterableBots"
+        :key="fb.id"
+        type="button"
+        class="mf-ai-filter-chip"
+        :class="{ active: filteredBotIds.includes(fb.id) }"
+        :title="`筛选只看 ${fb.name} 的回复（支持多选）`"
+        @click="toggleFilterBot(fb.id)"
+      >
+        <BotAvatar :bot-id="fb.id" :fallback="fb.avatar" :color="fb.color" />
+        <span>{{ fb.name }}</span>
+        <span class="mf-ai-filter-count">{{ fb.count }}</span>
+      </button>
+      <button
+        v-if="isFilterActive"
+        type="button"
+        class="mf-ai-filter-chip"
+        :class="{ active: includeUserInFilter }"
+        title="切换是否同时显示自己的提问"
+        @click="includeUserInFilter = !includeUserInFilter"
+      >
+        含我的提问
+      </button>
+      <button v-if="isFilterActive" type="button" class="mf-mini-btn" @click="resetAiFilter">
+        重置
+      </button>
+    </div>
+
     <div v-if="hasOlderHidden" class="mf-load-older">
       <button type="button" class="mf-mini-btn" @click="loadOlderWindow">加载更早消息</button>
     </div>
 
-    <div v-if="renderedMessages.length === 0 && store.activeProgressList.length === 0" class="mf-empty-chat">
+    <div v-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
+      <div class="mf-empty-title">当前筛选的 AI 暂无回复</div>
+      <div class="mf-empty-sub">可以切换其他 AI 芯片、勾选「含我的提问」，或恢复查看全部消息。</div>
+      <button type="button" class="mf-btn primary" @click="resetAiFilter">显示全部消息</button>
+    </div>
+
+    <div v-else-if="renderedMessages.length === 0 && store.activeProgressList.length === 0" class="mf-empty-chat">
       <div class="mf-empty-emblem">
         <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path
@@ -688,14 +848,30 @@ onBeforeUnmount(() => {
       ⏹ 已取消当前执行
     </div>
 
-    <!-- Jump to bottom floating button -->
-    <button
-      v-if="!stickToBottom && renderedMessages.length > 0"
-      type="button"
-      class="mf-jump-bottom"
-      @click="scrollToBottom(true)"
+    <!-- Floating jump controls (back to top / jump to bottom) -->
+    <div
+      v-if="(showJumpTop || !stickToBottom) && renderedMessages.length > 0"
+      class="mf-jump-controls"
+      @click.stop
     >
-      ↓ 回到底部
-    </button>
+      <button
+        v-if="showJumpTop"
+        type="button"
+        class="mf-jump-btn secondary"
+        title="回到当前会话顶部"
+        @click="scrollToTop"
+      >
+        ↑ 回到顶部
+      </button>
+      <button
+        v-if="!stickToBottom"
+        type="button"
+        class="mf-jump-btn"
+        title="回到底部最新消息"
+        @click="scrollToBottom(true)"
+      >
+        ↓ 回到底部
+      </button>
+    </div>
   </div>
 </template>

@@ -1,4 +1,4 @@
-use super::{emit_chunk, ApiChatResult, ApiChatUsage, ApiProfile, Turn};
+use super::{emit_chunk, emit_status_reset, ApiChatResult, ApiChatUsage, ApiProfile, Turn};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -203,7 +203,18 @@ fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_direct_prompt(messages: &[Turn], bound_work_dir: Option<&Path>) -> String {
+struct DirectRunOptions<'a> {
+    v2: bool,
+    model: Option<&'a str>,
+    images: &'a [PathBuf],
+    strict_readonly_fallback: bool,
+}
+
+fn build_direct_prompt(
+    messages: &[Turn],
+    bound_work_dir: Option<&Path>,
+    blocked_retry_tools: Option<&[String]>,
+) -> String {
     let (system_prompt, history) = if messages.first().is_some_and(|m| m.role == "system") {
         (Some(messages[0].content.trim()), &messages[1..])
     } else {
@@ -221,12 +232,22 @@ fn build_direct_prompt(messages: &[Turn], bound_work_dir: Option<&Path>) -> Stri
             )
         })
         .unwrap_or_default();
+    let retry_notice = blocked_retry_tools
+        .filter(|tools| !tools.is_empty())
+        .map(|tools| {
+            format!(
+                "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，直接基于已有对话材料与可读文件完成分析并给出独立结论。\n",
+                tools.join("、")
+            )
+        })
+        .unwrap_or_default();
+    let base_guard = "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n";
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => format!(
-            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。\n{dir_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+            "{base_guard}{dir_notice}{retry_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
         None => format!(
-            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。\n{dir_notice}请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+            "{base_guard}{dir_notice}{retry_notice}请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
     }
 }
@@ -383,13 +404,7 @@ fn opencode_major(bin: &std::path::Path, cwd: &std::path::Path, id: &str) -> Res
         .ok_or_else(|| "仅支持 OpenCode 1.x 和 2.x".into())
 }
 
-fn configure(
-    cmd: &mut Command,
-    provider: &str,
-    v2: bool,
-    model: Option<&str>,
-    images: &[PathBuf],
-) -> Result<(), String> {
+fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> Result<(), String> {
     match provider {
         "codex" => {
             cmd.args([
@@ -401,10 +416,10 @@ fn configure(
                 "--color",
                 "never",
             ]);
-            if let Some(m) = model {
+            if let Some(m) = opts.model {
                 cmd.args(["-m", m]);
             }
-            for img in images {
+            for img in opts.images {
                 cmd.arg("-i").arg(img);
             }
             cmd.arg("-");
@@ -421,7 +436,10 @@ fn configure(
                 "--print-timeout",
                 "175s",
             ]);
-            if let Some(m) = model {
+            if opts.strict_readonly_fallback {
+                cmd.arg("--disable-slash-commands");
+            }
+            if let Some(m) = opts.model {
                 cmd.args(["--model", m]);
             }
         }
@@ -430,12 +448,16 @@ fn configure(
                 "--no-memory",
                 "--permission-mode",
                 "plan",
+                "--no-subagents",
                 "--output-format",
-                "plain",
+                "streaming-json",
             ]);
             #[cfg(not(windows))]
             cmd.args(["--sandbox", "enabled"]);
-            if let Some(m) = model {
+            if opts.strict_readonly_fallback {
+                cmd.args(["--tools", "read_file,list_dir,grep"]);
+            }
+            if let Some(m) = opts.model {
                 cmd.args(["-m", m]);
             }
             cmd.arg("-p");
@@ -443,10 +465,10 @@ fn configure(
         "opencode" => {
             cmd.args(["run", "--format", "json", "--agent", "plan"])
                 .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
-            if v2 {
+            if opts.v2 {
                 cmd.arg("--standalone");
             }
-            if let Some(m) = model {
+            if let Some(m) = opts.model {
                 cmd.args(["-m", m]);
             }
         }
@@ -461,7 +483,7 @@ fn configure(
     Ok(())
 }
 
-fn parse_agy_usage(data: &Value) -> Option<ApiChatUsage> {
+fn parse_usage_obj(data: &Value) -> Option<ApiChatUsage> {
     let u = data.get("usage").filter(|u| u.is_object())?;
     let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64());
     let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64());
@@ -481,7 +503,7 @@ fn parse_agy_usage(data: &Value) -> Option<ApiChatUsage> {
 }
 
 fn stream_line_delta(provider: &str, line: &str) -> (Option<String>, Option<String>) {
-    if matches!(provider, "codex" | "grok") {
+    if provider == "codex" {
         return if line.is_empty() {
             (None, None)
         } else {
@@ -505,6 +527,19 @@ fn stream_line_delta(provider: &str, line: &str) -> (Option<String>, Option<Stri
             return (None, delta);
         }
     }
+    if provider == "grok" {
+        let kind = event["type"].as_str().unwrap_or("");
+        let data = event["data"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if kind == "text" {
+            return (data, None);
+        }
+        if kind == "thought" {
+            return (None, data);
+        }
+    }
     if provider == "opencode" {
         let kind = event["type"].as_str().unwrap_or("");
         let text = event["part"]["text"]
@@ -521,19 +556,185 @@ fn stream_line_delta(provider: &str, line: &str) -> (Option<String>, Option<Stri
     (None, None)
 }
 
-fn parse_direct_result(
+#[derive(Debug)]
+enum DirectParseOutcome {
+    Completed(ApiChatResult),
+    HeadlessBlocked { blocked_tools: Vec<String> },
+}
+
+fn sanitize_tool_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        "未授权工具".into()
+    } else {
+        cleaned
+    }
+}
+
+fn push_unique_label(out: &mut Vec<String>, seen: &mut HashSet<String>, label: &str) {
+    let clean = sanitize_tool_label(label);
+    if seen.insert(clean.clone()) {
+        out.push(clean);
+    }
+}
+
+fn extract_grok_stderr_blocked_tools(stderr_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in stderr_text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("permission required:") {
+            let after = line[pos + "permission required:".len()..].trim();
+            if let Some(tool) = after.split_whitespace().next() {
+                push_unique_label(&mut out, &mut seen, tool);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_stderr_hint(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let compact: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if compact.is_empty() {
+        return None;
+    }
+    let cleaned: String = compact
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
+    if [
+        "sk-",
+        "bearer ",
+        "api_key=",
+        "token=",
+        "password=",
+        "secret=",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+    {
+        return None;
+    }
+    let truncated: String = cleaned.trim().chars().take(180).collect();
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
+    }
+}
+
+fn parse_direct_outcome(
     provider: &str,
-    bytes: &[u8],
+    stdout: &[u8],
+    stderr: &[u8],
     duration_ms: u64,
-) -> Result<ApiChatResult, String> {
-    let raw = std::str::from_utf8(bytes).map_err(|_| "CLI 输出编码异常")?;
+) -> Result<DirectParseOutcome, String> {
+    let raw = std::str::from_utf8(stdout).map_err(|_| "CLI 输出编码异常")?;
+    let stderr_text = String::from_utf8_lossy(stderr);
     let mut result = String::new();
+    let mut streamed_text = String::new();
     let mut reasoning = String::new();
     let mut usage: Option<ApiChatUsage> = None;
 
-    if matches!(provider, "codex" | "grok") {
+    if provider == "codex" {
         result = raw.trim().to_owned();
+    } else if provider == "grok" {
+        let mut saw_json = false;
+        let mut stop_reason: Option<String> = None;
+        let mut call_names: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut failed_tools: Vec<String> = Vec::new();
+        let mut seen_failed: HashSet<String> = HashSet::new();
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            saw_json = true;
+            match event["type"].as_str().unwrap_or("") {
+                "error" => return Err("Grok CLI 返回错误，请检查本机登录和模型权限".into()),
+                "text" => {
+                    if let Some(t) = event["data"].as_str() {
+                        result.push_str(t);
+                    }
+                }
+                "thought" => {
+                    if let Some(t) = event["data"].as_str() {
+                        reasoning.push_str(t);
+                    }
+                }
+                "tool_call" => {
+                    if let Some(call_id) = event["toolCallId"].as_str() {
+                        let tool_name = if event["toolName"] == "use_tool" {
+                            event["rawInput"]["tool_name"]
+                                .as_str()
+                                .or_else(|| event["toolName"].as_str())
+                        } else {
+                            event["toolName"]
+                                .as_str()
+                                .or_else(|| event["title"].as_str())
+                        };
+                        if let Some(name) = tool_name {
+                            call_names.insert(call_id.to_owned(), sanitize_tool_label(name));
+                        }
+                    }
+                }
+                "tool_call_update" => {
+                    if event["status"].as_str() == Some("failed") {
+                        if let Some(call_id) = event["toolCallId"].as_str() {
+                            if let Some(name) = call_names.get(call_id) {
+                                push_unique_label(&mut failed_tools, &mut seen_failed, name);
+                            }
+                        }
+                    }
+                }
+                "usage" => {
+                    usage = parse_usage_obj(&event).or(usage);
+                }
+                "end" => {
+                    stop_reason = event["stopReason"].as_str().map(str::to_owned);
+                    usage = parse_usage_obj(&event).or(usage);
+                }
+                _ => {}
+            }
+        }
+
+        if !saw_json {
+            result = raw.trim().to_owned();
+        } else if stop_reason.as_deref() == Some("cancelled") {
+            let mut blocked = extract_grok_stderr_blocked_tools(&stderr_text);
+            if blocked.is_empty() {
+                blocked = failed_tools;
+            }
+            if blocked.is_empty() {
+                blocked.push("需要交互审批的工具".into());
+            }
+            return Ok(DirectParseOutcome::HeadlessBlocked {
+                blocked_tools: blocked,
+            });
+        }
     } else {
+        let mut denied_actions: Vec<String> = Vec::new();
+        let mut seen_denied: HashSet<String> = HashSet::new();
+
         for line in raw.lines() {
             let Ok(event) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -545,7 +746,11 @@ fn parse_direct_result(
                 if event["event"] == "step_update" {
                     let step = &event["step_update"];
                     let step_type = step["step_type"].as_str().unwrap_or("");
-                    if (step_type.contains("think") || step_type.contains("reason"))
+                    if step_type == "agent_response" {
+                        if let Some(delta) = step["text_delta"].as_str() {
+                            streamed_text.push_str(delta);
+                        }
+                    } else if (step_type.contains("think") || step_type.contains("reason"))
                         && step["text_delta"].as_str().is_some()
                     {
                         reasoning.push_str(step["text_delta"].as_str().unwrap_or_default());
@@ -563,7 +768,25 @@ fn parse_direct_result(
                         return Err("Antigravity 请求未完成，请检查登录和权限".into());
                     }
                     result = data["response"].as_str().unwrap_or_default().trim().into();
-                    usage = parse_agy_usage(data).or(usage);
+                    if result.is_empty() && !streamed_text.trim().is_empty() {
+                        result = streamed_text.trim().into();
+                    }
+                    usage = parse_usage_obj(data).or(usage);
+                    if let Some(items) = data
+                        .get("denied_actions")
+                        .or_else(|| event.get("denied_actions"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for item in items {
+                            if let Some(label) = item
+                                .get("display_name")
+                                .or_else(|| item.get("action"))
+                                .and_then(|v| v.as_str())
+                            {
+                                push_unique_label(&mut denied_actions, &mut seen_denied, label);
+                            }
+                        }
+                    }
                 }
             }
             if provider == "opencode" {
@@ -578,13 +801,24 @@ fn parse_direct_result(
                 }
             }
         }
+
+        if provider == "antigravity" && result.trim().is_empty() && !denied_actions.is_empty() {
+            return Ok(DirectParseOutcome::HeadlessBlocked {
+                blocked_tools: denied_actions,
+            });
+        }
     }
 
     if result.trim().is_empty() {
+        if let Some(hint) = sanitize_stderr_hint(stderr) {
+            return Err(format!(
+                "CLI 未返回文字，请检查登录、默认模型和权限（{hint}）"
+            ));
+        }
         return Err("CLI 未返回文字，请检查登录、默认模型和权限".into());
     }
-    Ok(ApiChatResult {
-        content: result,
+    Ok(DirectParseOutcome::Completed(ApiChatResult {
+        content: result.trim().to_owned(),
         reasoning: if reasoning.trim().is_empty() {
             None
         } else {
@@ -592,7 +826,22 @@ fn parse_direct_result(
         },
         usage,
         duration_ms,
-    })
+    }))
+}
+
+#[allow(dead_code)]
+fn parse_direct_result(
+    provider: &str,
+    bytes: &[u8],
+    duration_ms: u64,
+) -> Result<ApiChatResult, String> {
+    match parse_direct_outcome(provider, bytes, &[], duration_ms)? {
+        DirectParseOutcome::Completed(res) => Ok(res),
+        DirectParseOutcome::HeadlessBlocked { blocked_tools } => Err(format!(
+            "CLI 请求被无交互权限策略拦截（{}）",
+            blocked_tools.join("、")
+        )),
+    }
 }
 
 fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, candidate: &str) {
@@ -718,6 +967,49 @@ fn resolve_exec_work_dir(raw: Option<&str>) -> Option<PathBuf> {
     }
 }
 
+fn execute_direct_attempt(
+    bin: &Path,
+    exec_cwd: &Path,
+    provider: &str,
+    opts: &DirectRunOptions<'_>,
+    messages: &[Turn],
+    bound_work_dir: Option<&Path>,
+    blocked_retry_tools: Option<&[String]>,
+    req_id: &str,
+    app: Option<&AppHandle>,
+    duration_started: Instant,
+) -> Result<DirectParseOutcome, String> {
+    let mut cmd = Command::new(bin);
+    configure(&mut cmd, provider, opts)?;
+    cmd.current_dir(exec_cwd);
+    let prompt = build_direct_prompt(messages, bound_work_dir, blocked_retry_tools);
+    let input = if provider == "antigravity" {
+        format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
+    } else {
+        prompt
+    };
+    let req_id_emit = req_id.to_owned();
+    let output = super::exchange_streaming_with_stderr(
+        cmd,
+        req_id.to_owned(),
+        input,
+        "无法启动本机 CLI",
+        "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限",
+        |line_bytes| {
+            if let Ok(line_str) = std::str::from_utf8(line_bytes) {
+                let (delta, reasoning_delta) = stream_line_delta(provider, line_str);
+                emit_chunk(app, &req_id_emit, delta, reasoning_delta);
+            }
+        },
+    )?;
+    parse_direct_outcome(
+        provider,
+        &output.stdout,
+        &output.stderr,
+        duration_started.elapsed().as_millis() as u64,
+    )
+}
+
 pub(super) fn run(
     profile: &ApiProfile,
     messages: &[Turn],
@@ -735,30 +1027,66 @@ pub(super) fn run(
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
-    let mut cmd = Command::new(bin);
-    configure(&mut cmd, provider, v2, model.as_deref(), &temp_images.0)?;
-    cmd.current_dir(exec_cwd);
-    let prompt = build_direct_prompt(messages, bound_work_dir.as_deref());
-    let input = if provider == "antigravity" {
-        format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
-    } else {
-        prompt
+    let first_opts = DirectRunOptions {
+        v2,
+        model: model.as_deref(),
+        images: &temp_images.0,
+        strict_readonly_fallback: false,
     };
-    let req_id_emit = id.clone();
-    let raw = super::exchange_streaming(
-        cmd,
-        id,
-        input,
-        "无法启动本机 CLI",
-        "CLI 执行失败或超时，请检查 CLI 版本、登录状态和模型权限",
-        |line_bytes| {
-            if let Ok(line_str) = std::str::from_utf8(line_bytes) {
-                let (delta, reasoning_delta) = stream_line_delta(provider, line_str);
-                emit_chunk(app, &req_id_emit, delta, reasoning_delta);
+    match execute_direct_attempt(
+        &bin,
+        exec_cwd,
+        provider,
+        &first_opts,
+        messages,
+        bound_work_dir.as_deref(),
+        None,
+        &id,
+        app,
+        started,
+    )? {
+        DirectParseOutcome::Completed(res) => Ok(res),
+        DirectParseOutcome::HeadlessBlocked { blocked_tools } => {
+            let blocked_label = blocked_tools.join("、");
+            emit_status_reset(
+                app,
+                &id,
+                &format!("无交互模式拦截了 {blocked_label}，正在纯只读模式重新生成结论…"),
+            );
+            let retry_opts = DirectRunOptions {
+                v2,
+                model: model.as_deref(),
+                images: &temp_images.0,
+                strict_readonly_fallback: true,
+            };
+            match execute_direct_attempt(
+                &bin,
+                exec_cwd,
+                provider,
+                &retry_opts,
+                messages,
+                bound_work_dir.as_deref(),
+                Some(&blocked_tools),
+                &id,
+                app,
+                started,
+            )? {
+                DirectParseOutcome::Completed(mut res) => {
+                    res.duration_ms = started.elapsed().as_millis() as u64;
+                    res.content.push_str(&format!(
+                        "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{blocked_label}），已自动切换纯只读分析模式完成结论。"
+                    ));
+                    Ok(res)
+                }
+                DirectParseOutcome::HeadlessBlocked {
+                    blocked_tools: retry_blocked,
+                } => Err(format!(
+                    "无交互只读模式拦截了工具审批（{}），无法继续生成。请检查本机 CLI 只读权限或仅基于上下文提问。",
+                    retry_blocked.join("、")
+                )),
             }
-        },
-    )?;
-    parse_direct_result(provider, &raw, started.elapsed().as_millis() as u64)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -769,25 +1097,47 @@ mod tests {
     #[test]
     fn commands_are_fixed_do_not_skip_permissions_and_pass_model_safely() {
         for name in ["codex", "antigravity", "opencode", "grok"] {
-            let mut cmd = Command::new("unused");
-            configure(&mut cmd, name, false, Some("demo-model"), &[]).unwrap();
-            let args = cmd
-                .get_args()
-                .map(|a| a.to_str().unwrap())
-                .collect::<Vec<_>>();
-            assert!(!args
-                .iter()
-                .any(|a| a.contains("dangerously") || a.contains("bypass")));
-            assert!(args.contains(&"read-only") || args.contains(&"plan"));
-            assert!(args.contains(&"demo-model"));
+            for fallback in [false, true] {
+                let mut cmd = Command::new("unused");
+                let opts = DirectRunOptions {
+                    v2: false,
+                    model: Some("demo-model"),
+                    images: &[],
+                    strict_readonly_fallback: fallback,
+                };
+                configure(&mut cmd, name, &opts).unwrap();
+                let args = cmd
+                    .get_args()
+                    .map(|a| a.to_str().unwrap())
+                    .collect::<Vec<_>>();
+                assert!(!args.iter().any(|a| {
+                    a.contains("dangerously")
+                        || a.contains("bypass")
+                        || a.contains("always-approve")
+                }));
+                assert!(args.contains(&"read-only") || args.contains(&"plan"));
+                assert!(args.contains(&"demo-model"));
+                if name == "antigravity" {
+                    assert_eq!(args.contains(&"--disable-slash-commands"), fallback);
+                }
+                if name == "grok" {
+                    assert!(args.contains(&"streaming-json"));
+                    assert!(args.contains(&"--no-subagents"));
+                    assert_eq!(args.contains(&"--tools"), fallback);
+                }
+            }
         }
         let mut codex_img = Command::new("unused");
+        let img_list = [PathBuf::from("shot.png")];
         configure(
             &mut codex_img,
             "codex",
-            false,
-            None,
-            &[PathBuf::from("shot.png")],
+            &DirectRunOptions {
+                v2: false,
+                model: None,
+                images: &img_list,
+                strict_readonly_fallback: false,
+            },
         )
         .unwrap();
         let codex_args = codex_img
@@ -797,7 +1147,17 @@ mod tests {
         assert!(codex_args.windows(2).any(|w| w == ["-i", "shot.png"]));
 
         let mut v2 = Command::new("unused");
-        configure(&mut v2, "opencode", true, None, &[]).unwrap();
+        configure(
+            &mut v2,
+            "opencode",
+            &DirectRunOptions {
+                v2: true,
+                model: None,
+                images: &[],
+                strict_readonly_fallback: false,
+            },
+        )
+        .unwrap();
         let v2_args = v2
             .get_args()
             .map(|a| a.to_str().unwrap())
@@ -851,9 +1211,10 @@ mod tests {
             },
         ];
         assert!(validate_direct_turns(&turns).is_ok());
-        let prompt = build_direct_prompt(&turns, None);
+        let prompt = build_direct_prompt(&turns, None, None);
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
+        assert!(prompt.contains("无交互只读/Plan"));
         assert!(!prompt.contains("当前已绑定项目只读工作目录"));
 
         let bound_dir = PathBuf::from(if cfg!(windows) {
@@ -861,9 +1222,11 @@ mod tests {
         } else {
             "/tmp/demo"
         });
-        let prompt_with_dir = build_direct_prompt(&turns, Some(&bound_dir));
+        let blocked = vec!["rag-mcp__search_knowledge".to_owned()];
+        let prompt_with_dir = build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked));
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
+        assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
     }
 
     #[test]
@@ -1004,6 +1367,66 @@ mod tests {
             10
         )
         .is_err());
+    }
+
+    #[test]
+    fn detects_agy_denied_actions_and_grok_streaming_json_outcomes() {
+        // 1) agy denied_actions with empty response triggers HeadlessBlocked
+        let agy_blocked = br#"{"event":"init","init":{"cwd":"C:\\Dev\\demo"}}
+{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}"#;
+        match parse_direct_outcome("antigravity", agy_blocked, b"", 25).unwrap() {
+            DirectParseOutcome::HeadlessBlocked { blocked_tools } => {
+                assert_eq!(blocked_tools, vec!["Bash"]);
+            }
+            DirectParseOutcome::Completed(_) => panic!("expected HeadlessBlocked"),
+        }
+
+        // 2) agy fallback to streamed agent_response text when result.response is empty
+        let agy_stream_fallback = r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"最终结论"}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}"#
+            .as_bytes();
+        match parse_direct_outcome("antigravity", agy_stream_fallback, b"", 25).unwrap() {
+            DirectParseOutcome::Completed(res) => assert_eq!(res.content, "最终结论"),
+            DirectParseOutcome::HeadlessBlocked { .. } => panic!("expected Completed"),
+        }
+
+        // 3) grok streaming-json normal completion with thought + text + usage
+        assert_eq!(
+            stream_line_delta("grok", r#"{"type":"thought","data":"先思考"}"#),
+            (None, Some("先思考".into()))
+        );
+        assert_eq!(
+            stream_line_delta("grok", r#"{"type":"text","data":"结论"}"#),
+            (Some("结论".into()), None)
+        );
+        let grok_ok = r#"{"type":"thought","data":"核对中"}
+{"type":"text","data":"独立判断："}
+{"type":"text","data":"可行。"}
+{"type":"end","stopReason":"end_turn","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}"#
+            .as_bytes();
+        match parse_direct_outcome("grok", grok_ok, b"", 40).unwrap() {
+            DirectParseOutcome::Completed(res) => {
+                assert_eq!(res.content, "独立判断：可行。");
+                assert_eq!(res.reasoning.as_deref(), Some("核对中"));
+                assert_eq!(res.usage.and_then(|u| u.total_tokens), Some(120));
+            }
+            DirectParseOutcome::HeadlessBlocked { .. } => panic!("expected Completed"),
+        }
+
+        // 4) grok cancelled on headless permission required does NOT return aborted preamble
+        let grok_cancelled = r#"{"type":"text","data":"我先核对本地知识库，再给独立判断。"}
+{"type":"tool_call","toolCallId":"c1","toolName":"use_tool","rawInput":{"tool_name":"rag-mcp__get_index_stats"}}
+{"type":"tool_call_update","toolCallId":"c1","status":"failed"}
+{"type":"end","stopReason":"cancelled"}"#
+            .as_bytes();
+        let grok_stderr =
+            b"permission required: rag-mcp__get_index_stats was not run, as a headless run cannot ask for approval\n";
+        match parse_direct_outcome("grok", grok_cancelled, grok_stderr, 50).unwrap() {
+            DirectParseOutcome::HeadlessBlocked { blocked_tools } => {
+                assert_eq!(blocked_tools, vec!["rag-mcp__get_index_stats"]);
+            }
+            DirectParseOutcome::Completed(_) => panic!("expected HeadlessBlocked"),
+        }
     }
 
     #[test]
