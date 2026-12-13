@@ -262,7 +262,7 @@ fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, Strin
         "--connect-timeout",
         "12",
         "--max-time",
-        "180",
+        if stream { "420" } else { "45" },
         "--header",
         "Content-Type: application/json",
         "--write-out",
@@ -505,10 +505,11 @@ fn complete(
     messages: Vec<Turn>,
     id: String,
     data_dir: &Path,
+    work_dir: Option<&str>,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     if direct::supported(&profile.provider) {
-        return direct::run(&profile, &messages, id, app);
+        return direct::run(&profile, &messages, id, work_dir, app);
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
     let url = endpoint(&base)?;
@@ -700,27 +701,44 @@ where
     });
 
     let writer = std::thread::spawn(move || input.write_all(config.as_bytes()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(190);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(435);
     let mut raw = Vec::new();
     let mut read_failed = false;
     let mut reader_done = false;
 
     loop {
-        while !reader_done && !read_failed {
-            match rx.try_recv() {
+        if !reader_done && !read_failed {
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(Ok(chunk)) => {
                     on_line(&chunk);
                     raw.extend_from_slice(&chunk);
+                    while !reader_done && !read_failed {
+                        match rx.try_recv() {
+                            Ok(Ok(next_chunk)) => {
+                                on_line(&next_chunk);
+                                raw.extend_from_slice(&next_chunk);
+                            }
+                            Ok(Err(())) => {
+                                read_failed = true;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                reader_done = true;
+                                break;
+                            }
+                        }
+                    }
                 }
                 Ok(Err(())) => {
                     read_failed = true;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     reader_done = true;
-                    break;
                 }
             }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
 
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
@@ -764,7 +782,6 @@ where
             return Ok(raw);
         }
         drop(requests);
-        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -775,10 +792,18 @@ pub async fn api_chat(
     profile: ApiProfile,
     messages: Vec<Turn>,
     request_id: String,
+    work_dir: Option<String>,
 ) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        complete(profile, messages, request_id, &data_dir, Some(&app))
+        complete(
+            profile,
+            messages,
+            request_id,
+            &data_dir,
+            work_dir.as_deref(),
+            Some(&app),
+        )
     })
     .await
     .map_err(|_| "请求任务异常".to_string())?

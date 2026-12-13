@@ -45,9 +45,26 @@ function openProjectModal(project?: ProjectItem): void {
 }
 
 function handleGlobalKeydown(ev: KeyboardEvent): void {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+  if (!(ev.ctrlKey || ev.metaKey)) return;
+  const key = ev.key.toLowerCase();
+  if (key === "k") {
     ev.preventDefault();
     quickSwitchOpen.value = !quickSwitchOpen.value;
+    return;
+  }
+  if (key === "=" || key === "+" || ev.code === "NumpadAdd") {
+    ev.preventDefault();
+    void store.adjustUiZoom(0.05);
+    return;
+  }
+  if (key === "-" || ev.code === "NumpadSubtract") {
+    ev.preventDefault();
+    void store.adjustUiZoom(-0.05);
+    return;
+  }
+  if (key === "0" || ev.code === "Numpad0") {
+    ev.preventDefault();
+    void store.resetUiZoomAuto();
   }
 }
 

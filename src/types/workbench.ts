@@ -5,6 +5,29 @@ export type CancelPhase = "idle" | "cancelling" | "cancelled";
 export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
 export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
+export type UiZoomMode = "auto" | "manual";
+
+export interface WindowZoomMetrics {
+  maximized: boolean;
+  logicalWidth: number;
+}
+
+export interface ProjectFileEntry {
+  relPath: string;
+  size: number;
+  isImage: boolean;
+  isText: boolean;
+}
+
+export interface ProjectFileContent {
+  relPath: string;
+  name: string;
+  size: number;
+  mime: string;
+  isImage: boolean;
+  textContent?: string | null;
+  dataBase64?: string | null;
+}
 
 export interface ApiImageInput {
   mime: string;
@@ -296,6 +319,8 @@ export interface DiscoveredAiProject {
 export interface PersistedWorkbenchState {
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
+  uiZoomMode?: UiZoomMode;
+  uiZoomScale?: number;
   desktopNotifications?: boolean;
   autoCheckUpdates?: boolean;
   externalSendAckBotIds?: string[];

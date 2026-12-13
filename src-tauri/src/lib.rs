@@ -1,5 +1,6 @@
 mod api_chat;
 mod discovery;
+mod project_files;
 mod secrets;
 mod storage;
 mod updater;
@@ -34,6 +35,47 @@ pub(crate) struct AppState {
     locks: Mutex<HashMap<String, ProjectWriteLock>>,
     cache_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowZoomMetrics {
+    pub maximized: bool,
+    pub logical_width: f64,
+}
+
+#[tauri::command]
+fn get_window_zoom_metrics(window: tauri::WebviewWindow) -> Result<WindowZoomMetrics, String> {
+    let maximized = window.is_maximized().unwrap_or(false);
+    let logical_width = window
+        .inner_size()
+        .ok()
+        .zip(window.scale_factor().ok())
+        .map(|(size, sf)| {
+            if sf > 0.0 {
+                size.width as f64 / sf
+            } else {
+                size.width as f64
+            }
+        })
+        .unwrap_or(1280.0);
+    Ok(WindowZoomMetrics {
+        maximized,
+        logical_width,
+    })
+}
+
+#[tauri::command]
+fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64, String> {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.85, 1.50)
+    } else {
+        1.0
+    };
+    window
+        .set_zoom(clamped)
+        .map_err(|e| format!("设置界面缩放失败: {e}"))?;
+    Ok(clamped)
 }
 
 #[tauri::command]
@@ -349,6 +391,9 @@ pub fn run() {
                 cache_dir,
                 data_dir,
             });
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.center();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -382,7 +427,11 @@ pub fn run() {
             discover_local_ai_projects,
             get_app_version,
             check_app_update,
-            download_and_install_app_update
+            download_and_install_app_update,
+            get_window_zoom_metrics,
+            set_webview_zoom,
+            project_files::list_project_files,
+            project_files::read_project_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

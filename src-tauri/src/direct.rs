@@ -203,7 +203,7 @@ fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
     Ok(())
 }
 
-fn build_direct_prompt(messages: &[Turn]) -> String {
+fn build_direct_prompt(messages: &[Turn], bound_work_dir: Option<&Path>) -> String {
     let (system_prompt, history) = if messages.first().is_some_and(|m| m.role == "system") {
         (Some(messages[0].content.trim()), &messages[1..])
     } else {
@@ -213,12 +213,20 @@ fn build_direct_prompt(messages: &[Turn]) -> String {
         .iter()
         .map(|t| json!({ "role": t.role, "content": t.content }))
         .collect::<Vec<_>>());
+    let dir_notice = bound_work_dir
+        .map(|dir| {
+            format!(
+                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但禁止修改工作区文件或执行破坏性命令。\n",
+                dir.to_string_lossy()
+            )
+        })
+        .unwrap_or_default();
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => format!(
-            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。\n系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。\n{dir_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
         None => format!(
-            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
+            "当前处于只读/Plan 对话模式，允许按本机全局配置复用只读 Skill/MCP，但禁止修改工作区文件或执行破坏性命令。\n{dir_notice}请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
         ),
     }
 }
@@ -697,10 +705,24 @@ pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
     })
 }
 
+fn resolve_exec_work_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = PathBuf::from(trimmed).canonicalize().ok()?;
+    if canon.is_dir() {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 pub(super) fn run(
     profile: &ApiProfile,
     messages: &[Turn],
     id: String,
+    work_dir: Option<&str>,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     let started = Instant::now();
@@ -708,14 +730,15 @@ pub(super) fn run(
     let provider = profile.provider.as_str();
     let model = sanitize_model(&profile.model)?;
     let bin = executable(provider)?;
-    // Do not expose the selected project directory as the CLI workspace.
-    let cwd = cli_work_dir(provider)?;
-    let temp_images = prepare_direct_images(provider, messages, &cwd, &id)?;
-    let v2 = provider == "opencode" && opencode_major(&bin, &cwd, &id)? == 2;
+    let temp_dir = cli_work_dir(provider)?;
+    let bound_work_dir = resolve_exec_work_dir(work_dir);
+    let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
+    let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
+    let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
     let mut cmd = Command::new(bin);
     configure(&mut cmd, provider, v2, model.as_deref(), &temp_images.0)?;
-    cmd.current_dir(cwd);
-    let prompt = build_direct_prompt(messages);
+    cmd.current_dir(exec_cwd);
+    let prompt = build_direct_prompt(messages, bound_work_dir.as_deref());
     let input = if provider == "antigravity" {
         format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
     } else {
@@ -828,9 +851,19 @@ mod tests {
             },
         ];
         assert!(validate_direct_turns(&turns).is_ok());
-        let prompt = build_direct_prompt(&turns);
+        let prompt = build_direct_prompt(&turns, None);
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
+        assert!(!prompt.contains("当前已绑定项目只读工作目录"));
+
+        let bound_dir = PathBuf::from(if cfg!(windows) {
+            r"C:\Dev\demo"
+        } else {
+            "/tmp/demo"
+        });
+        let prompt_with_dir = build_direct_prompt(&turns, Some(&bound_dir));
+        assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
+        assert!(prompt_with_dir.contains("demo"));
     }
 
     #[test]

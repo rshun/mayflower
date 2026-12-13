@@ -332,7 +332,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
-          {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话与引用
+          <span>{{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话</span>
+          <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">
+            目录：{{ store.activeProject.workDir }}（支持 @ 读文件）
+          </span>
+          <span v-else class="mf-dir-chip warn">未绑定项目目录（点击项目名配置）</span>
         </div>
         <div v-else class="mf-header-sub">
           <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">
@@ -487,6 +491,36 @@ onBeforeUnmount(() => {
             </div>
           </button>
         </div>
+      </div>
+
+      <!-- UI Zoom Switcher -->
+      <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="界面缩放设置">
+        <button
+          type="button"
+          title="缩小界面 (Ctrl+-)"
+          @click="store.adjustUiZoom(-0.05)"
+        >
+          A-
+        </button>
+        <button
+          type="button"
+          :class="{ active: store.uiZoomMode === 'auto' }"
+          :title="
+            store.uiZoomMode === 'auto'
+              ? `当前为最大化/大屏自动缩放 (${Math.round(store.effectiveUiZoom * 100)}%)，点击或 Ctrl+0 重新适配`
+              : `当前为手动缩放 (${Math.round(store.effectiveUiZoom * 100)}%)，点击或 Ctrl+0 恢复自动适配`
+          "
+          @click="store.resetUiZoomAuto()"
+        >
+          {{ Math.round(store.effectiveUiZoom * 100) }}%
+        </button>
+        <button
+          type="button"
+          title="放大界面 (Ctrl++)"
+          @click="store.adjustUiZoom(0.05)"
+        >
+          A+
+        </button>
       </div>
 
       <!-- Light / Soft-Dark / System (Auto) Brightness Switcher -->

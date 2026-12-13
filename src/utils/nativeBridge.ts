@@ -9,8 +9,11 @@ import type {
   DiscoveredAiProject,
   DiscoveredLocalBot,
   PersistedWorkbenchState,
+  ProjectFileContent,
+  ProjectFileEntry,
   ProjectWriteLock,
   SearchHit,
+  WindowZoomMetrics,
 } from "@/types/workbench";
 
 interface StoredMessageDTO {
@@ -71,9 +74,15 @@ export async function requestApiChat(
   messages: { role: "system" | "user" | "assistant"; content: string; images?: ApiImageInput[] }[],
   requestId: string,
   onChunk?: (chunk: ApiChatChunkEvent) => void,
+  workDir?: string,
 ): Promise<ApiChatResult> {
   if (!isTauriRuntime() || !onChunk) {
-    return tauriInvoke<ApiChatResult>("api_chat", { profile, messages, requestId });
+    return tauriInvoke<ApiChatResult>("api_chat", {
+      profile,
+      messages,
+      requestId,
+      workDir: workDir || null,
+    });
   }
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<ApiChatChunkEvent>("api-chat-chunk", (ev) => {
@@ -82,14 +91,65 @@ export async function requestApiChat(
     }
   });
   try {
-    return await tauriInvoke<ApiChatResult>("api_chat", { profile, messages, requestId });
+    return await tauriInvoke<ApiChatResult>("api_chat", {
+      profile,
+      messages,
+      requestId,
+      workDir: workDir || null,
+    });
   } finally {
     unlisten();
   }
 }
 
-export function cancelApiChat(requestId: string): Promise<void> {
+export async function listProjectFilesNative(
+  workDir: string,
+  query = "",
+  limit = 40,
+): Promise<ProjectFileEntry[]> {
+  if (!isTauriRuntime() || !workDir.trim()) return [];
+  return tauriInvoke<ProjectFileEntry[]>("list_project_files", {
+    workDir,
+    query: query.trim() || null,
+    limit,
+  });
+}
+
+export async function readProjectFileNative(
+  workDir: string,
+  relPath: string,
+): Promise<ProjectFileContent> {
+  if (!isTauriRuntime()) {
+    throw new Error("读取项目本地文件需要 Mayflower 桌面版");
+  }
+  return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
+}
+
+export async function cancelApiChat(requestId: string): Promise<void> {
   return tauriInvoke("cancel_api_chat", { requestId });
+}
+
+export async function getWindowZoomMetrics(): Promise<WindowZoomMetrics> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<WindowZoomMetrics>("get_window_zoom_metrics");
+  }
+  const availW = typeof window !== "undefined" ? window.screen?.availWidth || 0 : 0;
+  const outerW = typeof window !== "undefined" ? window.outerWidth || window.innerWidth || 1280 : 1280;
+  return {
+    maximized: availW > 0 && outerW >= availW - 16,
+    logicalWidth: outerW,
+  };
+}
+
+export async function setWebviewZoomNative(scale: number): Promise<number> {
+  const clamped = Math.min(1.5, Math.max(0.85, Number.isFinite(scale) ? scale : 1.0));
+  if (isTauriRuntime()) {
+    return tauriInvoke<number>("set_webview_zoom", { scale: clamped });
+  }
+  if (typeof document !== "undefined") {
+    (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom = String(clamped);
+  }
+  return clamped;
 }
 const LS_MSGS_PREFIX = "mayflower:msgs:";
 const LS_CURSOR_PREFIX = "mayflower:cursor:";
@@ -427,7 +487,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.4.1"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.4.2"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -439,7 +499,7 @@ export async function getAppVersionNative(fallback = "0.4.1"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.4.1"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.4.2"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

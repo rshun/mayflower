@@ -4,10 +4,14 @@ import {
   apiProfileError,
   apiTurns,
   buildAttachmentTextBlock,
+  clampUiZoom,
+  computeAutoZoom,
+  dedupeAttachmentBlocksInTurns,
   directEngines,
   displayBotModeLabel,
   displayBotModelLabel,
   effectiveAuthMode,
+  extractAtFileMentions,
   formatDurationMs,
   formatUsageSummary,
   isDirect,
@@ -131,4 +135,54 @@ test("attachment filters, presets, and usage/duration formatting work cleanly", 
     formatUsageSummary({ inputTokens: 100, outputTokens: 50, totalTokens: 150 }, 2450, "deepseek-chat"),
     "deepseek-chat · 2.5s · 输入 100 / 输出 50 tokens",
   );
+});
+
+test("ui zoom helper scales up on maximized or wide screens and clamps manual bounds", () => {
+  assert.equal(computeAutoZoom({ maximized: false, logicalWidth: 1280 }), 1.0);
+  assert.equal(computeAutoZoom({ maximized: true, logicalWidth: 1440 }), 1.1);
+  assert.equal(computeAutoZoom({ maximized: true, logicalWidth: 1920 }), 1.18);
+  assert.equal(computeAutoZoom({ maximized: true, logicalWidth: 2560 }), 1.25);
+  assert.equal(clampUiZoom(0.5), 0.85);
+  assert.equal(clampUiZoom(2.0), 1.5);
+  assert.equal(clampUiZoom(1.1500001), 1.15);
+});
+
+test("extractAtFileMentions ignores bot handles and emails while keeping nested/CJK file paths", () => {
+  const mentions = extractAtFileMentions(
+    "请看 @deepseek 和 @src/App.vue 以及 @docs/说明文档.md，忽略 user@example.com，再看一次 @src/App.vue",
+    ["deepseek", "codex-cli"],
+  );
+  assert.deepEqual(mentions, ["src/App.vue", "docs/说明文档.md"]);
+});
+
+test("dynamic backtick fencing and cross-turn/same-turn document deduplication", () => {
+  const mdBlock = buildAttachmentTextBlock("docs/spec.md", "正文\n```ts\nconst x = 1;\n```\n结尾");
+  assert.ok(mdBlock.includes("````\n正文"));
+
+  const blockA1 = buildAttachmentTextBlock("README.md", "old content");
+  const blockB1 = buildAttachmentTextBlock("src/main.ts", "console.log(1)");
+  const blockA2 = buildAttachmentTextBlock("README.md", "new content");
+  const blockOldBeforeDivider = buildAttachmentTextBlock("CHANGELOG.md", "v0.1");
+
+  const messages = [
+    { chatId: "c1", senderType: "user", text: `旧阶段\n\n${blockOldBeforeDivider}`, apiRecipients: ["bot1"] },
+    { chatId: "c1", senderType: "system", kind: "context_divider", text: "reset" },
+    { chatId: "c1", senderType: "user", text: `第一轮\n\n${blockA1}\n\n${blockB1}`, apiRecipients: ["bot1"] },
+    { chatId: "c1", senderType: "bot", botId: "bot1", text: "收到第一轮" },
+    { chatId: "c1", senderType: "user", text: `第二轮\n\n${blockA2}\n\n${blockA2}`, apiRecipients: ["bot1"] },
+  ];
+
+  const turns = apiTurns(messages, "bot1", "c1");
+  assert.equal(turns.length, 3);
+  assert.ok(!turns[0].content.includes("old content"));
+  assert.ok(turns[0].content.includes("重复文档 `README.md` 已去重"));
+  assert.ok(turns[0].content.includes("console.log(1)"));
+  assert.equal((turns[2].content.match(/new content/g) || []).length, 1);
+  assert.equal((turns[2].content.match(/重复文档 `README\.md` 已去重/g) || []).length, 1);
+
+  const rawDeduped = dedupeAttachmentBlocksInTurns([
+    { role: "user", content: `${mdBlock}\n\n${mdBlock}` },
+  ]);
+  assert.equal((rawDeduped[0].content.match(/const x = 1;/g) || []).length, 1);
+  assert.ok(rawDeduped[0].content.includes("重复文档 `docs/spec.md` 已去重"));
 });

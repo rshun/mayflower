@@ -3,7 +3,10 @@ import { computed, reactive, ref } from "vue";
 import {
   apiTurns,
   buildAttachmentTextBlock,
+  clampUiZoom,
+  computeAutoZoom,
   displayBotModelLabel,
+  extractAtFileMentions,
   isDirect,
   isDirectModelDefault,
   isSupportedImageFile,
@@ -43,12 +46,14 @@ import type {
   PersistedWorkbenchState,
   ProjectExportBundle,
   ProjectExportTopicEntry,
+  ProjectFileEntry,
   ProjectItem,
   ProjectWriteLock,
   ReplyQuote,
   RequirementItem,
   RequirementStatus,
   ThemeMode,
+  UiZoomMode,
 } from "@/types/workbench";
 import {
   createId,
@@ -69,6 +74,7 @@ import {
   getAppVersionNative,
   getBotCursor,
   getProjectWriteLocks,
+  getWindowZoomMetrics,
   isTauriRuntime,
   loadMessagesForChat,
   loadWorkbenchState,
@@ -77,11 +83,13 @@ import {
   openProjectFileNative,
   persistMessage,
   readLocalBotLog,
+  readProjectFileNative,
   releaseProjectWriteLock,
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
   setLocalBotAutostart,
+  setWebviewZoomNative,
   startLocalBot,
 } from "@/utils/nativeBridge";
 import {
@@ -232,6 +240,7 @@ export interface PendingExternalSend {
   isGroup: boolean;
   rawText: string;
   stagedFiles: File[];
+  stagedProjectFiles?: ProjectFileEntry[];
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
   bots: BotConfig[];
@@ -246,6 +255,9 @@ export interface PendingExternalSend {
 export const useWorkbenchStore = defineStore("workbench", () => {
   const themeMode = ref<ThemeMode>("system");
   const colorPalette = ref<ColorPalette>("ocean");
+  const uiZoomMode = ref<UiZoomMode>("auto");
+  const uiZoomScale = ref<number>(1.0);
+  const effectiveUiZoom = ref<number>(1.0);
   const desktopNotifications = ref<boolean>(false);
   const systemPrefersDark = ref<boolean>(
     typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -279,7 +291,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.4.1");
+  const appVersion = ref<string>("0.4.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -301,6 +313,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let initialized = false;
   let toastTimer: number | null = null;
   let lastDesktopNotifyAt = 0;
+  let lastAppliedZoom = 1.0;
+  let zoomResizeTimer: number | null = null;
 
   function showToast(msg: string, durationMs = 3200): void {
     toastMessage.value = msg;
@@ -336,6 +350,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     colorPalette.value = palette;
     applyThemeToDom();
     await saveState();
+  }
+
+  async function syncUiZoom(): Promise<void> {
+    try {
+      const target =
+        uiZoomMode.value === "auto"
+          ? computeAutoZoom(await getWindowZoomMetrics())
+          : clampUiZoom(uiZoomScale.value);
+      effectiveUiZoom.value = target;
+      if (Math.abs(target - lastAppliedZoom) > 0.005) {
+        const applied = await setWebviewZoomNative(target);
+        lastAppliedZoom = applied;
+        effectiveUiZoom.value = applied;
+      }
+    } catch {
+      // Ignore zoom failures in unsupported environments
+    }
+  }
+
+  async function adjustUiZoom(delta: number): Promise<void> {
+    const next = clampUiZoom(effectiveUiZoom.value + delta);
+    uiZoomMode.value = "manual";
+    uiZoomScale.value = next;
+    await syncUiZoom();
+    await saveState();
+    showToast(`🔍 界面缩放：${Math.round(effectiveUiZoom.value * 100)}%（Ctrl+0 恢复自动）`, 1800);
+  }
+
+  async function resetUiZoomAuto(): Promise<void> {
+    uiZoomMode.value = "auto";
+    await syncUiZoom();
+    await saveState();
+    showToast(`🔍 界面缩放已恢复自动适配（当前 ${Math.round(effectiveUiZoom.value * 100)}%）`, 2000);
   }
 
   async function setDesktopNotifications(enabled: boolean): Promise<void> {
@@ -471,6 +518,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const snapshot: PersistedWorkbenchState = {
       themeMode: themeMode.value,
       colorPalette: colorPalette.value,
+      uiZoomMode: uiZoomMode.value,
+      uiZoomScale: uiZoomScale.value,
       desktopNotifications: desktopNotifications.value,
       autoCheckUpdates: autoCheckUpdates.value,
       externalSendAckBotIds: externalSendAckBotIds.value,
@@ -521,6 +570,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       colorPalette.value = "ocean";
     }
+    uiZoomMode.value = loaded.uiZoomMode === "manual" ? "manual" : "auto";
+    uiZoomScale.value = typeof loaded.uiZoomScale === "number" ? clampUiZoom(loaded.uiZoomScale) : 1.0;
     desktopNotifications.value = loaded.desktopNotifications === true;
     autoCheckUpdates.value = loaded.autoCheckUpdates !== false;
     externalSendAckBotIds.value = Array.isArray(loaded.externalSendAckBotIds)
@@ -533,6 +584,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       Object.assign(includeProjectBgByChat, loaded.includeProjectBgByChat);
     }
     applyThemeToDom();
+    void syncUiZoom();
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", () => {
+        if (uiZoomMode.value !== "auto") return;
+        if (zoomResizeTimer !== null) window.clearTimeout(zoomResizeTimer);
+        zoomResizeTimer = window.setTimeout(() => {
+          zoomResizeTimer = null;
+          void syncUiZoom();
+        }, 140);
+      });
+    }
 
     bots.value = loaded.bots;
     if (isTauriRuntime()) {
@@ -613,7 +675,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
-    void getAppVersionNative("0.4.1").then((ver) => {
+    void getAppVersionNative("0.4.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1249,35 +1311,63 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       updatedAt: Date.now(),
       cancelPhase: "idle",
     };
+    let flushTimer: number | null = null;
     try {
       const chatPrompt = chatSystemPrompts[chatId]?.trim() || bot.api.systemPrompt?.trim() || "";
-      let projectBackground = "";
-      if (includeProjectBgByChat[chatId]) {
-        const req = requirements.value.find((r) => r.chatId === chatId);
-        const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
-        if (proj?.background?.trim()) {
-          projectBackground = proj.background.trim();
-        }
-      }
+      const req = requirements.value.find((r) => r.chatId === chatId);
+      const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+      const projectWorkDir = proj?.workDir?.trim() || undefined;
+      const projectBackground =
+        includeProjectBgByChat[chatId] && proj?.background?.trim() ? proj.background.trim() : "";
       const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId, {
         systemPrompt: chatPrompt || undefined,
         projectBackground: projectBackground || undefined,
         latestImages: opts?.latestImages,
       });
-      const result = await requestApiChat(bot.api, turns, requestId, (chunk) => {
+      let pendingDelta = "";
+      let pendingReasoning = "";
+      let flushedOnce = false;
+      const flushStream = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
         if (apiPending.get(key) !== requestId) return;
         const prog = progressByKey[key];
-        if (!prog) return;
-        if (chunk.reasoningDelta) {
-          prog.streamingReasoning = `${prog.streamingReasoning || ""}${chunk.reasoningDelta}`;
-          prog.text = "正在深度思考…";
+        if (!prog || (!pendingDelta && !pendingReasoning)) return;
+        if (pendingReasoning) {
+          prog.streamingReasoning = `${prog.streamingReasoning || ""}${pendingReasoning}`;
+          pendingReasoning = "";
+          if (!prog.streamingText) prog.text = "正在深度思考…";
         }
-        if (chunk.delta) {
-          prog.streamingText = `${prog.streamingText || ""}${chunk.delta}`;
+        if (pendingDelta) {
+          prog.streamingText = `${prog.streamingText || ""}${pendingDelta}`;
+          pendingDelta = "";
           prog.text = "正在流式输出…";
         }
         prog.updatedAt = Date.now();
-      });
+        flushedOnce = true;
+      };
+      const result = await requestApiChat(
+        bot.api,
+        turns,
+        requestId,
+        (chunk) => {
+          if (apiPending.get(key) !== requestId) return;
+          if (chunk.reasoningDelta) pendingReasoning += chunk.reasoningDelta;
+          if (chunk.delta) pendingDelta += chunk.delta;
+          if (!flushedOnce) {
+            flushStream();
+          } else if (flushTimer === null) {
+            flushTimer = window.setTimeout(flushStream, 60);
+          }
+        },
+        projectWorkDir,
+      );
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       if (apiPending.get(key) !== requestId || !messagesByChat[chatId]) return;
       await appendAndPersistMessage({
         id: createId("amsg"),
@@ -1300,6 +1390,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast(`${bot.name} 请求失败：${typeof err === "string" ? err : "请检查接入配置"}`, 6000);
       }
     } finally {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
       if (apiPending.get(key) === requestId) {
         apiPending.delete(key);
         delete progressByKey[key];
@@ -1332,12 +1426,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     rawText: string,
     stagedFiles: File[] = [],
     forceLockOverride = false,
-    opts?: { confirmedExternal?: boolean; onConfirmed?: () => void; explicitTargetBotIds?: string[] },
+    opts?: {
+      confirmedExternal?: boolean;
+      onConfirmed?: () => void;
+      explicitTargetBotIds?: string[];
+      stagedProjectFiles?: ProjectFileEntry[];
+    },
   ): Promise<boolean> {
     const target = activeTarget.value;
     if (!target) return false;
     const text = rawText.trim();
-    if (!text && stagedFiles.length === 0) return false;
+    const incomingProjectFiles = opts?.stagedProjectFiles ?? [];
+    if (!text && stagedFiles.length === 0 && incomingProjectFiles.length === 0) return false;
 
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
@@ -1369,19 +1469,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
-    // Parse staged files for API / Direct CLI bots before confirmation prompt
+    // Parse staged files & @-referenced project files for API / Direct CLI bots before confirmation prompt
     const apiImages: ApiImageInput[] = [];
     const apiImageCards: AttachmentMeta[] = [];
     const apiTextBlocks: string[] = [];
-    if (apiBots.length > 0 && stagedFiles.length > 0) {
+    if (apiBots.length > 0) {
+      const seenTextLabels = new Set<string>();
+      const seenTextContents = new Set<string>();
+      const seenImageKeys = new Set<string>();
+      let skippedDuplicateCount = 0;
+
       for (const f of stagedFiles) {
         if (isSupportedImageFile(f.type)) {
           if (f.size > 4 * 1024 * 1024) {
             showToast(`图片 ${f.name} 超过 4MB 上限`);
-            return false;
-          }
-          if (apiImages.length >= 3) {
-            showToast("单次最多附带 3 张图片");
             return false;
           }
           const nonCodexDirect = apiBots.find((b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex");
@@ -1390,6 +1491,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             return false;
           }
           const { dataUrl, base64 } = await readFileAsDataUrl(f);
+          const imgKey = `${base64.length}:${base64.slice(0, 64)}:${base64.slice(-64)}`;
+          if (seenImageKeys.has(imgKey)) {
+            skippedDuplicateCount += 1;
+            continue;
+          }
+          if (apiImages.length >= 3) {
+            showToast("单次最多附带 3 张图片");
+            return false;
+          }
+          seenImageKeys.add(imgKey);
           apiImages.push({ mime: f.type, dataBase64: base64, name: f.name });
           apiImageCards.push({
             attachment_id: createId("img"),
@@ -1400,16 +1511,117 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             url: dataUrl,
           });
         } else if (isSupportedTextFile(f.name, f.type)) {
-          if (f.size > 64 * 1024) {
-            showToast(`文本/代码附件 ${f.name} 超过 64KB 上限`);
+          if (f.size > 128 * 1024) {
+            showToast(`文本/代码附件 ${f.name} 超过 128KB 上限`);
             return false;
           }
           const content = await f.text();
+          const labelKey = f.name.trim().toLowerCase();
+          if (seenTextLabels.has(labelKey) || seenTextContents.has(content)) {
+            skippedDuplicateCount += 1;
+            continue;
+          }
+          seenTextLabels.add(labelKey);
+          seenTextContents.add(content);
           apiTextBlocks.push(buildAttachmentTextBlock(f.name, content));
         } else {
           showToast(`直连和 API Bot 暂不支持二进制文件 ${f.name}（仅支持图片或文本/代码/日志）`);
           return false;
         }
+      }
+
+      const projectWorkDir = target.kind === "requirement" ? activeProject.value?.workDir?.trim() || "" : "";
+      if (incomingProjectFiles.length > 0 && !projectWorkDir) {
+        showToast("当前项目未绑定工作目录，无法读取项目文件");
+        return false;
+      }
+      if (projectWorkDir) {
+        const knownHandles = targetBots.map((b) =>
+          (b.api?.handle || ensureRuntime(b.id).botHandle || b.name).toLowerCase(),
+        );
+        const candidates: Array<{ relPath: string; explicit: boolean }> = [];
+        const candidateKeys = new Set<string>();
+        for (const pf of incomingProjectFiles) {
+          const key = pf.relPath.trim().toLowerCase();
+          if (key && !candidateKeys.has(key)) {
+            candidateKeys.add(key);
+            candidates.push({ relPath: pf.relPath, explicit: true });
+          } else if (key) {
+            skippedDuplicateCount += 1;
+          }
+        }
+        for (const rel of extractAtFileMentions(text, knownHandles)) {
+          const key = rel.trim().toLowerCase();
+          if (key && !candidateKeys.has(key)) {
+            candidateKeys.add(key);
+            candidates.push({ relPath: rel, explicit: false });
+          }
+        }
+
+        for (const cand of candidates) {
+          try {
+            const file = await readProjectFileNative(projectWorkDir, cand.relPath);
+            if (file.isImage && file.dataBase64) {
+              const nonCodexDirect = apiBots.find(
+                (b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex",
+              );
+              if (nonCodexDirect) {
+                showToast(
+                  `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
+                );
+                return false;
+              }
+              const imgKey = `${file.dataBase64.length}:${file.dataBase64.slice(0, 64)}:${file.dataBase64.slice(-64)}`;
+              if (seenImageKeys.has(imgKey)) {
+                skippedDuplicateCount += 1;
+                continue;
+              }
+              if (apiImages.length >= 3) {
+                showToast("单次最多附带 3 张图片");
+                return false;
+              }
+              seenImageKeys.add(imgKey);
+              apiImages.push({ mime: file.mime, dataBase64: file.dataBase64, name: file.relPath });
+              apiImageCards.push({
+                attachment_id: createId("img"),
+                name: file.relPath,
+                mime: file.mime,
+                size: file.size,
+                is_image: true,
+                url: `data:${file.mime};base64,${file.dataBase64}`,
+                project_ref:
+                  target.kind === "requirement"
+                    ? { project_id: target.projectId, rel_path: file.relPath }
+                    : undefined,
+              });
+            } else if (file.textContent != null) {
+              const relKey = file.relPath.trim().toLowerCase();
+              const nameKey = file.name.trim().toLowerCase();
+              if (
+                seenTextLabels.has(relKey) ||
+                seenTextLabels.has(nameKey) ||
+                seenTextContents.has(file.textContent)
+              ) {
+                skippedDuplicateCount += 1;
+                continue;
+              }
+              seenTextLabels.add(relKey);
+              seenTextContents.add(file.textContent);
+              apiTextBlocks.push(buildAttachmentTextBlock(file.relPath, file.textContent));
+            }
+          } catch (err) {
+            const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "读取项目文件失败";
+            if (!cand.explicit && msg.includes("在项目目录中未找到文件")) {
+              continue;
+            }
+            showToast(msg, 4500);
+            return false;
+          }
+        }
+      }
+
+      if (skippedDuplicateCount > 0) {
+        showToast(`已自动去重 ${skippedDuplicateCount} 份重复文档/图片`, 2200);
       }
     }
 
@@ -1433,6 +1645,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           isGroup: !privateChat,
           rawText,
           stagedFiles,
+          stagedProjectFiles: incomingProjectFiles,
           forceLockOverride,
           explicitTargetBotIds: opts?.explicitTargetBotIds,
           bots: apiBots,
@@ -1952,7 +2165,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pending.rawText,
       pending.stagedFiles,
       pending.forceLockOverride,
-      { confirmedExternal: true, explicitTargetBotIds: pending.explicitTargetBotIds },
+      {
+        confirmedExternal: true,
+        explicitTargetBotIds: pending.explicitTargetBotIds,
+        stagedProjectFiles: pending.stagedProjectFiles,
+      },
     );
     if (ok) {
       pending.onConfirmed?.();
@@ -2571,6 +2788,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   return {
     themeMode,
     colorPalette,
+    uiZoomMode,
+    uiZoomScale,
+    effectiveUiZoom,
     desktopNotifications,
     resolvedTheme,
     bots,
@@ -2619,6 +2839,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     bootstrap,
     setThemeMode,
     setColorPalette,
+    syncUiZoom,
+    adjustUiZoom,
+    resetUiZoomAuto,
     setDesktopNotifications,
     toggleDesktopNotifications,
     toggleAutoCheckUpdates,

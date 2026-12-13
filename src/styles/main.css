@@ -1211,7 +1211,7 @@ select {
   box-shadow: 0 1px 2px rgba(15, 28, 51, 0.04);
   padding: 1px 8px;
   border-radius: 6px;
-  max-width: 360px;
+  max-width: 480px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1321,7 +1321,7 @@ select {
   margin: auto;
   text-align: center;
   color: var(--text-secondary);
-  max-width: 410px;
+  max-width: 520px;
   padding: 26px 24px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -1871,7 +1871,7 @@ select {
   border: 1px solid rgba(59, 130, 246, 0.35);
   border-radius: 12px;
   box-shadow: var(--shadow-card);
-  max-width: 720px;
+  max-width: min(92%, 1080px);
 }
 
 .mf-progress-top {
@@ -2032,6 +2032,12 @@ select {
   border-radius: 999px;
   padding: 3px 10px;
   font-size: 12px;
+}
+
+.mf-staged-chip.project-file {
+  border-color: rgba(59, 130, 246, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .mf-staged-size {
@@ -2236,8 +2242,32 @@ select {
 
 .mf-mention-popup {
   left: 102px;
-  min-width: 240px;
+  min-width: 300px;
+  max-width: min(560px, calc(100vw - 340px));
   padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mf-mention-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.mf-mention-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .mf-mention-item {
@@ -2245,11 +2275,27 @@ select {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   background: transparent;
   border: none;
   padding: 7px 10px;
   border-radius: 8px;
   cursor: pointer;
+  text-align: left;
+}
+
+.mf-mention-file-path {
+  font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mf-mention-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .mf-mention-item:hover,
@@ -3749,6 +3795,11 @@ select {
   opacity: 0.92;
 }
 
+.mf-progress-card .mf-reasoning-body {
+  max-height: 240px;
+  overflow-y: auto;
+}
+
 .mf-usage-meta {
   margin-top: 6px;
   font-size: 11px;
@@ -3889,4 +3940,9 @@ select {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.mf-zoom-control button {
+  padding: 4px 7px;
+  font-variant-numeric: tabular-nums;
 }

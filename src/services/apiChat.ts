@@ -4,6 +4,7 @@ import type {
   ApiProfile,
   ChatMessage,
   SystemPromptPreset,
+  WindowZoomMetrics,
 } from "@/types/workbench";
 
 export const directEngines = {
@@ -75,7 +76,59 @@ export function isSupportedTextFile(fileName: string, mime?: string): boolean {
 
 export function buildAttachmentTextBlock(name: string, content: string): string {
   const cleanName = name.replace(/[\r\n`]/g, "_");
-  return `附件文件 \`${cleanName}\`：\n\`\`\`\n${content}\n\`\`\``;
+  let maxRun = 2;
+  for (const m of content.matchAll(/`+/g)) {
+    if (m[0].length > maxRun) maxRun = m[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  return `附件文件 \`${cleanName}\`：\n${fence}\n${content}\n${fence}`;
+}
+
+export function extractAtFileMentions(text: string, knownBotHandles: Iterable<string>): string[] {
+  const botSet = new Set(Array.from(knownBotHandles, (h) => h.trim().toLowerCase()).filter(Boolean));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /(?:^|[\s，。！？、：(\[「【])@([^\s@"'`<>()[\]{}，。！？、：；]+)/gu;
+  for (const match of text.matchAll(re)) {
+    const token = match[1].trim();
+    if (!token) continue;
+    const lower = token.toLowerCase();
+    if (botSet.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(token);
+  }
+  return out;
+}
+
+export function dedupeAttachmentBlocksInTurns(turns: ApiTurnPayload[]): ApiTurnPayload[] {
+  const seenFiles = new Set<string>();
+  const cloned = turns.map((t) => ({ ...t }));
+  const blockRe = /附件文件 `([^`\n]+)`：\n(`{3,})\n([\s\S]*?)\n\2(?=\n|$)/g;
+
+  for (let i = cloned.length - 1; i >= 0; i -= 1) {
+    const turn = cloned[i];
+    if (turn.role !== "user" || !turn.content.includes("附件文件 `")) continue;
+    const matches = Array.from(turn.content.matchAll(blockRe));
+    if (matches.length === 0) continue;
+
+    let updated = turn.content;
+    for (let j = matches.length - 1; j >= 0; j -= 1) {
+      const m = matches[j];
+      const name = m[1].trim();
+      const key = name.toLowerCase();
+      const start = m.index ?? -1;
+      if (start < 0) continue;
+      if (seenFiles.has(key)) {
+        const placeholder = `（重复文档 \`${name}\` 已去重，内容以最新消息中的完整版为准）`;
+        updated = `${updated.slice(0, start)}${placeholder}${updated.slice(start + m[0].length)}`;
+      } else {
+        seenFiles.add(key);
+      }
+    }
+    turn.content = updated;
+  }
+
+  return cloned;
 }
 
 export function isDirect(provider: string): provider is keyof typeof directEngines {
@@ -212,6 +265,19 @@ export interface ApiTurnPayload {
   images?: ApiImageInput[];
 }
 
+export function clampUiZoom(scale: number): number {
+  if (!Number.isFinite(scale)) return 1.0;
+  return Math.round(Math.min(1.5, Math.max(0.85, scale)) * 100) / 100;
+}
+
+export function computeAutoZoom(metrics: WindowZoomMetrics): number {
+  const width = Number.isFinite(metrics.logicalWidth) ? metrics.logicalWidth : 1280;
+  if (!metrics.maximized && width < 1500) return 1.0;
+  if (width >= 2200) return 1.25;
+  if (width >= 1650) return 1.18;
+  return 1.1;
+}
+
 // Limit context to this Bot's own turns after the latest context divider.
 export function apiTurns(
   history: ChatMessage[],
@@ -242,7 +308,7 @@ export function apiTurns(
     }
   }
 
-  const recent = turns.slice(-21);
+  const recent = dedupeAttachmentBlocksInTurns(turns.slice(-21));
   if (recent[0]?.role === "assistant") recent.shift();
 
   if (opts?.latestImages && opts.latestImages.length > 0 && recent.length > 0) {
