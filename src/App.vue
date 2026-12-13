@@ -14,6 +14,7 @@ import ProjectModal from "@/components/ProjectModal.vue";
 import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
 import LightboxModal from "@/components/LightboxModal.vue";
 import AppUpdateModal from "@/components/AppUpdateModal.vue";
+import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue";
 
 const store = useWorkbenchStore();
 
@@ -98,6 +99,7 @@ onMounted(() => {
     <ImportProjectsModal :open="importModalOpen" @close="importModalOpen = false" />
     <LightboxModal />
     <AppUpdateModal />
+    <ExternalSendConfirmModal />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
   </div>

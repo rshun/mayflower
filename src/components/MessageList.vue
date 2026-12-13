@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
+import { isDirect } from "@/services/apiChat";
 import type { ChatMessage } from "@/types/workbench";
 import { copyCodeFromButton, renderMarkdown } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
@@ -309,7 +310,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="mf-empty-title">五月花工作台 · 准备就绪</div>
       <div v-if="store.activeBot?.api" class="mf-empty-sub">
-        直接输入文字与 {{ store.activeBot.name }} 对话。Mayflower 发送本话题的近期对话和引用。{{ store.activeBot.api.keyEnv ? "API 模式不读取本机文件。" : "本地 CLI 使用独立工作目录，权限及记录受其本机设置影响。" }}
+        直接输入文字与 {{ store.activeBot.name }} 对话。Mayflower 发送本话题的近期对话和引用。{{ isDirect(store.activeBot.api.provider) ? "本机 CLI 运行在独立工作目录的只读/Plan 边界下，允许复用本机全局 Skill/MCP，且记录与额度受其本机设置影响。" : "API 模式不读取本机文件，也不上传附件。" }}
       </div>
       <div v-else class="mf-empty-sub">
         输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，在群聊中用 <code>@点名</code> 指定回复的 Bot。

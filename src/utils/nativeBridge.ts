@@ -38,6 +38,26 @@ export async function checkApiProfile(profile: ApiProfile): Promise<void> {
   return tauriInvoke("check_api_profile", { profile });
 }
 
+export async function listApiModels(profile: ApiProfile): Promise<string[]> {
+  if (!isTauriRuntime()) throw new Error("拉取模型列表需要 Mayflower 桌面版");
+  return tauriInvoke<string[]>("list_api_models", { profile });
+}
+
+export async function saveApiSecret(secretId: string, secret: string): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("加密保存密钥需要 Mayflower 桌面版");
+  return tauriInvoke("save_api_secret", { secretId, secret });
+}
+
+export async function hasApiSecret(secretId: string): Promise<boolean> {
+  if (!isTauriRuntime() || !secretId) return false;
+  return tauriInvoke<boolean>("has_api_secret", { secretId });
+}
+
+export async function deleteApiSecret(secretId: string): Promise<void> {
+  if (!isTauriRuntime() || !secretId) return;
+  return tauriInvoke("delete_api_secret", { secretId });
+}
+
 export function requestApiChat(
   profile: ApiProfile,
   messages: { role: "user" | "assistant"; content: string }[],
@@ -385,7 +405,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.3.6"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.3.7"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -397,7 +417,7 @@ export async function getAppVersionNative(fallback = "0.3.6"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.3.6"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.3.7"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

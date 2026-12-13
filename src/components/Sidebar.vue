@@ -5,6 +5,7 @@ import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
 import { projectIcon } from "@/utils/icons";
+import { displayBotModeLabel } from "@/services/apiChat";
 import IconPickerPopover from "@/components/IconPickerPopover.vue";
 
 const emit = defineEmits<{
@@ -327,7 +328,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <span class="mf-bot-name">{{ bot.name }}</span>
-              <span class="mf-bot-port">{{ bot.api ? (bot.api.keyEnv ? "API" : "直连") : ":" + bot.port }}</span>
+              <span class="mf-bot-port">{{ bot.api ? displayBotModeLabel(bot.api) : ":" + bot.port }}</span>
             </div>
             <div class="mf-bot-sub" :title="botStatusLabel(bot.id)">{{ botStatusLabel(bot.id) }}</div>
           </div>
@@ -693,6 +694,35 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
       </section>
       </div>
+    </div>
+
+    <div class="mf-sidebar-footer">
+      <span class="mf-sidebar-ver">Mayflower v{{ store.appVersion }}</span>
+      <button
+        v-if="store.appUpdateInfo?.update_available"
+        type="button"
+        class="mf-mini-btn mf-update-action has-update"
+        :title="`发现新版本 v${store.appUpdateInfo.latest_version}，点击查看详情并一键更新`"
+        @click="store.openAppUpdateModal()"
+      >
+        ⬆ 发现 v{{ store.appUpdateInfo.latest_version }}
+      </button>
+      <button
+        v-else
+        type="button"
+        class="mf-mini-btn mf-update-action"
+        :disabled="store.checkingAppUpdate"
+        title="从 GitHub Releases 检查 Mayflower 新版本"
+        @click="store.checkAppUpdate({ silent: false })"
+      >
+        {{
+          store.checkingAppUpdate
+            ? "检查中…"
+            : store.appUpdateLastStatus === "latest"
+              ? "✓ 已是最新 · 再检查"
+              : "🔍 检查更新"
+        }}
+      </button>
     </div>
   </aside>
 </template>

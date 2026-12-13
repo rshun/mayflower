@@ -3442,3 +3442,227 @@ select {
   background: var(--accent-grad);
   transition: width 0.16s ease;
 }
+
+
+/* ==========================================================================
+   v0.3.7 Sidebar Update Bar, Model Picker, Secret Auth & External Confirm
+   ========================================================================== */
+.mf-sidebar-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface-2);
+}
+
+.mf-sidebar-ver {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mf-update-action.has-update {
+  background: var(--accent-soft-strong);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.mf-model-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.mf-pill-subtle.clickable {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  transition: border-color 0.14s ease, color 0.14s ease;
+}
+
+.mf-pill-subtle.clickable:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.mf-model-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 45;
+  width: 280px;
+  max-width: 85vw;
+  background: var(--bg-popover);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-model-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.mf-model-popover-custom {
+  display: flex;
+  gap: 6px;
+}
+
+.mf-model-popover-custom .mf-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.mf-model-popover-err {
+  font-size: 11.5px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.mf-model-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.mf-model-option {
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+  word-break: break-all;
+}
+
+.mf-model-option:hover {
+  background: var(--bg-surface-hover);
+}
+
+.mf-model-option.active {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.35);
+  color: var(--accent-text);
+  font-weight: 650;
+}
+
+.mf-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mf-inline-row .mf-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.mf-model-select {
+  margin-top: 6px;
+}
+
+.mf-segmented-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.mf-seg-btn {
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.mf-seg-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.mf-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mf-secret-badge {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: #16a34a;
+}
+
+.mf-danger-confirm-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  border: 1px solid rgba(229, 72, 77, 0.38);
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mf-quote-preview {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  border: 1px solid var(--border);
+  word-break: break-word;
+}
+
+.mf-ext-bot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-ext-bot-item {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mf-ext-bot-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}

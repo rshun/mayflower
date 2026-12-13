@@ -1,5 +1,6 @@
 mod api_chat;
 mod discovery;
+mod secrets;
 mod storage;
 mod updater;
 
@@ -28,10 +29,11 @@ pub struct LockAcquireResult {
     pub holder: Option<ProjectWriteLock>,
 }
 
-struct AppState {
+pub(crate) struct AppState {
     store: LocalStore,
     locks: Mutex<HashMap<String, ProjectWriteLock>>,
     cache_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
 #[tauri::command]
@@ -228,7 +230,11 @@ fn start_local_bot(exe_path: String, work_dir: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_local_bot_autostart(exe_path: String, work_dir: String, enable: bool) -> Result<bool, String> {
+fn set_local_bot_autostart(
+    exe_path: String,
+    work_dir: String,
+    enable: bool,
+) -> Result<bool, String> {
     let manifest_path = discovery::default_manifest_path();
     discovery::set_bot_autostart_with_manifest(&manifest_path, &exe_path, &work_dir, enable)
 }
@@ -263,6 +269,25 @@ fn discover_local_ai_projects(
 #[tauri::command]
 fn get_app_version() -> String {
     updater::current_app_version()
+}
+
+#[tauri::command]
+fn save_api_secret(
+    state: State<AppState>,
+    secret_id: String,
+    secret: String,
+) -> Result<(), String> {
+    secrets::save_secret(&state.data_dir, &secret_id, &secret)
+}
+
+#[tauri::command]
+fn has_api_secret(state: State<AppState>, secret_id: String) -> Result<bool, String> {
+    secrets::has_secret(&state.data_dir, &secret_id)
+}
+
+#[tauri::command]
+fn delete_api_secret(state: State<AppState>, secret_id: String) -> Result<(), String> {
+    secrets::delete_secret(&state.data_dir, &secret_id)
 }
 
 #[tauri::command]
@@ -317,13 +342,18 @@ pub fn run() {
                 store,
                 locks: Mutex::new(HashMap::new()),
                 cache_dir,
+                data_dir,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             api_chat::check_api_profile,
+            api_chat::list_api_models,
             api_chat::api_chat,
             api_chat::cancel_api_chat,
+            save_api_secret,
+            has_api_secret,
+            delete_api_secret,
             load_workbench_state,
             save_workbench_state,
             upsert_message,

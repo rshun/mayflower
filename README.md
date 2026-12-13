@@ -21,7 +21,10 @@
   - **Import Existing Local AI Projects**: Read and batch-import existing projects from **Claude Code** (`~/.claude/projects`), **Codex** (`~/.codex`), or any local workspace parent folder with automatic tech-stack and AI rule detection.
   - **72+ Categorized Icons**: Assign custom icons to both Work Projects and Topics from 4 categorized tabs (72 presets + custom emoji input).
   - **Project Archive, Deletion & JSON Export**: Archive/unarchive, safely remove projects or topics from the workbench (never touching files on disk), or export the entire project (metadata, topics, and credential-scrubbed chat history) to a portable `.json` file.
-  - **Collaboration Modes**: Switch the group between `roundtable` (multi-bot sequential relay) and `mention` (`@bot` targeted replies or `/discuss` roundtables).
+  - **Multi-Bot Modes & Integrations**:
+  - Connect to local `127.0.0.1` `agent-bot` instances with explicit `@mention` routing in group topics.
+  - **Local Official CLI Direct Mode**: Invoke locally authenticated official CLIs (`Codex`, `Antigravity`, `Grok`, `OpenCode`) with model listing and switching.
+  - **OpenAI-Compatible & DeepSeek API Mode**: Enter API keys in the UI (protected with native OS encryption, never stored in plaintext), configure custom Base URLs, fetch `/models` lists, switch models in the chat header, or continue using environment variables.
   - **Directory Boundaries & Write Mutex**: Bind local working directories, shared project background notes, and writable directory boundaries per project, with automatic write-lock conflict protection across concurrent topics.
 - **Telegram & Discord Style Composer & Reliability**
   - **`/` Slash Command Palette & `+` Quick Action Menu**: Type `/` or click `/ 菜单` to browse, filter, keyboard-navigate (`↑`/`↓`/`Tab`/`Enter`/`Esc`), or one-click send `agent-bot` commands (`/status`, `/model`, `/new`, `/discuss`, `/mcp`, `/bg`, `/task`, etc.); click `＋` to upload files, insert code fences, or `@mention` bots.
@@ -81,6 +84,24 @@ GROUP_BUS_DIR=./shared-group-bus
 ```
 
 Start your `agent-bot` instance(s), open **Mayflower**, add or edit each Bot with the matching port and `DESKTOP_TOKEN`, click **Test Connection**, and save.
+
+---
+
+## Privacy, Security & Compliance
+
+1. **Direct Local Execution — No Third-Party Relay**: Mayflower is a local-only desktop workbench. API mode connects directly from your machine to the configured HTTPS endpoint (or local loopback `http://127.0.0.1` / `localhost`). Direct CLI mode spawns locally installed official CLI binaries directly from Rust without any Mayflower relay server.
+2. **API Key Protection & Isolation**:
+   - Keys entered in the UI are protected by native OS security mechanisms (Windows DPAPI `CryptProtectData` in `app_data_dir/secrets/` or macOS Keychain via `/usr/bin/security -i`) and are never written in plaintext to `localStorage`, SQLite, JSON exports, or logs. Deleting a Bot removes its stored secret.
+   - Environment variable mode (`*_API_KEY` / `*_BASE_URL`) remains supported. HTTP credentials are passed via system `curl` stdin (never in process arguments), and foreign `*_API_KEY` / `*_BASE_URL` variables are scrubbed from child environments when spawning local direct CLIs.
+   - Changing the Base URL of an API Bot that already has a stored key requires explicit confirmation to prevent accidental credential exfiltration.
+3. **Outbound Scope, Confirmation & Billing Risk**:
+   - In API and direct CLI modes, Mayflower sends only the current message text, explicit reply quotes, and recent turns in the current topic scoped to that specific Bot — never attachments, project files, or unrelated group chat history.
+   - A confirmation dialog appears before the first message to an external API / direct CLI Bot (rememberable per Bot), and every time a group message quotes another Bot's reply to an external / direct Bot.
+   - External model requests may incur usage charges and be retained under the provider's policies. Clicking **Stop/Cancel** terminates local waiting and kills the local subprocess, **which does not guarantee that the remote provider halts generation or billing**.
+4. **Direct CLI Permission Boundaries**:
+   - Direct CLIs run inside an isolated Mayflower working directory under read-only / `plan` flags (`codex --sandbox read-only`, `agy --mode plan --sandbox`, `grok --permission-mode plan`, `opencode --agent plan`) without exposing project write permissions.
+   - Direct CLIs **are permitted to reuse global Skills and MCP servers configured in your local CLI environment**, so effective tool access, network calls, and logging depend on your local CLI settings and provider policies.
+5. **Third-Party Trademarks & Terms**: `Codex`, `Antigravity`, `Grok`, `OpenCode`, `DeepSeek`, and related marks belong to their respective owners. Mayflower is an independent client with no affiliation or endorsement. Use only accounts, keys, models, and extensions you are authorized to access under each provider's terms.
 
 ---
 

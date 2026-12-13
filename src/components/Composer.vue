@@ -455,13 +455,20 @@ async function submit(forceLockOverride = false): Promise<void> {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   try {
-    const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride);
-    if (ok && chatId !== store.activeChatId) {
-      drafts.delete(chatId);
-    } else if (ok) {
-      inputText.value = "";
-      stagedFiles.value = [];
-      textareaRef.value?.focus();
+    const clearComposer = () => {
+      if (chatId !== store.activeChatId) {
+        drafts.delete(chatId);
+      } else {
+        inputText.value = "";
+        stagedFiles.value = [];
+        textareaRef.value?.focus();
+      }
+    };
+    const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride, {
+      onConfirmed: clearComposer,
+    });
+    if (ok) {
+      clearComposer();
     }
   } finally {
     isSending.value = false;
