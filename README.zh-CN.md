@@ -11,8 +11,8 @@
 - **现代轻 3D 视觉、6 套主题配色与明/暗/自动三态模式**
   - 顶部栏一键切换 **明亮**、**柔和暗色（久看不压抑）** 与 **跟随系统（自动）** 三态亮度，并内置 **6 套精选配色主题**（五月花海蓝、松林翡翠、琥珀暖砂、樱雾玫瑰、星云紫晶、极简石墨）。
   - 采用克制柔和的立体浮雕层次、微高光内描边与自适应明暗主题的代码块语法高亮。
-- **本地 `agent-bot` 零配置自动发现与实例运维控制台**
-  - 启动时（或点击侧边栏 `🔍 扫描本机`）自动读取 `%LOCALAPPDATA%\AgentBot\instances.json`（Windows）或 `~/.local/share/agent-bot-instances/instances.json`（macOS / Linux），并由 Rust 后端在本地安全读取各实例 `.env` 中的 `DESKTOP_TOKEN` 与端口，免手动填口令即可接入。
+- **本地 `agent-bot` 按需发现与实例运维控制台**
+  - 启动时不自动读取本地实例；点击侧边栏 `🔍 扫描本机` 时才手动读取 `%LOCALAPPDATA%\AgentBot\instances.json`（Windows）或 `~/.local/share/agent-bot-instances/instances.json`（macOS / Linux），并由 Rust 后端在本地安全读取各实例 `.env` 中的 `DESKTOP_TOKEN` 与端口，免手动填口令即可接入。
   - **界面一键运维**：支持离线实例后台无黑框拉起（`CREATE_NO_WINDOW`）、在线优雅停机与平滑重启、免管理员权限切换开机自启动、一键触发 `/mcp` 列表与握手诊断、弹窗实时查看 `bot.log` 尾部日志，以及在线检查并一键原子升级 `agent-bot` 核心与底层引擎 CLI。
 - **本地多 Bot 直连与隔离私聊**
   - 支持添加/编辑/删除本地 `127.0.0.1` `agent-bot` 实例（名称、Emoji 头像、主题色、端口、认证 Token），支持一键测速与在线状态实时展示。
@@ -22,9 +22,10 @@
   - **72+ 分类图标库**：工作项目与下属话题均支持 4 大分类共 72 个精选图标 + 任意 Emoji 自定义输入，6 列自适应面板不越界。
   - **项目归档、删除与导出 JSON**：支持一键归档/恢复、带二次确认的项目与话题移除（仅清理工作台记录，绝不触碰本机磁盘代码目录），或将整个工作项目及脱敏历史会话导出为 `.json` 文件。
   - **多 Bot 协同与接入方式**：
-  - 支持接入本地 `127.0.0.1` `agent-bot` 实例，群聊采用 `@点名` 定向触发。
-  - **本机官方 CLI 直连**：支持调用本机已登录的官方 CLI（`Codex`、`Antigravity`、`Grok`、`OpenCode`），支持模型切换与列出候选模型。
-  - **OpenAI 兼容 & DeepSeek API**：支持界面输入 API 密钥（系统原生加密保存，不落明文）及自定义 Base URL、从 `/models` 拉取候选模型并在聊天栏快捷切换，同时兼容传统环境变量方式。
+  - 支持接入本地 `127.0.0.1` `agent-bot` 实例，群聊采用 `@点名` 或输入框上方多选并发对比触发。
+  - **本机官方 CLI 直连**：支持调用本机已登录的官方 CLI（`Codex`、`Antigravity`、`Grok`、`OpenCode`），支持流式输出、思考过程折叠、耗时与 Token 统计、模型切换与枚举。
+  - **OpenAI 兼容 & DeepSeek API**：支持界面输入 API 密钥（系统原生加密保存，不落明文）及自定义 Base URL、SSE 流式逐字渲染、推理思考折叠、`/models` 拉取与切换，同时兼容环境变量模式。
+  - **效率与工作流增强**：支持「🧹 新上下文」分隔线、会话/Bot 级 System Prompt 角色预设、项目话题按需带入项目背景、文本/代码/日志与图片附件（Vision + Codex `-i`）、一键重答/换 Bot 重答/编辑重发，以及 `Ctrl+K` / `Cmd+K` 全局快速跳转。
   - **目录边界与并发写锁**：项目级绑定本机工作目录、共享背景说明及可写目录白名单，并提供同项目多话题并发写文件互斥锁与冲突接管提醒。
 - **Telegram / Discord 风格输入框菜单与高可靠性**
   - **`/` 斜杠命令菜单与 `＋` 快捷动作菜单**：输入 `/` 或点击输入框左下角 `/ 菜单` 即可呼出 `agent-bot` 完整指令面板（支持关键词过滤、`↑`/`↓`/`Tab`/`Enter`/`Esc` 键盘导航及 `↵ 发送` 一键执行）；点击 `＋` 可快捷上传图片/文件、插入 Markdown 代码块、`@点名` 群内 Bot 或发起 `/discuss` 圆桌讨论。
@@ -91,7 +92,8 @@ GROUP_BUS_DIR=./shared-group-bus
 
 1. **纯本机直连、无第三方中转**：Mayflower 是纯本地桌面客户端。API 模式由本机直接向你填写的 HTTPS 接口（或本机回环 `http://127.0.0.1` / `localhost`）发起请求；本机 CLI 直连模式由 Rust 后端直接以子进程方式调用你本机已安装的官方 CLI，绝不经过任何 Mayflower 中转服务器。
 2. **API 密钥保护与最小隔离**：
-   - 界面输入的密钥通过操作系统原生凭据能力保护（Windows 使用 DPAPI `CryptProtectData` 加密后存放于应用数据目录 `secrets/`；macOS 通过 `/usr/bin/security -i` 写入系统 Keychain），绝不以明文写入 `localStorage`、SQLite、JSON 导出或日志；删除 Bot 时同步清理对应密钥。
+   - 界面输入的 API 密钥与本地 `agent-bot` 的 `DESKTOP_TOKEN` 均通过操作系统原生凭据能力保护（Windows 使用 DPAPI `CryptProtectData` 加密后存放于应用数据目录 `secrets/`，其中外部密钥与本地令牌采用独立命名空间隔离；macOS 通过 `/usr/bin/security -i` 写入系统 Keychain），绝不以明文写入 `localStorage`、SQLite、JSON 导出或日志；删除 Bot 时同步清理对应密钥。
+   - 侧边栏底部提供「自动查更新: 开/关」与手动「检查更新」按钮；关闭自动查更新后仅在手动点击时访问 GitHub Releases。
    - 兼容保留环境变量模式（`*_API_KEY` / `*_BASE_URL`）。发起请求时密钥仅通过系统 `curl` 的标准输入传递，不出现在命令行参数中；启动本机直连 CLI 子进程时会自动清理与当前 CLI 无关的 `*_API_KEY` / `*_BASE_URL` 环境变量，防止跨 Bot 密钥泄露。
    - 修改兼容接口 Base URL 时若已存在加密密钥，界面会强制二次确认，防止密钥误发至未受信任地址。
 3. **外发内容、首次确认与计费风险**：

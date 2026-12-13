@@ -697,7 +697,18 @@ function statusBadgeLabel(status: RequirementStatus): string {
     </div>
 
     <div class="mf-sidebar-footer">
-      <span class="mf-sidebar-ver">Mayflower v{{ store.appVersion }}</span>
+      <div class="mf-sidebar-footer-left">
+        <span class="mf-sidebar-ver">Mayflower v{{ store.appVersion }}</span>
+        <button
+          type="button"
+          class="mf-mini-btn mf-auto-update-btn"
+          :class="{ active: store.autoCheckUpdates }"
+          title="切换启动时及每 6 小时自动静默检查新版本"
+          @click="store.toggleAutoCheckUpdates()"
+        >
+          {{ store.autoCheckUpdates ? "自动查更新: 开" : "自动查更新: 关" }}
+        </button>
+      </div>
       <button
         v-if="store.appUpdateInfo?.update_available"
         type="button"

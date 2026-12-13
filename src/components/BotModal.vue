@@ -51,6 +51,7 @@ const keyEnv = ref("");
 const model = ref("");
 const handle = ref("");
 const candidateModels = ref<string[]>([]);
+const systemPrompt = ref("");
 
 const baseUrlChangedWithSavedSecret = computed(
   () =>
@@ -70,6 +71,7 @@ const profile = computed<ApiProfile | undefined>(() => {
       model: isDirectModelDefault(model.value) ? "" : model.value.trim(),
       handle: handle.value.trim().toLowerCase(),
       cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
+      systemPrompt: systemPrompt.value.trim() || undefined,
     };
   }
   return {
@@ -81,6 +83,7 @@ const profile = computed<ApiProfile | undefined>(() => {
     model: model.value.trim(),
     handle: handle.value.trim().toLowerCase(),
     cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
+    systemPrompt: systemPrompt.value.trim() || undefined,
   };
 });
 
@@ -89,6 +92,7 @@ function applyPreset(): void {
   candidateModels.value = [];
   secretInput.value = "";
   urlChangeConfirmed.value = false;
+  systemPrompt.value = "";
   if (isDirect(mode.value)) {
     name.value = directEngines[mode.value];
     avatar.value = "🤖";
@@ -153,6 +157,7 @@ watch(
       api && isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : (api?.model ?? "");
     handle.value = api?.handle ?? "";
     candidateModels.value = api?.cachedModels ? [...api.cachedModels] : [];
+    systemPrompt.value = api?.systemPrompt ?? "";
 
     if (props.editingBot) {
       name.value = props.editingBot.name;
@@ -535,6 +540,16 @@ async function handleDelete(): Promise<void> {
 
         <div v-if="editingBot?.exePath" class="mf-ops-hint-box">
           已绑定本地托管实例：<code>{{ editingBot.exePath }}</code>
+        </div>
+
+        <div v-if="profile" class="mf-field">
+          <label>默认 System Prompt（可选，会被当前会话预设覆盖）</label>
+          <textarea
+            v-model="systemPrompt"
+            rows="2"
+            class="mf-input"
+            placeholder="例如：请用中文简洁回复，优先给出结论和可执行代码"
+          />
         </div>
 
         <div v-if="testResult" class="mf-test-result">{{ testResult }}</div>

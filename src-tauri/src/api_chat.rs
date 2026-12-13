@@ -4,14 +4,17 @@ use crate::{secrets, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
-use tauri::State;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter, State};
 
 static REQUESTS: LazyLock<Mutex<HashMap<String, Child>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const STATUS_MARKER: &str = "\n__MF_HTTP_STATUS__:";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,10 +32,70 @@ pub struct ApiProfile {
     base_url: Option<String>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiImageInput {
+    pub mime: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiChatUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiChatResult {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub usage: Option<ApiChatUsage>,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiChatChunkEvent {
+    pub request_id: String,
+    pub delta: Option<String>,
+    pub reasoning_delta: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Turn {
-    role: String,
-    content: String,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<ApiImageInput>,
+}
+
+pub(super) fn emit_chunk(
+    app: Option<&AppHandle>,
+    request_id: &str,
+    delta: Option<String>,
+    reasoning_delta: Option<String>,
+) {
+    let Some(handle) = app else {
+        return;
+    };
+    let has_text = delta.as_ref().is_some_and(|s| !s.is_empty());
+    let has_reasoning = reasoning_delta.as_ref().is_some_and(|s| !s.is_empty());
+    if !has_text && !has_reasoning {
+        return;
+    }
+    let _ = handle.emit(
+        "api-chat-chunk",
+        ApiChatChunkEvent {
+            request_id: request_id.to_owned(),
+            delta: delta.filter(|s| !s.is_empty()),
+            reasoning_delta: reasoning_delta.filter(|s| !s.is_empty()),
+        },
+    );
 }
 
 fn normalize_base_url(base: &str) -> Result<tauri::Url, String> {
@@ -170,7 +233,7 @@ fn resolve_base_and_key(
     Ok((base, key))
 }
 
-fn curl_command(url: &str, key_env: &str) -> Result<Command, String> {
+fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, String> {
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -185,6 +248,11 @@ fn curl_command(url: &str, key_env: &str) -> Result<Command, String> {
     };
     #[cfg(not(windows))]
     let mut cmd = Command::new("/usr/bin/curl");
+    let write_out = if stream {
+        "\n__MF_HTTP_STATUS__:%{http_code}"
+    } else {
+        "\n%{http_code}"
+    };
     cmd.args([
         "-q",
         "--silent",
@@ -198,13 +266,16 @@ fn curl_command(url: &str, key_env: &str) -> Result<Command, String> {
         "--header",
         "Content-Type: application/json",
         "--write-out",
-        "\n%{http_code}",
+        write_out,
         "--config",
         "-",
         "--url",
         url,
-    ])
-    .env_remove("SSLKEYLOGFILE");
+    ]);
+    if stream {
+        cmd.arg("-N");
+    }
+    cmd.env_remove("SSLKEYLOGFILE");
     if !key_env.trim().is_empty() {
         cmd.env_remove(key_env.trim());
     }
@@ -258,11 +329,9 @@ pub fn cancel_api_chat(request_id: String) -> Result<(), String> {
     Ok(())
 }
 
-fn check_http_status(raw: &[u8]) -> Result<&str, String> {
-    let raw = std::str::from_utf8(raw).map_err(|_| "响应编码无效")?;
-    let (body, code) = raw.rsplit_once('\n').ok_or("API 未返回有效响应")?;
-    match code {
-        "200" => Ok(body),
+fn http_code_error(code: &str) -> Result<(), String> {
+    match code.trim() {
+        "200" => Ok(()),
         "401" | "403" => Err("鉴权失败，请检查密钥、环境变量和模型访问权限".into()),
         "402" => Err("API 账户余额不足".into()),
         "429" => Err("请求过于频繁或额度不足".into()),
@@ -271,14 +340,65 @@ fn check_http_status(raw: &[u8]) -> Result<&str, String> {
     }
 }
 
-fn parse_response(raw: &[u8], key: &str) -> Result<String, String> {
-    let body = check_http_status(raw)?;
+fn check_http_status(raw: &[u8]) -> Result<&str, String> {
+    let raw = std::str::from_utf8(raw).map_err(|_| "响应编码无效")?;
+    let (body, code) = raw.rsplit_once('\n').ok_or("API 未返回有效响应")?;
+    http_code_error(code)?;
+    Ok(body)
+}
+
+fn extract_usage(val: &Value) -> Option<ApiChatUsage> {
+    let u = val.get("usage").filter(|u| u.is_object())?;
+    let input_tokens = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64());
+    let output_tokens = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64());
+    let total_tokens = u.get("total_tokens").and_then(|v| v.as_u64()).or_else(|| {
+        input_tokens
+            .zip(output_tokens)
+            .map(|(i, o)| i.saturating_add(o))
+    });
+    if input_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() {
+        return None;
+    }
+    Some(ApiChatUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    })
+}
+
+fn redact(text: &str, key: &str) -> String {
+    if key.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(key, "[已隐藏]")
+    }
+}
+
+fn parse_non_stream_json(body: &str, key: &str, duration_ms: u64) -> Result<ApiChatResult, String> {
     let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
-    let answer = data["choices"][0]["message"]["content"]
+    let msg = &data["choices"][0]["message"];
+    let answer = msg["content"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or("接口未返回文字，请检查模型是否支持 Chat Completions")?;
-    Ok(answer.replace(key, "[已隐藏]"))
+    let reasoning = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(|v| v.as_str())
+        .map(|s| redact(s, key))
+        .filter(|s| !s.trim().is_empty());
+    Ok(ApiChatResult {
+        content: redact(answer, key),
+        reasoning,
+        usage: extract_usage(&data),
+        duration_ms,
+    })
 }
 
 fn parse_models_response(raw: &[u8]) -> Result<Vec<String>, String> {
@@ -304,7 +424,7 @@ fn list_models_http(
 ) -> Result<Vec<String>, String> {
     let url = models_endpoint(base)?;
     let config = format!("header = \"Authorization: Bearer {key}\"\n");
-    let cmd = curl_command(&url, key_env)?;
+    let cmd = curl_command(&url, key_env, false)?;
     let raw = exchange(
         cmd,
         id,
@@ -315,28 +435,84 @@ fn list_models_http(
     parse_models_response(&raw)
 }
 
+fn valid_image_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), String> {
+    if messages.is_empty() || messages.len() > 26 {
+        return Err("对话格式或长度无效".into());
+    }
+    let mut has_images = false;
+    let mut non_system_count = 0usize;
+    let mut out = Vec::with_capacity(messages.len());
+
+    for (idx, turn) in messages.iter().enumerate() {
+        match turn.role.as_str() {
+            "system" => {
+                if idx != 0 || !turn.images.is_empty() {
+                    return Err("系统提示词位置或格式无效".into());
+                }
+                out.push(json!({ "role": "system", "content": turn.content }));
+            }
+            "user" | "assistant" => {
+                non_system_count += 1;
+                if turn.images.is_empty() {
+                    out.push(json!({ "role": turn.role, "content": turn.content }));
+                } else {
+                    if turn.role != "user" || turn.images.len() > 3 {
+                        return Err("仅用户消息支持最多 3 张图片附件".into());
+                    }
+                    has_images = true;
+                    let mut parts = Vec::with_capacity(turn.images.len() + 1);
+                    if !turn.content.is_empty() {
+                        parts.push(json!({ "type": "text", "text": turn.content }));
+                    }
+                    for img in &turn.images {
+                        let mime = img.mime.trim();
+                        if !valid_image_mime(mime)
+                            || img.data_base64.is_empty()
+                            || img.data_base64.len() > 8 * 1024 * 1024
+                            || !img.data_base64.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                            })
+                        {
+                            return Err("图片格式无效或体积过大（仅支持 PNG/JPEG/WEBP/GIF）".into());
+                        }
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{}", img.data_base64) }
+                        }));
+                    }
+                    out.push(json!({ "role": "user", "content": parts }));
+                }
+            }
+            _ => return Err("对话格式无效".into()),
+        }
+    }
+
+    if non_system_count == 0 {
+        return Err("对话格式无效".into());
+    }
+    Ok((out, has_images))
+}
+
 fn complete(
     profile: ApiProfile,
     messages: Vec<Turn>,
     id: String,
     data_dir: &Path,
-) -> Result<String, String> {
+    app: Option<&AppHandle>,
+) -> Result<ApiChatResult, String> {
     if direct::supported(&profile.provider) {
-        if messages.is_empty()
-            || messages.len() > 21
-            || messages.last().is_none_or(|m| m.role != "user")
-            || messages
-                .iter()
-                .any(|m| !matches!(m.role.as_str(), "assistant" | "user"))
-            || json!(&messages).to_string().len() > 512 * 1024
-        {
-            return Err("直连对话过长或格式无效，请缩短消息或新建话题".into());
-        }
-        return direct::run(&profile, &messages, id);
+        return direct::run(&profile, &messages, id, app);
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
     let url = endpoint(&base)?;
-    send(profile, messages, id, url, key)
+    send(profile, messages, id, url, key, app)
 }
 
 fn send(
@@ -345,42 +521,142 @@ fn send(
     id: String,
     url: String,
     key: String,
-) -> Result<String, String> {
-    if messages.is_empty()
-        || messages.len() > 25
-        || messages
-            .iter()
-            .any(|m| !matches!(m.role.as_str(), "assistant" | "user"))
-    {
-        return Err("对话格式无效".into());
+    app: Option<&AppHandle>,
+) -> Result<ApiChatResult, String> {
+    let started = Instant::now();
+    let (api_messages, has_images) = build_api_messages_json(&messages)?;
+    let mut payload = json!({
+        "model": profile.model,
+        "stream": true,
+        "messages": api_messages
+    });
+    if profile.provider == "deepseek" {
+        payload["stream_options"] = json!({ "include_usage": true });
     }
-    let body = json!({"model":profile.model, "stream":false, "messages":messages}).to_string();
-    if body.len() > 512 * 1024 {
-        return Err("对话过长，请新建话题或缩短消息".into());
+    let body = payload.to_string();
+    let max_body = if has_images {
+        16 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    if body.len() > max_body {
+        return Err("对话或附件过长，请新建上下文或精简内容".into());
     }
     // Neither the key nor the prompt goes into process arguments, files or logs.
     let config = format!(
         "header = \"Authorization: Bearer {key}\"\ndata-binary = {}\n",
         json!(body)
     );
-    let cmd = curl_command(&url, &profile.key_env)?;
-    let raw = exchange(
+    let cmd = curl_command(&url, &profile.key_env, true)?;
+
+    let req_id_emit = id.clone();
+    let key_clone = key.clone();
+    let mut saw_sse = false;
+    let mut stream_err = false;
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+    let mut usage_acc: Option<ApiChatUsage> = None;
+
+    let raw = exchange_streaming(
         cmd,
         id,
         config,
         "无法启动系统 curl",
         "连接失败或超时，请检查网络与 API 地址",
+        |line_bytes| {
+            let Ok(line_str) = std::str::from_utf8(line_bytes) else {
+                return;
+            };
+            let trimmed = line_str.trim();
+            let Some(data) = trimmed.strip_prefix("data:") else {
+                return;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                return;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(data) else {
+                return;
+            };
+            saw_sse = true;
+            if val.get("error").is_some_and(|e| !e.is_null()) {
+                stream_err = true;
+                return;
+            }
+            if let Some(u) = extract_usage(&val) {
+                usage_acc = Some(u);
+            }
+            let delta_obj = &val["choices"][0]["delta"];
+            let delta = delta_obj["content"]
+                .as_str()
+                .map(|s| redact(s, &key_clone))
+                .filter(|s| !s.is_empty());
+            let r_delta = delta_obj
+                .get("reasoning_content")
+                .or_else(|| delta_obj.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .map(|s| redact(s, &key_clone))
+                .filter(|s| !s.is_empty());
+            if let Some(ref d) = delta {
+                content_acc.push_str(d);
+            }
+            if let Some(ref rd) = r_delta {
+                reasoning_acc.push_str(rd);
+            }
+            emit_chunk(app, &req_id_emit, delta, r_delta);
+        },
     )?;
-    parse_response(&raw, &key)
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let raw_str = std::str::from_utf8(&raw).map_err(|_| "响应编码无效")?;
+    let (resp_body, code) = raw_str
+        .rsplit_once(STATUS_MARKER)
+        .ok_or("API 未返回有效响应")?;
+    http_code_error(code)?;
+
+    if saw_sse {
+        if stream_err && content_acc.trim().is_empty() {
+            return Err("API 流式响应返回错误，请检查模型和额度".into());
+        }
+        if content_acc.trim().is_empty() {
+            return Err("接口未返回文字，请检查模型是否支持 Chat Completions".into());
+        }
+        return Ok(ApiChatResult {
+            content: content_acc,
+            reasoning: if reasoning_acc.trim().is_empty() {
+                None
+            } else {
+                Some(reasoning_acc)
+            },
+            usage: usage_acc,
+            duration_ms,
+        });
+    }
+
+    parse_non_stream_json(resp_body, &key, duration_ms)
 }
 
-fn exchange(
-    mut cmd: Command,
+pub(super) fn exchange(
+    cmd: Command,
     id: String,
     config: String,
     start_error: &str,
     run_error: &str,
 ) -> Result<Vec<u8>, String> {
+    exchange_streaming(cmd, id, config, start_error, run_error, |_| {})
+}
+
+pub(super) fn exchange_streaming<F>(
+    mut cmd: Command,
+    id: String,
+    config: String,
+    start_error: &str,
+    run_error: &str,
+    mut on_line: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&[u8]),
+{
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -394,30 +670,67 @@ fn exchange(
         requests.insert(id.clone(), child);
         pipes
     };
-    let (tx, rx) = std::sync::mpsc::channel();
+
+    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, ()>>();
     std::thread::spawn(move || {
-        let mut raw = Vec::new();
-        let read = output.take(4 * 1024 * 1024 + 1).read_to_end(&mut raw);
-        let _ = tx.send((read, raw));
+        let mut reader = BufReader::new(output);
+        let mut total = 0usize;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if total > MAX_OUTPUT {
+                        let _ = tx.send(Err(()));
+                        break;
+                    }
+                    if tx.send(Ok(line.clone())).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(()));
+                    break;
+                }
+            }
+        }
     });
+
     let writer = std::thread::spawn(move || input.write_all(config.as_bytes()));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(190);
-    let mut response = None;
+    let mut raw = Vec::new();
+    let mut read_failed = false;
+    let mut reader_done = false;
+
     loop {
-        if response.is_none() {
-            response = rx.try_recv().ok();
+        while !reader_done && !read_failed {
+            match rx.try_recv() {
+                Ok(Ok(chunk)) => {
+                    on_line(&chunk);
+                    raw.extend_from_slice(&chunk);
+                }
+                Ok(Err(())) => {
+                    read_failed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    reader_done = true;
+                    break;
+                }
+            }
         }
+
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
         let child = requests.get_mut(&id).ok_or("已取消")?;
-        let failed = response
-            .as_ref()
-            .is_some_and(|(r, b)| r.is_err() || b.len() > 4 * 1024 * 1024);
         let status = child.try_wait();
-        if failed || status.is_err() || std::time::Instant::now() >= deadline {
+        if read_failed || status.is_err() || std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             requests.remove(&id);
-            return Err(if failed {
+            return Err(if read_failed {
                 "请求传输失败或响应过大"
             } else {
                 run_error
@@ -430,30 +743,45 @@ fn exchange(
             if !exit.success() || !matches!(writer.join(), Ok(Ok(()))) {
                 return Err(run_error.into());
             }
-            let (read, raw) = response
-                .or_else(|| rx.recv_timeout(std::time::Duration::from_secs(3)).ok())
-                .ok_or(run_error)?;
-            if read.is_err() || raw.len() > 4 * 1024 * 1024 {
-                return Err("请求传输失败或响应过大".into());
+            let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !reader_done {
+                let remaining = drain_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(Ok(chunk)) => {
+                        on_line(&chunk);
+                        raw.extend_from_slice(&chunk);
+                    }
+                    Ok(Err(())) => return Err("请求传输失败或响应过大".into()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        reader_done = true;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                }
             }
             return Ok(raw);
         }
         drop(requests);
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
 #[tauri::command]
 pub async fn api_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile: ApiProfile,
     messages: Vec<Turn>,
     request_id: String,
-) -> Result<String, String> {
+) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || complete(profile, messages, request_id, &data_dir))
-        .await
-        .map_err(|_| "请求任务异常".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        complete(profile, messages, request_id, &data_dir, Some(&app))
+    })
+    .await
+    .map_err(|_| "请求任务异常".to_string())?
 }
 
 #[cfg(test)]
@@ -461,11 +789,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_compatible_chat() {
-        use std::io::{BufRead, BufReader};
+    fn local_compatible_streaming_and_non_stream_fallback() {
+        use std::io::{BufRead, BufReader, Read};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = endpoint(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
         let server = std::thread::spawn(move || {
+            // Request 1: SSE stream with reasoning + content + usage
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -487,16 +816,50 @@ mod tests {
             let mut body = vec![0; size];
             reader.read_exact(&mut body).unwrap();
             let data: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(data["messages"][0]["content"], "你好\n\"test\"\\");
-            let reply = r#"{"choices":[{"message":{"content":"收到"}}]}"#;
+            assert_eq!(data["stream"], true);
+            assert_eq!(data["messages"][0]["role"], "system");
+            assert_eq!(data["messages"][1]["content"], "你好\n\"test\"\\");
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"收\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"到example_key\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                "data: [DONE]\n\n"
+            );
             write!(
                 stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+            .unwrap();
+
+            // Request 2: non-stream JSON fallback
+            let (mut stream2, _) = listener.accept().unwrap();
+            let mut reader2 = BufReader::new(&stream2);
+            let mut headers2 = String::new();
+            while !headers2.ends_with("\r\n\r\n") {
+                assert!(reader2.read_line(&mut headers2).unwrap() > 0);
+            }
+            let size2 = headers2
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut body2 = vec![0; size2];
+            reader2.read_exact(&mut body2).unwrap();
+            let reply2 = r#"{"choices":[{"message":{"content":"普通返回","reasoning_content":"思路"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#;
+            write!(
+                stream2,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                reply.len(),
-                reply
+                reply2.len(),
+                reply2
             )
             .unwrap();
         });
+
         let profile = ApiProfile {
             provider: "compatible".into(),
             key_env: "EXAMPLE_API_KEY".into(),
@@ -505,15 +868,97 @@ mod tests {
             secret_id: None,
             base_url: None,
         };
+        let turns = vec![
+            Turn {
+                role: "system".into(),
+                content: "你是助手".into(),
+                images: vec![],
+            },
+            Turn {
+                role: "user".into(),
+                content: "你好\n\"test\"\\".into(),
+                images: vec![],
+            },
+        ];
+        let res = send(
+            profile,
+            turns,
+            "test_sse".into(),
+            url.clone(),
+            "example_key".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.content, "收到[已隐藏]");
+        assert_eq!(res.reasoning.as_deref(), Some("先想"));
+        assert_eq!(
+            res.usage,
+            Some(ApiChatUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                total_tokens: Some(15),
+            })
+        );
+
+        let profile2 = ApiProfile {
+            provider: "compatible".into(),
+            key_env: "EXAMPLE_API_KEY".into(),
+            model: "example".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: None,
+        };
+        let res2 = send(
+            profile2,
+            vec![Turn {
+                role: "user".into(),
+                content: "hi".into(),
+                images: vec![],
+            }],
+            "test_json".into(),
+            url,
+            "example_key".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res2.content, "普通返回");
+        assert_eq!(res2.reasoning.as_deref(), Some("思路"));
+        assert_eq!(res2.usage.as_ref().and_then(|u| u.total_tokens), Some(5));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multimodal_payload_and_system_validation() {
         let turns = vec![Turn {
             role: "user".into(),
-            content: "你好\n\"test\"\\".into(),
+            content: "看图".into(),
+            images: vec![ApiImageInput {
+                mime: "image/png".into(),
+                data_base64: "AAAA".into(),
+                name: "shot.png".into(),
+            }],
         }];
+        let (msgs, has_img) = build_api_messages_json(&turns).unwrap();
+        assert!(has_img);
+        assert_eq!(msgs[0]["content"][0]["text"], "看图");
         assert_eq!(
-            send(profile, turns, "test".into(), url, "example_key".into()).unwrap(),
-            "收到"
+            msgs[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
         );
-        server.join().unwrap();
+
+        assert!(build_api_messages_json(&[
+            Turn {
+                role: "user".into(),
+                content: "u".into(),
+                images: vec![]
+            },
+            Turn {
+                role: "system".into(),
+                content: "late".into(),
+                images: vec![]
+            }
+        ])
+        .is_err());
     }
 
     #[test]
@@ -597,14 +1042,16 @@ mod tests {
     #[test]
     fn errors_and_echo_do_not_expose_key() {
         assert_eq!(
-            parse_response(
-                b"{\"choices\":[{\"message\":{\"content\":\"example_key\"}}]}\n200",
-                "example_key"
+            parse_non_stream_json(
+                r#"{"choices":[{"message":{"content":"example_key"}}]}"#,
+                "example_key",
+                12
             )
-            .unwrap(),
+            .unwrap()
+            .content,
             "[已隐藏]"
         );
-        assert!(!parse_response(b"example_key\n401", "example_key")
+        assert!(!check_http_status(b"example_key\n401")
             .unwrap_err()
             .contains("example_key"));
     }

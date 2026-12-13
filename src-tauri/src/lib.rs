@@ -291,6 +291,11 @@ fn delete_api_secret(state: State<AppState>, secret_id: String) -> Result<(), St
 }
 
 #[tauri::command]
+fn load_local_bot_token(state: State<AppState>, secret_id: String) -> Result<String, String> {
+    secrets::load_local_bot_token(&state.data_dir, &secret_id)
+}
+
+#[tauri::command]
 async fn check_app_update() -> Result<AppUpdateCheckInfo, String> {
     tauri::async_runtime::spawn_blocking(updater::check_latest_update_sync)
         .await
@@ -354,6 +359,7 @@ pub fn run() {
             save_api_secret,
             has_api_secret,
             delete_api_secret,
+            load_local_bot_token,
             load_workbench_state,
             save_workbench_state,
             upsert_message,

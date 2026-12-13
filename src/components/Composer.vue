@@ -159,6 +159,47 @@ let lastCompositionEndAt = 0;
 
 const isGroupChat = computed(() => store.activeTarget?.kind === "requirement" && !store.isPrivate);
 const drafts = new Map<string, { text: string; files: File[] }>();
+const selectedGroupBotIds = ref<string[]>([]);
+
+function toggleGroupTargetBot(botId: string): void {
+  const idx = selectedGroupBotIds.value.indexOf(botId);
+  if (idx >= 0) {
+    selectedGroupBotIds.value.splice(idx, 1);
+  } else {
+    selectedGroupBotIds.value.push(botId);
+  }
+}
+
+function selectAllGroupTargets(): void {
+  if (selectedGroupBotIds.value.length === store.groupBots.length) {
+    selectedGroupBotIds.value = [];
+  } else {
+    selectedGroupBotIds.value = store.groupBots.map((b) => b.id);
+  }
+}
+
+watch(
+  () => store.groupBots.map((b) => b.id).join(","),
+  () => {
+    const valid = new Set(store.groupBots.map((b) => b.id));
+    selectedGroupBotIds.value = selectedGroupBotIds.value.filter((id) => valid.has(id));
+  },
+);
+
+watch(
+  () => store.composerPrefillText,
+  (payload) => {
+    if (!payload) return;
+    inputText.value = payload.text;
+    void nextTick(() => {
+      const el = textareaRef.value;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(inputText.value.length, inputText.value.length);
+      }
+    });
+  },
+);
 
 watch(() => store.activeChatId, (id, previous) => {
   if (previous && (inputText.value || stagedFiles.value.length)) {
@@ -466,6 +507,10 @@ async function submit(forceLockOverride = false): Promise<void> {
     };
     const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride, {
       onConfirmed: clearComposer,
+      explicitTargetBotIds:
+        isGroupChat.value && selectedGroupBotIds.value.length > 0
+          ? [...selectedGroupBotIds.value]
+          : undefined,
     });
     if (ok) {
       clearComposer();
@@ -515,6 +560,26 @@ onBeforeUnmount(() => {
           强制接管并发送
         </button>
       </div>
+    </div>
+
+    <!-- Group multi-bot concurrent selector -->
+    <div v-if="isGroupChat && store.groupBots.length > 0" class="mf-multi-target-bar">
+      <span class="mf-multi-target-label">并发对比：</span>
+      <button
+        v-for="b in store.groupBots"
+        :key="b.id"
+        type="button"
+        class="mf-target-chip"
+        :class="{ active: selectedGroupBotIds.includes(b.id) }"
+        :title="`点击切换是否同时发送给 ${b.name}`"
+        @click="toggleGroupTargetBot(b.id)"
+      >
+        <BotAvatar :bot-id="b.id" />
+        <span>{{ b.name }}</span>
+      </button>
+      <button type="button" class="mf-mini-btn" @click="selectAllGroupTargets">
+        {{ selectedGroupBotIds.length === store.groupBots.length ? "清空" : "全选" }}
+      </button>
     </div>
 
     <!-- Reply Quote Bar -->
@@ -638,7 +703,7 @@ onBeforeUnmount(() => {
         @change="handleFileSelect"
       />
 
-      <div v-if="!store.activeBot?.api" class="mf-composer-tools">
+      <div class="mf-composer-tools">
         <button
           type="button"
           class="mf-tool-btn"
@@ -650,6 +715,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="!store.activeBot?.api"
           type="button"
           class="mf-tool-btn"
           :class="{ active: showCommandPalette }"
@@ -668,9 +734,9 @@ onBeforeUnmount(() => {
         rows="2"
         :placeholder="
           store.activeBot?.api
-            ? '输入文字发送给模型，Shift+Enter 换行'
+            ? '输入文字、拖拽或粘贴图片/代码文件发送给模型，Shift+Enter 换行'
             : isGroupChat
-            ? '输入消息（输入 / 呼出指令菜单，@ 点名 Bot，Enter 发送，Shift+Enter 换行）'
+            ? '输入消息（输入 / 呼出指令菜单，@ 点名或上方勾选 Bot 并发对比，Enter 发送）'
             : '输入私聊消息（输入 / 呼出指令菜单，Enter 发送，Shift+Enter 换行）'
         "
         @compositionstart="handleCompositionStart"

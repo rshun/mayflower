@@ -1,10 +1,27 @@
 import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
-import { apiTurns, isDirect, isDirectModelDefault, mentionsApi } from "@/services/apiChat";
-import { cancelApiChat, checkApiProfile, deleteApiSecret, requestApiChat } from "@/utils/nativeBridge";
+import {
+  apiTurns,
+  buildAttachmentTextBlock,
+  displayBotModelLabel,
+  isDirect,
+  isDirectModelDefault,
+  isSupportedImageFile,
+  isSupportedTextFile,
+  mentionsApi,
+} from "@/services/apiChat";
+import {
+  cancelApiChat,
+  checkApiProfile,
+  deleteApiSecret,
+  loadLocalBotToken,
+  requestApiChat,
+  saveApiSecret,
+} from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
   ActiveProgress,
+  ApiImageInput,
   ApiProfile,
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
@@ -216,6 +233,7 @@ export interface PendingExternalSend {
   rawText: string;
   stagedFiles: File[];
   forceLockOverride: boolean;
+  explicitTargetBotIds?: string[];
   bots: BotConfig[];
   firstTimeBots: BotConfig[];
   crossBotQuote?: {
@@ -261,7 +279,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.7");
+  const appVersion = ref<string>("0.4.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -269,8 +287,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const installingAppUpdate = ref<boolean>(false);
   const appUpdateProgress = ref<AppUpdateProgressPayload | null>(null);
   const appUpdateError = ref<string | null>(null);
+  const autoCheckUpdates = ref<boolean>(true);
   const externalSendAckBotIds = ref<string[]>([]);
   const pendingExternalSend = ref<PendingExternalSend | null>(null);
+  const chatSystemPrompts = reactive<Record<string, string>>({});
+  const includeProjectBgByChat = reactive<Record<string, boolean>>({});
+  const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
@@ -411,13 +433,50 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return null;
   });
 
+  const syncedLocalTokenMap = new Map<string, string>();
+
+  function buildLocalTokenSecretId(botId: string): string {
+    const clean = botId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || createId("bot");
+    return `local_tok_${clean}`;
+  }
+
+  async function syncLocalBotSecrets(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    for (const bot of bots.value) {
+      if (bot.api) continue;
+      if (bot.token && !isPlaceholderToken(bot.token)) {
+        if (!bot.tokenSecretId || !bot.tokenSecretId.startsWith("local_tok_")) {
+          bot.tokenSecretId = buildLocalTokenSecretId(bot.id);
+        }
+        if (syncedLocalTokenMap.get(bot.tokenSecretId) !== bot.token) {
+          try {
+            await saveApiSecret(bot.tokenSecretId, bot.token);
+            syncedLocalTokenMap.set(bot.tokenSecretId, bot.token);
+          } catch {
+            // Fall back cleanly if platform storage is unavailable
+          }
+        }
+      }
+    }
+  }
+
   async function saveState(): Promise<void> {
+    await syncLocalBotSecrets();
+    const tauri = isTauriRuntime();
+    const snapshotBots = bots.value.map((b) =>
+      tauri && !b.api && b.tokenSecretId && syncedLocalTokenMap.has(b.tokenSecretId)
+        ? { ...b, token: "" }
+        : b,
+    );
     const snapshot: PersistedWorkbenchState = {
       themeMode: themeMode.value,
       colorPalette: colorPalette.value,
       desktopNotifications: desktopNotifications.value,
+      autoCheckUpdates: autoCheckUpdates.value,
       externalSendAckBotIds: externalSendAckBotIds.value,
-      bots: bots.value,
+      chatSystemPrompts: { ...chatSystemPrompts },
+      includeProjectBgByChat: { ...includeProjectBgByChat },
+      bots: snapshotBots,
       group: group.value,
       projects: projects.value,
       requirements: requirements.value,
@@ -450,7 +509,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const persisted = await loadWorkbenchState();
-    const isInitialBoot = !persisted;
     const loaded = persisted || createInitialState();
     if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
       themeMode.value = loaded.themeMode;
@@ -464,12 +522,41 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       colorPalette.value = "ocean";
     }
     desktopNotifications.value = loaded.desktopNotifications === true;
+    autoCheckUpdates.value = loaded.autoCheckUpdates !== false;
     externalSendAckBotIds.value = Array.isArray(loaded.externalSendAckBotIds)
       ? loaded.externalSendAckBotIds.filter((id): id is string => typeof id === "string")
       : [];
+    if (loaded.chatSystemPrompts) {
+      Object.assign(chatSystemPrompts, loaded.chatSystemPrompts);
+    }
+    if (loaded.includeProjectBgByChat) {
+      Object.assign(includeProjectBgByChat, loaded.includeProjectBgByChat);
+    }
     applyThemeToDom();
 
     bots.value = loaded.bots;
+    if (isTauriRuntime()) {
+      let migratedPlainToken = false;
+      for (const bot of bots.value) {
+        if (bot.api) continue;
+        if (bot.tokenSecretId && bot.tokenSecretId.startsWith("local_tok_")) {
+          try {
+            const loadedToken = await loadLocalBotToken(bot.tokenSecretId);
+            if (loadedToken) {
+              bot.token = loadedToken;
+              syncedLocalTokenMap.set(bot.tokenSecretId, loadedToken);
+            }
+          } catch {
+            // Keep existing fallback token if secret missing
+          }
+        } else if (bot.token && !isPlaceholderToken(bot.token)) {
+          migratedPlainToken = true;
+        }
+      }
+      if (migratedPlainToken) {
+        await saveState();
+      }
+    }
     group.value = { ...loaded.group, mode: "mention" };
     projects.value = loaded.projects.map((p) => ({
       ...p,
@@ -481,9 +568,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }));
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     activeTarget.value = loaded.activeTarget;
-
-    // Auto-discover & sync local agent-bot instances from instances.json + .env before connecting
-    await syncDiscoveredLocalBots({ silent: true, isInitialBoot, deferConnect: true });
 
     // Load persisted seq_id watermarks before opening WebSocket connections
     for (const bot of bots.value) {
@@ -528,16 +612,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void syncAllConnections();
     });
 
-    // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.7").then((ver) => {
+    // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
+    void getAppVersionNative("0.4.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
-      void checkAppUpdate({ silent: true });
+      if (autoCheckUpdates.value) {
+        void checkAppUpdate({ silent: true });
+      }
     }, 2500);
     window.setInterval(
       () => {
-        void checkAppUpdate({ silent: true });
+        if (autoCheckUpdates.value) {
+          void checkAppUpdate({ silent: true });
+        }
       },
       6 * 60 * 60 * 1000,
     );
@@ -1123,25 +1211,90 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   const apiPending = new Map<string, string>();
 
-  async function runApiTurn(bot: BotConfig, chatId: string): Promise<void> {
+  async function readFileAsDataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === "string" ? reader.result : "";
+        const comma = result.indexOf(",");
+        if (!result || comma < 0) {
+          reject(new Error("读取图片文件失败"));
+          return;
+        }
+        resolve({ dataUrl: result, base64: result.slice(comma + 1) });
+      };
+      reader.onerror = () => reject(new Error("读取图片文件失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function runApiTurn(
+    bot: BotConfig,
+    chatId: string,
+    opts?: { latestImages?: ApiImageInput[] },
+  ): Promise<void> {
     if (!bot.api) return;
     const key = `${bot.id}:${chatId}`;
     const requestId = createId("api");
     apiPending.set(key, requestId);
     progressByKey[key] = {
-      botId: bot.id, chatId, progressId: requestId, displayName: bot.name,
-      text: "正在等待模型回复…", startedAt: Date.now(), updatedAt: Date.now(), cancelPhase: "idle",
+      botId: bot.id,
+      chatId,
+      progressId: requestId,
+      displayName: bot.name,
+      text: "正在等待模型回复…",
+      streamingText: "",
+      streamingReasoning: "",
+      startedAt: Date.now(),
+      updatedAt: Date.now(),
+      cancelPhase: "idle",
     };
     try {
-      const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId);
-      const answer = await requestApiChat(bot.api, turns, requestId);
+      const chatPrompt = chatSystemPrompts[chatId]?.trim() || bot.api.systemPrompt?.trim() || "";
+      let projectBackground = "";
+      if (includeProjectBgByChat[chatId]) {
+        const req = requirements.value.find((r) => r.chatId === chatId);
+        const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+        if (proj?.background?.trim()) {
+          projectBackground = proj.background.trim();
+        }
+      }
+      const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId, {
+        systemPrompt: chatPrompt || undefined,
+        projectBackground: projectBackground || undefined,
+        latestImages: opts?.latestImages,
+      });
+      const result = await requestApiChat(bot.api, turns, requestId, (chunk) => {
+        if (apiPending.get(key) !== requestId) return;
+        const prog = progressByKey[key];
+        if (!prog) return;
+        if (chunk.reasoningDelta) {
+          prog.streamingReasoning = `${prog.streamingReasoning || ""}${chunk.reasoningDelta}`;
+          prog.text = "正在深度思考…";
+        }
+        if (chunk.delta) {
+          prog.streamingText = `${prog.streamingText || ""}${chunk.delta}`;
+          prog.text = "正在流式输出…";
+        }
+        prog.updatedAt = Date.now();
+      });
       if (apiPending.get(key) !== requestId || !messagesByChat[chatId]) return;
       await appendAndPersistMessage({
-        id: createId("amsg"), chatId, botId: bot.id, senderType: "bot",
-        senderName: bot.name, senderAvatar: bot.avatar, senderColor: bot.color,
-        text: answer, createdAt: new Date().toISOString(),
+        id: createId("amsg"),
+        chatId,
+        botId: bot.id,
+        senderType: "bot",
+        senderName: bot.name,
+        senderAvatar: bot.avatar,
+        senderColor: bot.color,
+        text: result.content,
+        reasoning: result.reasoning || undefined,
+        usage: result.usage || undefined,
+        durationMs: result.durationMs,
+        modelName: displayBotModelLabel(bot.api),
+        createdAt: new Date().toISOString(),
       });
-      notifyIfInactive(chatId, bot.name, answer);
+      notifyIfInactive(chatId, bot.name, result.content);
     } catch (err) {
       if (apiPending.get(key) === requestId) {
         showToast(`${bot.name} 请求失败：${typeof err === "string" ? err : "请检查接入配置"}`, 6000);
@@ -1179,7 +1332,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     rawText: string,
     stagedFiles: File[] = [],
     forceLockOverride = false,
-    opts?: { confirmedExternal?: boolean; onConfirmed?: () => void },
+    opts?: { confirmedExternal?: boolean; onConfirmed?: () => void; explicitTargetBotIds?: string[] },
   ): Promise<boolean> {
     const target = activeTarget.value;
     if (!target) return false;
@@ -1189,9 +1342,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
     const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
+    const explicitSet =
+      opts?.explicitTargetBotIds && opts.explicitTargetBotIds.length > 0
+        ? new Set(opts.explicitTargetBotIds)
+        : null;
 
     const mentions = extractMentions(text);
-    const apiBots = targetBots.filter((b) => b.api && (privateChat || mentionsApi(text, b.api.handle)));
+    const apiBots = targetBots.filter(
+      (b) =>
+        b.api &&
+        (privateChat || (explicitSet ? explicitSet.has(b.id) : mentionsApi(text, b.api.handle))),
+    );
     for (const b of apiBots) {
       const rt = ensureRuntime(b.id);
       if (rt.status !== "online") {
@@ -1202,11 +1363,56 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast(`${b.name} 仍在回复，请稍候或先停止请求`);
         return false;
       }
-      if (stagedFiles.length || text.startsWith("/")) {
-        showToast("直连和 API Bot 仅支持文字消息，不支持附件或本机 CLI 指令");
+      if (text.startsWith("/")) {
+        showToast("直连和 API Bot 不支持本机 /斜杠 指令（请使用顶部「新上下文」或「预设」按钮）");
         return false;
       }
     }
+
+    // Parse staged files for API / Direct CLI bots before confirmation prompt
+    const apiImages: ApiImageInput[] = [];
+    const apiImageCards: AttachmentMeta[] = [];
+    const apiTextBlocks: string[] = [];
+    if (apiBots.length > 0 && stagedFiles.length > 0) {
+      for (const f of stagedFiles) {
+        if (isSupportedImageFile(f.type)) {
+          if (f.size > 4 * 1024 * 1024) {
+            showToast(`图片 ${f.name} 超过 4MB 上限`);
+            return false;
+          }
+          if (apiImages.length >= 3) {
+            showToast("单次最多附带 3 张图片");
+            return false;
+          }
+          const nonCodexDirect = apiBots.find((b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex");
+          if (nonCodexDirect) {
+            showToast(`目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`);
+            return false;
+          }
+          const { dataUrl, base64 } = await readFileAsDataUrl(f);
+          apiImages.push({ mime: f.type, dataBase64: base64, name: f.name });
+          apiImageCards.push({
+            attachment_id: createId("img"),
+            name: f.name,
+            mime: f.type,
+            size: f.size,
+            is_image: true,
+            url: dataUrl,
+          });
+        } else if (isSupportedTextFile(f.name, f.type)) {
+          if (f.size > 64 * 1024) {
+            showToast(`文本/代码附件 ${f.name} 超过 64KB 上限`);
+            return false;
+          }
+          const content = await f.text();
+          apiTextBlocks.push(buildAttachmentTextBlock(f.name, content));
+        } else {
+          showToast(`直连和 API Bot 暂不支持二进制文件 ${f.name}（仅支持图片或文本/代码/日志）`);
+          return false;
+        }
+      }
+    }
+
     if (apiBots.length > 0 && !opts?.confirmedExternal) {
       const acked = new Set(externalSendAckBotIds.value);
       const firstTimeBots = apiBots.filter((b) => !acked.has(b.id));
@@ -1228,6 +1434,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           rawText,
           stagedFiles,
           forceLockOverride,
+          explicitTargetBotIds: opts?.explicitTargetBotIds,
           bots: apiBots,
           firstTimeBots,
           crossBotQuote,
@@ -1236,12 +1443,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         return false;
       }
     }
-    const localBots = targetBots.filter((b) => !b.api && ensureRuntime(b.id).status === "online" &&
-      (!apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())));
+
+    const localBots = targetBots.filter(
+      (b) =>
+        !b.api &&
+        ensureRuntime(b.id).status === "online" &&
+        (explicitSet
+          ? explicitSet.has(b.id)
+          : !apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())),
+    );
     const onlineBots = [...localBots, ...apiBots];
     if (onlineBots.length === 0) {
       showToast(!privateChat && targetBots.some((b) => b.api)
-        ? "请使用 @点名选择要回复的 Bot" : "当前会话没有在线的 Bot，请检查连接。");
+        ? "请使用 @点名或在输入框上方勾选要回复的 Bot" : "当前会话没有在线的 Bot，请检查连接。");
       return false;
     }
 
@@ -1278,12 +1492,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const messageId = createId("umsg");
     if (activeChatId.value === target.chatId) replyDraft.value = null;
 
-    // Upload staged files per target bot & retain first preview metadata for local bubble
+    // Upload staged files per local agent-bot & retain preview metadata
     const attachmentsByBot = new Map<string, string[]>();
-    let displayAttachments: AttachmentMeta[] | undefined;
+    let displayAttachments: AttachmentMeta[] | undefined =
+      apiImageCards.length > 0 ? [...apiImageCards] : undefined;
 
-    if (stagedFiles.length > 0) {
-      for (const bot of onlineBots) {
+    if (stagedFiles.length > 0 && localBots.length > 0) {
+      for (const bot of localBots) {
         const conn = connections.get(bot.id);
         if (!conn) continue;
         const ids: string[] = [];
@@ -1300,13 +1515,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
+    const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
+    const effectiveMentions = explicitSet
+      ? Array.from(
+          new Set([
+            ...mentions,
+            ...localBots.map((b) => (ensureRuntime(b.id).botHandle || b.name).toLowerCase()),
+          ]),
+        )
+      : mentions;
+
     const localMsg: ChatMessage = {
       id: messageId,
       apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
       chatId: target.chatId,
       senderType: "user",
       senderName: "你",
-      text,
+      text: combinedText,
       replyTo: replyQuote,
       attachments: displayAttachments,
       createdAt: new Date().toISOString(),
@@ -1316,7 +1541,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
         if (bot.api) {
-          void runApiTurn(bot, target.chatId);
+          void runApiTurn(bot, target.chatId, {
+            latestImages: apiImages.length > 0 ? apiImages : undefined,
+          });
           return;
         }
         const conn = connections.get(bot.id);
@@ -1329,7 +1556,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           is_group: !privateChat,
           text,
           reply_to_text: replyQuote?.excerpt,
-          mentions,
+          mentions: effectiveMentions,
           attachment_ids: attachmentsByBot.get(bot.id),
         });
       }),
@@ -1725,7 +1952,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pending.rawText,
       pending.stagedFiles,
       pending.forceLockOverride,
-      { confirmedExternal: true },
+      { confirmedExternal: true, explicitTargetBotIds: pending.explicitTargetBotIds },
     );
     if (ok) {
       pending.onConfirmed?.();
@@ -1734,6 +1961,100 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   function cancelPendingExternalSend(): void {
     pendingExternalSend.value = null;
+  }
+
+  async function insertContextDivider(): Promise<void> {
+    const cid = activeChatId.value;
+    if (!cid) return;
+    await appendAndPersistMessage({
+      id: createId("div"),
+      kind: "context_divider",
+      chatId: cid,
+      senderType: "system",
+      senderName: "系统",
+      text: "已开启新上下文（以上历史不再发送给模型）",
+      createdAt: new Date().toISOString(),
+    });
+    showToast("🧹 已开启新上下文，之后提问不会再携带上方历史");
+  }
+
+  async function setChatSystemPrompt(chatId: string, prompt: string): Promise<void> {
+    if (!chatId) return;
+    const clean = prompt.trim();
+    if (clean) {
+      chatSystemPrompts[chatId] = clean;
+    } else {
+      delete chatSystemPrompts[chatId];
+    }
+    await saveState();
+  }
+
+  async function toggleChatProjectBackground(chatId: string): Promise<void> {
+    if (!chatId) return;
+    includeProjectBgByChat[chatId] = !includeProjectBgByChat[chatId];
+    await saveState();
+    showToast(includeProjectBgByChat[chatId] ? "📎 已开启：提问时自动带入项目背景" : "已关闭：不再自动带入项目背景");
+  }
+
+  async function toggleAutoCheckUpdates(): Promise<void> {
+    autoCheckUpdates.value = !autoCheckUpdates.value;
+    await saveState();
+    showToast(autoCheckUpdates.value ? "已开启启动自动检查更新" : "已关闭启动自动检查更新（仍可手动点击检查）");
+  }
+
+  function prefillComposer(text: string): void {
+    composerPrefillText.value = { text, seq: (composerPrefillText.value?.seq ?? 0) + 1 };
+  }
+
+  async function regenerateBotMessage(msgId: string, overrideBotId?: string): Promise<void> {
+    const cid = activeChatId.value;
+    if (!cid) return;
+    const list = messagesByChat[cid] || [];
+    const idx = list.findIndex((m) => m.id === msgId);
+    if (idx < 0) return;
+    const targetMsg = list[idx];
+    const botId = overrideBotId || targetMsg.botId;
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot?.api) {
+      showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
+      return;
+    }
+    const rt = ensureRuntime(bot.id);
+    if (rt.status !== "online") {
+      showToast(rt.lastError || `请先启用并配置 ${bot.name}`);
+      return;
+    }
+    if (apiPending.has(`${bot.id}:${cid}`)) {
+      showToast(`${bot.name} 仍在回复，请稍候`);
+      return;
+    }
+    if (!externalSendAckBotIds.value.includes(bot.id)) {
+      let userText = "";
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (list[i].kind === "context_divider") break;
+        if (list[i].senderType === "user") {
+          userText = list[i].text;
+          break;
+        }
+      }
+      if (userText) {
+        prefillComposer(isPrivate.value ? userText : `@${bot.api.handle} ${userText}`);
+        showToast(`该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送`, 4000);
+        return;
+      }
+    }
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const m = list[i];
+      if (m.kind === "context_divider") break;
+      if (m.senderType === "user") {
+        if (!m.apiRecipients?.includes(bot.id)) {
+          m.apiRecipients = [...(m.apiRecipients || []), bot.id];
+          await persistMessage(m);
+        }
+        break;
+      }
+    }
+    void runApiTurn(bot, cid);
   }
 
   async function updateBotModel(botId: string, model: string, cachedModels?: string[]): Promise<void> {
@@ -1759,6 +2080,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (targetBot?.api?.secretId) {
       void deleteApiSecret(targetBot.api.secretId).catch(() => {});
+    }
+    if (targetBot?.tokenSecretId) {
+      syncedLocalTokenMap.delete(targetBot.tokenSecretId);
+      void deleteApiSecret(targetBot.tokenSecretId).catch(() => {});
     }
     externalSendAckBotIds.value = externalSendAckBotIds.value.filter((id) => id !== botId);
     const conn = connections.get(botId);
@@ -2111,6 +2436,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   // --- Attachment / File helpers ---
   function getAttachmentPreviewUrl(att: AttachmentMeta): string {
+    if (att.url && att.url.startsWith("data:image/")) {
+      return att.url;
+    }
     if (!att.botId) return "";
     const conn = connections.get(att.botId);
     return conn ? conn.attachmentPreviewUrl(att.attachment_id) : "";
@@ -2260,6 +2588,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     activeProgressList,
     activeCancelPhase,
     groupBots,
+    chatBots,
     projectScope,
     scopedProjects,
     isPrivate,
@@ -2281,6 +2610,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     installingAppUpdate,
     appUpdateProgress,
     appUpdateError,
+    autoCheckUpdates,
+    chatSystemPrompts,
+    includeProjectBgByChat,
+    composerPrefillText,
     pendingExternalSend,
     pendingButtonKeys,
     bootstrap,
@@ -2288,6 +2621,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     setColorPalette,
     setDesktopNotifications,
     toggleDesktopNotifications,
+    toggleAutoCheckUpdates,
     syncAllConnections,
     selectDM,
     selectRequirement,
@@ -2305,6 +2639,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     sendChatMessage,
     confirmPendingExternalSend,
     cancelPendingExternalSend,
+    insertContextDivider,
+    setChatSystemPrompt,
+    toggleChatProjectBackground,
+    prefillComposer,
+    regenerateBotMessage,
     clickInlineButton,
     cancelActiveExecution,
     syncRequirementContext,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ColorPalette, ProjectItem, ThemeMode } from "@/types/workbench";
@@ -8,6 +8,7 @@ import {
   displayBotModelLabel,
   isDirect,
   isDirectModelDefault,
+  SYSTEM_PROMPT_PRESETS,
   validateDirectModel,
 } from "@/services/apiChat";
 import { listApiModels } from "@/utils/nativeBridge";
@@ -17,6 +18,7 @@ const emit = defineEmits<{
   (e: "toggle-search"): void;
   (e: "open-group-modal"): void;
   (e: "open-project-modal", project: ProjectItem): void;
+  (e: "open-quick-switch"): void;
 }>();
 
 const store = useWorkbenchStore();
@@ -24,6 +26,9 @@ const paletteOpen = ref(false);
 const paletteWrapRef = ref<HTMLElement | null>(null);
 const modelPickerOpen = ref(false);
 const modelPickerWrapRef = ref<HTMLElement | null>(null);
+const presetPickerOpen = ref(false);
+const presetPickerWrapRef = ref<HTMLElement | null>(null);
+const customPromptDraft = ref("");
 const customModelInput = ref("");
 const refreshingModels = ref(false);
 const modelPickerError = ref<string | null>(null);
@@ -35,6 +40,31 @@ const activePaletteMeta = computed(
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
 
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
+
+const hasApiTargets = computed(() => {
+  if (store.activeBot?.api) return true;
+  if (store.activeTarget?.kind === "requirement" && !store.isPrivate) {
+    return store.groupBots.some((b) => Boolean(b.api));
+  }
+  return false;
+});
+
+const currentChatPrompt = computed(() =>
+  store.activeChatId ? store.chatSystemPrompts[store.activeChatId] || "" : "",
+);
+
+const projectBgEnabled = computed(() =>
+  Boolean(store.activeChatId && store.includeProjectBgByChat[store.activeChatId]),
+);
+
+watch(
+  () => store.activeChatId,
+  () => {
+    modelPickerOpen.value = false;
+    presetPickerOpen.value = false;
+    paletteOpen.value = false;
+  },
+);
 
 async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
@@ -49,11 +79,28 @@ async function selectPalette(id: ColorPalette): Promise<void> {
 
 function toggleModelPicker(): void {
   modelPickerOpen.value = !modelPickerOpen.value;
+  presetPickerOpen.value = false;
   modelPickerError.value = null;
   if (modelPickerOpen.value && activeApiBot.value?.api) {
     const api = activeApiBot.value.api;
     customModelInput.value = isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : api.model;
   }
+}
+
+function togglePresetPicker(): void {
+  presetPickerOpen.value = !presetPickerOpen.value;
+  modelPickerOpen.value = false;
+  if (presetPickerOpen.value) {
+    customPromptDraft.value = currentChatPrompt.value;
+  }
+}
+
+async function applyPromptPreset(prompt: string): Promise<void> {
+  if (!store.activeChatId) return;
+  await store.setChatSystemPrompt(store.activeChatId, prompt);
+  customPromptDraft.value = prompt;
+  presetPickerOpen.value = false;
+  store.showToast(prompt.trim() ? "🎭 已更新当前会话 System Prompt 预设" : "已清除当前会话 System Prompt");
 }
 
 async function applyModelChoice(nextModel: string): Promise<void> {
@@ -108,6 +155,12 @@ function handleOutsideClick(ev: MouseEvent): void {
     const el = modelPickerWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
       modelPickerOpen.value = false;
+    }
+  }
+  if (presetPickerOpen.value) {
+    const el = presetPickerWrapRef.value;
+    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+      presetPickerOpen.value = false;
     }
   }
 }
@@ -192,7 +245,7 @@ onBeforeUnmount(() => {
           {{
             isDirect(store.activeBot.api.provider)
               ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
-              : "文字会发送至模型服务商，可能产生费用"
+              : "文字与所选附件会发送至模型服务商，可能产生费用"
           }}
         </div>
         <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
@@ -315,6 +368,69 @@ onBeforeUnmount(() => {
         </button>
       </template>
 
+      <template v-if="store.activeTarget && hasApiTargets">
+        <button
+          type="button"
+          class="mf-header-btn"
+          title="插入上下文分隔线（保留历史记录，但之后只从此处开始发送上下文）"
+          @click="store.insertContextDivider()"
+        >
+          🧹 新上下文
+        </button>
+
+        <div ref="presetPickerWrapRef" class="mf-model-picker-wrap">
+          <button
+            type="button"
+            class="mf-header-btn"
+            :class="{ active: Boolean(currentChatPrompt) }"
+            title="为当前会话设置 System Prompt 角色预设"
+            @click="togglePresetPicker"
+          >
+            {{ currentChatPrompt ? "🎭 预设已启用" : "🎭 预设" }}
+          </button>
+          <div v-if="presetPickerOpen" class="mf-model-popover mf-preset-popover">
+            <div class="mf-model-popover-head">
+              <span>当前会话 System Prompt</span>
+            </div>
+            <div class="mf-model-popover-list">
+              <button
+                v-for="preset in SYSTEM_PROMPT_PRESETS"
+                :key="preset.id"
+                type="button"
+                class="mf-model-option"
+                :class="{ active: currentChatPrompt === preset.prompt }"
+                @click="applyPromptPreset(preset.prompt)"
+              >
+                {{ preset.label }}
+              </button>
+            </div>
+            <textarea
+              v-model="customPromptDraft"
+              rows="3"
+              class="mf-input mf-preset-textarea"
+              placeholder="输入自定义 System Prompt（留空表示不使用）"
+            />
+            <div class="mf-model-popover-head">
+              <button type="button" class="mf-mini-btn" @click="applyPromptPreset('')">清空</button>
+              <button type="button" class="mf-mini-btn" @click="applyPromptPreset(customPromptDraft)">
+                保存生效
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          v-if="store.activeTarget.kind === 'requirement' && store.activeProject?.background?.trim()"
+          type="button"
+          class="mf-header-btn"
+          :class="{ active: projectBgEnabled }"
+          title="提问时是否将当前项目的「背景说明」自动附带给 API / 直连模型"
+          @click="store.toggleChatProjectBackground(store.activeChatId)"
+        >
+          {{ projectBgEnabled ? "📎 项目背景: 开" : "📎 项目背景: 关" }}
+        </button>
+      </template>
+
       <template v-if="store.activeTarget?.kind === 'requirement' && store.activeProject">
         <button
           type="button"
@@ -413,6 +529,15 @@ onBeforeUnmount(() => {
         @click="store.toggleDesktopNotifications()"
       >
         {{ store.desktopNotifications ? "🔔 推送开" : "🔕 推送关" }}
+      </button>
+
+      <button
+        type="button"
+        class="mf-header-btn"
+        title="快速跳转 Bot / 项目 / 话题 (Ctrl+K)"
+        @click="emit('open-quick-switch')"
+      >
+        ⌘K 跳转
       </button>
 
       <button type="button" class="mf-header-btn" title="搜索本地历史消息" @click="emit('toggle-search')">

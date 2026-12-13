@@ -1,4 +1,7 @@
 import type {
+  ApiChatChunkEvent,
+  ApiChatResult,
+  ApiImageInput,
   ApiProfile,
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
@@ -58,12 +61,31 @@ export async function deleteApiSecret(secretId: string): Promise<void> {
   return tauriInvoke("delete_api_secret", { secretId });
 }
 
-export function requestApiChat(
+export async function loadLocalBotToken(secretId: string): Promise<string> {
+  if (!isTauriRuntime() || !secretId) return "";
+  return tauriInvoke<string>("load_local_bot_token", { secretId });
+}
+
+export async function requestApiChat(
   profile: ApiProfile,
-  messages: { role: "user" | "assistant"; content: string }[],
+  messages: { role: "system" | "user" | "assistant"; content: string; images?: ApiImageInput[] }[],
   requestId: string,
-): Promise<string> {
-  return tauriInvoke("api_chat", { profile, messages, requestId });
+  onChunk?: (chunk: ApiChatChunkEvent) => void,
+): Promise<ApiChatResult> {
+  if (!isTauriRuntime() || !onChunk) {
+    return tauriInvoke<ApiChatResult>("api_chat", { profile, messages, requestId });
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ApiChatChunkEvent>("api-chat-chunk", (ev) => {
+    if (ev.payload?.requestId === requestId) {
+      onChunk(ev.payload);
+    }
+  });
+  try {
+    return await tauriInvoke<ApiChatResult>("api_chat", { profile, messages, requestId });
+  } finally {
+    unlisten();
+  }
 }
 
 export function cancelApiChat(requestId: string): Promise<void> {
@@ -405,7 +427,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.3.7"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.4.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -417,7 +439,7 @@ export async function getAppVersionNative(fallback = "0.3.7"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.3.7"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.4.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
