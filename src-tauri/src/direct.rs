@@ -223,6 +223,47 @@ fn build_direct_prompt(messages: &[Turn]) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn find_opencode_windows_npm(modules: &Path, arch: &str) -> Option<PathBuf> {
+    for direct_rel in [
+        "@opencode/cli/bin/opencode.exe",
+        "opencode-ai/bin/opencode.exe",
+    ] {
+        let path = modules.join(direct_rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let arches: &[&str] = if arch == "arm64" {
+        &["arm64", "x64"]
+    } else {
+        &[arch]
+    };
+    for root in ["@opencode/cli/node_modules", "opencode-ai/node_modules", ""] {
+        let base = if root.is_empty() {
+            modules.to_path_buf()
+        } else {
+            modules.join(root)
+        };
+        for target_arch in arches {
+            for pkg in [
+                format!("@opencode/cli-windows-{target_arch}"),
+                format!("@opencode/cli-windows-{target_arch}-baseline"),
+                format!("opencode-windows-{target_arch}"),
+                format!("@opencode/opencode-windows-{target_arch}"),
+                format!("opencode-windows-{target_arch}-baseline"),
+                format!("@opencode/opencode-windows-{target_arch}-baseline"),
+            ] {
+                let path = base.join(pkg).join("bin/opencode.exe");
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 // Never run a shell, npm .cmd wrapper or a path supplied by a conversation.
 pub(super) fn executable(provider: &str) -> Result<PathBuf, String> {
     let name = match provider {
@@ -279,15 +320,8 @@ pub(super) fn executable(provider: &str) -> Result<PathBuf, String> {
                 }
             }
             if name == "opencode" {
-                for root in ["@opencode/cli/node_modules", "opencode-ai/node_modules", ""] {
-                    for ns in ["", "@opencode/"] {
-                        let path = modules
-                            .join(root)
-                            .join(format!("{ns}opencode-windows-{arch}/bin/opencode.exe"));
-                        if path.is_file() {
-                            return Ok(path);
-                        }
-                    }
+                if let Some(path) = find_opencode_windows_npm(&modules, arch) {
+                    return Ok(path);
                 }
             }
         }
@@ -937,5 +971,71 @@ mod tests {
             10
         )
         .is_err());
+    }
+
+    #[test]
+    fn finds_opencode_windows_npm_layouts() {
+        let root = std::env::temp_dir().join(format!(
+            "mayflower_opencode_npm_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let touch = |sub: &str, rel: &str| {
+            let p = root.join(sub).join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+
+        // 0. Missing or empty node_modules returns None.
+        assert_eq!(
+            find_opencode_windows_npm(&root.join("missing"), "x64"),
+            None
+        );
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(find_opencode_windows_npm(&empty, "x64"), None);
+
+        // 1. @opencode/cli/bin/opencode.exe is preferred over nested platform package when both exist.
+        let c1 = root.join("case1");
+        let _nested1 = touch(
+            "case1",
+            "@opencode/cli/node_modules/@opencode/cli-windows-x64/bin/opencode.exe",
+        );
+        let cli_bin = touch("case1", "@opencode/cli/bin/opencode.exe");
+        assert_eq!(find_opencode_windows_npm(&c1, "x64"), Some(cli_bin));
+
+        // 2. Nested @opencode/cli/node_modules/@opencode/cli-windows-x64/bin/opencode.exe is found when bin/opencode.exe is absent.
+        let c2 = root.join("case2");
+        let nested_x64 = touch(
+            "case2",
+            "@opencode/cli/node_modules/@opencode/cli-windows-x64/bin/opencode.exe",
+        );
+        assert_eq!(find_opencode_windows_npm(&c2, "x64"), Some(nested_x64));
+
+        // 3. Hoisted @opencode/cli-windows-x64-baseline/bin/opencode.exe is found.
+        let c3 = root.join("case3");
+        let baseline_exe = touch(
+            "case3",
+            "@opencode/cli-windows-x64-baseline/bin/opencode.exe",
+        );
+        assert_eq!(find_opencode_windows_npm(&c3, "x64"), Some(baseline_exe));
+
+        // 4. Legacy v1 opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe is still found.
+        let c4 = root.join("case4");
+        let v1_exe = touch(
+            "case4",
+            "opencode-ai/node_modules/opencode-windows-x64/bin/opencode.exe",
+        );
+        assert_eq!(find_opencode_windows_npm(&c4, "x64"), Some(v1_exe));
+
+        // 5. arm64 falls back to @opencode/cli-windows-x64/bin/opencode.exe when no arm64 package is present.
+        let c5 = root.join("case5");
+        let hoisted_x64 = touch("case5", "@opencode/cli-windows-x64/bin/opencode.exe");
+        assert_eq!(find_opencode_windows_npm(&c5, "arm64"), Some(hoisted_x64));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
