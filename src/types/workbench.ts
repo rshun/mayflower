@@ -6,6 +6,37 @@ export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
 export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
 
+export interface ApiImageInput {
+  mime: string;
+  dataBase64: string;
+  name: string;
+}
+
+export interface ApiChatUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
+export interface ApiChatResult {
+  content: string;
+  reasoning?: string | null;
+  usage?: ApiChatUsage | null;
+  durationMs: number;
+}
+
+export interface ApiChatChunkEvent {
+  requestId: string;
+  delta?: string | null;
+  reasoningDelta?: string | null;
+}
+
+export interface SystemPromptPreset {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
 export interface ApiProfile {
   provider: "deepseek" | "compatible" | "codex" | "antigravity" | "grok" | "opencode";
   keyEnv: string;
@@ -15,6 +46,7 @@ export interface ApiProfile {
   secretId?: string;
   baseUrl?: string;
   cachedModels?: string[];
+  systemPrompt?: string;
 }
 
 export interface BotConfig {
@@ -26,6 +58,7 @@ export interface BotConfig {
   host: string; // V1 fixed to "127.0.0.1"; kept as field for V2 remote extensibility
   port: number;
   token: string;
+  tokenSecretId?: string;
   enabled: boolean;
   // Optional local managed bot metadata discovered from instances.json
   managedId?: string;
@@ -198,6 +231,7 @@ export interface ReplyQuote {
 
 export interface ChatMessage {
   apiRecipients?: string[];
+  kind?: "message" | "context_divider";
   id: string;
   chatId: string;
   botId?: string;
@@ -207,6 +241,10 @@ export interface ChatMessage {
   senderAvatar?: string;
   senderColor?: string;
   text: string;
+  reasoning?: string;
+  usage?: ApiChatUsage;
+  durationMs?: number;
+  modelName?: string;
   replyTo?: ReplyQuote;
   buttons?: InlineButton[][];
   attachments?: AttachmentMeta[];
@@ -220,6 +258,8 @@ export interface ActiveProgress {
   botId: string;
   displayName: string;
   text: string;
+  streamingText?: string;
+  streamingReasoning?: string;
   startedAt: number;
   updatedAt: number;
   cancelPhase: CancelPhase;
@@ -257,7 +297,10 @@ export interface PersistedWorkbenchState {
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
   desktopNotifications?: boolean;
+  autoCheckUpdates?: boolean;
   externalSendAckBotIds?: string[];
+  chatSystemPrompts?: Record<string, string>;
+  includeProjectBgByChat?: Record<string, boolean>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

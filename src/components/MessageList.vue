@@ -2,8 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import { isDirect } from "@/services/apiChat";
-import type { ChatMessage } from "@/types/workbench";
+import { formatUsageSummary, isDirect } from "@/services/apiChat";
+import type { BotConfig, ChatMessage } from "@/types/workbench";
 import { copyCodeFromButton, renderMarkdown } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
 
@@ -154,6 +154,23 @@ function isButtonPending(msg: ChatMessage, command: string): boolean {
   return Boolean(store.pendingButtonKeys[`${msg.id}:${command}`]);
 }
 
+function isApiBotMessage(msg: ChatMessage): boolean {
+  return msg.senderType === "bot" && Boolean(msg.botId && store.bots.some((b) => b.id === msg.botId && b.api));
+}
+
+function otherApiBotsForMsg(msg: ChatMessage): BotConfig[] {
+  return store.chatBots.filter((b) => b.api && b.id !== msg.botId);
+}
+
+function handleSwitchBotRegenerate(msgId: string, ev: Event): void {
+  const select = ev.target as HTMLSelectElement;
+  const targetBotId = select.value;
+  select.value = "";
+  if (targetBotId) {
+    void store.regenerateBotMessage(msgId, targetBotId);
+  }
+}
+
 watch(
   () => store.activeChatId,
   async () => {
@@ -180,7 +197,13 @@ watch(
 );
 
 watch(
-  () => [store.activeMessages.length, store.activeProgressList.length],
+  () => [
+    store.activeMessages.length,
+    store.activeProgressList.length,
+    store.activeProgressList
+      .map((p) => `${p.streamingText?.length || 0}:${p.streamingReasoning?.length || 0}`)
+      .join(","),
+  ],
   async () => {
     if (stickToBottom.value) {
       syncWindowToBottom();
@@ -325,6 +348,7 @@ onBeforeUnmount(() => {
       :class="[
         `mf-msg-${msg.senderType}`,
         {
+          'mf-msg-divider-row': msg.kind === 'context_divider',
           highlighted: store.highlightedMessageId === msg.id,
           'select-mode': store.isSelectingMessages,
           selected: store.isSelectingMessages && selectedSet.has(msg.id),
@@ -332,6 +356,24 @@ onBeforeUnmount(() => {
       ]"
       @click="handleMessageRowClick($event, msg)"
     >
+      <template v-if="msg.kind === 'context_divider'">
+        <div class="mf-context-divider">
+          <span class="mf-context-divider-line" />
+          <span class="mf-context-divider-label">🧹 {{ msg.text }}</span>
+          <button
+            v-if="!store.isSelectingMessages"
+            type="button"
+            class="mf-msg-action-btn"
+            title="移除此分隔线"
+            @click.stop="confirmSingleDelete(msg.id)"
+          >
+            ✕
+          </button>
+          <span class="mf-context-divider-line" />
+        </div>
+      </template>
+
+      <template v-else>
       <button
         v-if="store.isSelectingMessages"
         type="button"
@@ -388,6 +430,36 @@ onBeforeUnmount(() => {
                 ↩ 回复
               </button>
               <button
+                v-if="msg.senderType === 'user' && msg.text"
+                type="button"
+                class="mf-msg-action-btn"
+                title="回填到输入框修改重发"
+                @click.stop="store.prefillComposer(msg.text)"
+              >
+                ✏️ 重发
+              </button>
+              <button
+                v-if="isApiBotMessage(msg)"
+                type="button"
+                class="mf-msg-action-btn"
+                title="用当前 Bot 重新生成回复"
+                @click.stop="store.regenerateBotMessage(msg.id)"
+              >
+                ↻ 重答
+              </button>
+              <select
+                v-if="isApiBotMessage(msg) && otherApiBotsForMsg(msg).length > 0"
+                class="mf-msg-action-select"
+                title="换一个 Bot 重新回答该问题"
+                @click.stop
+                @change="handleSwitchBotRegenerate(msg.id, $event)"
+              >
+                <option value="">🔀 换 Bot</option>
+                <option v-for="ob in otherApiBotsForMsg(msg)" :key="ob.id" :value="ob.id">
+                  {{ ob.name }}
+                </option>
+              </select>
+              <button
                 type="button"
                 class="mf-msg-action-btn"
                 title="多选批量删除消息"
@@ -411,6 +483,12 @@ onBeforeUnmount(() => {
           <div class="mf-quote-sender">{{ msg.replyTo.senderName }}</div>
           <div class="mf-quote-text">{{ msg.replyTo.excerpt }}</div>
         </div>
+
+        <details v-if="msg.reasoning" class="mf-reasoning-box">
+          <summary>💭 思考过程（{{ msg.reasoning.length }} 字）</summary>
+          <!-- eslint-disable-next-line vue/no-v-html -->
+          <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
+        </details>
 
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(msg.text)" />
@@ -472,32 +550,51 @@ onBeforeUnmount(() => {
             {{ r.emoji }}
           </span>
         </div>
-      </div>
-    </div>
 
-    <!-- Real-time Progress Cards (zero 3s throttle) -->
-    <div v-for="prog in store.activeProgressList" :key="prog.progressId" class="mf-progress-card">
-      <div class="mf-progress-left">
-        <span class="mf-spinner" />
-        <div>
-          <div class="mf-progress-title">
-            {{ prog.displayName }} ·
-            <span v-if="prog.cancelPhase === 'cancelling'" class="mf-cancel-badge cancelling">
-              正在取消…
-            </span>
-            <span v-else>{{ prog.text }}</span>
-          </div>
-          <div class="mf-progress-sub">实时进度 · 已运行 {{ formatElapsed(prog.startedAt) }}</div>
+        <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
+          {{ formatUsageSummary(msg.usage, msg.durationMs, msg.modelName) }}
         </div>
       </div>
-      <button
-        type="button"
-        class="mf-stop-btn"
-        :disabled="prog.cancelPhase === 'cancelling'"
-        @click="store.cancelActiveExecution()"
-      >
-        {{ prog.cancelPhase === "cancelling" ? "正在取消…" : "⏹ 中断" }}
-      </button>
+      </template>
+    </div>
+
+    <!-- Real-time Progress & Streaming Cards -->
+    <div v-for="prog in store.activeProgressList" :key="prog.progressId" class="mf-progress-card">
+      <div class="mf-progress-top">
+        <div class="mf-progress-left">
+          <span class="mf-spinner" />
+          <div>
+            <div class="mf-progress-title">
+              {{ prog.displayName }} ·
+              <span v-if="prog.cancelPhase === 'cancelling'" class="mf-cancel-badge cancelling">
+                正在取消…
+              </span>
+              <span v-else>{{ prog.text }}</span>
+            </div>
+            <div class="mf-progress-sub">实时进度 · 已运行 {{ formatElapsed(prog.startedAt) }}</div>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="mf-stop-btn"
+          :disabled="prog.cancelPhase === 'cancelling'"
+          @click="store.cancelActiveExecution()"
+        >
+          {{ prog.cancelPhase === "cancelling" ? "正在取消…" : "⏹ 中断" }}
+        </button>
+      </div>
+
+      <details v-if="prog.streamingReasoning" class="mf-reasoning-box" open>
+        <summary>💭 思考中（{{ prog.streamingReasoning.length }} 字）</summary>
+        <!-- eslint-disable-next-line vue/no-v-html -->
+        <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(prog.streamingReasoning)" />
+      </details>
+
+      <div v-if="prog.streamingText" class="mf-stream-preview">
+        <!-- eslint-disable-next-line vue/no-v-html -->
+        <div class="mf-markdown" v-html="renderMarkdown(prog.streamingText)" />
+        <span class="mf-stream-cursor">▍</span>
+      </div>
     </div>
 
     <!-- Explicit Cancelled State Banner -->

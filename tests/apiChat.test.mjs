@@ -3,13 +3,19 @@ import assert from "node:assert/strict";
 import {
   apiProfileError,
   apiTurns,
+  buildAttachmentTextBlock,
   directEngines,
   displayBotModeLabel,
   displayBotModelLabel,
   effectiveAuthMode,
+  formatDurationMs,
+  formatUsageSummary,
   isDirect,
   isDirectModelDefault,
+  isSupportedImageFile,
+  isSupportedTextFile,
   mentionsApi,
+  SYSTEM_PROMPT_PRESETS,
   validateBaseUrl,
   validateDirectModel,
 } from "../src/services/apiChat.ts";
@@ -45,8 +51,10 @@ test("only explicit handles trigger an API Bot", () => {
   }
 });
 
-test("scope history to the recipient and topic, preserving explicit quotes", () => {
+test("scope history to the recipient, divider, system prompt, project background, and images", () => {
   const messages = [
+    { chatId: "g", senderType: "user", text: "before divider", apiRecipients: ["a"] },
+    { chatId: "g", senderType: "system", kind: "context_divider", text: "reset" },
     { chatId: "g", senderType: "user", text: "ordinary" },
     { chatId: "dm", senderType: "user", text: "private", apiRecipients: ["a"] },
     { chatId: "g", senderType: "user", text: "first", apiRecipients: ["a", "b"] },
@@ -54,11 +62,20 @@ test("scope history to the recipient and topic, preserving explicit quotes", () 
     { chatId: "g", senderType: "bot", botId: "a", text: "answer" },
     { chatId: "g", senderType: "user", text: "next", apiRecipients: ["a"], replyTo: { excerpt: "quote" } },
   ];
-  assert.deepEqual(apiTurns(messages, "a", "g"), [
-    { role: "user", content: "first" },
-    { role: "assistant", content: "answer" },
-    { role: "user", content: "引用：\nquote\n\nnext" },
-  ]);
+  const img = { mime: "image/png", dataBase64: "T0s=", name: "shot.png" };
+  assert.deepEqual(
+    apiTurns(messages, "a", "g", {
+      systemPrompt: "请简短回答",
+      projectBackground: "Tauri + Vue 项目",
+      latestImages: [img],
+    }),
+    [
+      { role: "system", content: "请简短回答\n\n当前项目背景说明：\nTauri + Vue 项目" },
+      { role: "user", content: "first" },
+      { role: "assistant", content: "answer" },
+      { role: "user", content: "引用：\nquote\n\nnext", images: [img] },
+    ],
+  );
 });
 
 test("custom endpoints require a named variable in env mode and cannot reuse DeepSeek preset", () => {
@@ -98,4 +115,20 @@ test("stored secret mode validates secret state, Base URL, and distinguishes API
   ]) {
     assert.ok(validateBaseUrl(badUrl), `should reject ${badUrl}`);
   }
+});
+
+test("attachment filters, presets, and usage/duration formatting work cleanly", () => {
+  assert.ok(SYSTEM_PROMPT_PRESETS.length >= 4);
+  assert.equal(isSupportedImageFile("image/png"), true);
+  assert.equal(isSupportedImageFile("application/pdf"), false);
+  assert.equal(isSupportedTextFile("app.log", ""), true);
+  assert.equal(isSupportedTextFile("main.rs", ""), true);
+  assert.equal(isSupportedTextFile("archive.zip", "application/zip"), false);
+  assert.ok(buildAttachmentTextBlock("err`1.log", "boom").includes("err_1.log"));
+  assert.equal(formatDurationMs(350), "350ms");
+  assert.equal(formatDurationMs(2450), "2.5s");
+  assert.equal(
+    formatUsageSummary({ inputTokens: 100, outputTokens: 50, totalTokens: 150 }, 2450, "deepseek-chat"),
+    "deepseek-chat · 2.5s · 输入 100 / 输出 50 tokens",
+  );
 });

@@ -48,6 +48,13 @@ pub fn delete_secret(data_dir: &Path, secret_id: &str) -> Result<(), String> {
     platform::delete_secret(data_dir, secret_id)
 }
 
+pub fn load_local_bot_token(data_dir: &Path, secret_id: &str) -> Result<String, String> {
+    if !secret_id.starts_with("local_tok_") {
+        return Err("仅允许读取本地 agent-bot 令牌".into());
+    }
+    load_secret(data_dir, secret_id)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
@@ -394,6 +401,17 @@ mod tests {
         delete_secret(&dir, sid).unwrap();
         delete_secret(&dir, copy_id).unwrap();
         assert!(!has_secret(&dir, sid).unwrap());
+
+        // Namespace isolation: local_bot_token reader must reject external API secret IDs.
+        save_secret(&dir, "sec_external_1", "sk-external-secret").unwrap();
+        assert!(load_local_bot_token(&dir, "sec_external_1").is_err());
+        save_secret(&dir, "local_tok_bot_1", "desktop_token_abc").unwrap();
+        assert_eq!(
+            load_local_bot_token(&dir, "local_tok_bot_1").unwrap(),
+            "desktop_token_abc"
+        );
+        delete_secret(&dir, "sec_external_1").unwrap();
+        delete_secret(&dir, "local_tok_bot_1").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

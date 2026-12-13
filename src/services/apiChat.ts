@@ -1,8 +1,82 @@
-import type { ApiProfile, ChatMessage } from "@/types/workbench";
+import type {
+  ApiChatUsage,
+  ApiImageInput,
+  ApiProfile,
+  ChatMessage,
+  SystemPromptPreset,
+} from "@/types/workbench";
 
 export const directEngines = {
   codex: "Codex", antigravity: "Antigravity", grok: "Grok", opencode: "OpenCode",
 } as const;
+
+export const SYSTEM_PROMPT_PRESETS: SystemPromptPreset[] = [
+  { id: "none", label: "默认（无预设）", prompt: "" },
+  {
+    id: "reviewer",
+    label: "🔍 代码评审官",
+    prompt: "你是一位严格、务实的高级代码评审官。请先指出正确性、安全边界与性能隐患，再给出最小改动建议，避免空泛赞美。",
+  },
+  {
+    id: "architect",
+    label: "🏗 架构设计师",
+    prompt: "你是一位资深系统架构师。请从模块边界、状态一致性、失败恢复与长期演进成本角度分析问题，先给结论再分点阐述。",
+  },
+  {
+    id: "concise",
+    label: "⚡ 极简直答",
+    prompt: "请用最简洁的中文直接给出结论、关键步骤或可直接执行的代码片段，不要寒暄或重复问题。",
+  },
+  {
+    id: "translator",
+    label: "🌐 双语精译",
+    prompt: "请准确翻译输入文本（中英互译），保留技术术语、代码标识符和原有语气；如有歧义简短标注。",
+  },
+];
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+const SUPPORTED_TEXT_EXTENSIONS = new Set([
+  ".txt", ".md", ".markdown", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+  ".csv", ".tsv", ".xml", ".html", ".htm", ".css", ".scss", ".less", ".svg",
+  ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
+  ".rs", ".py", ".go", ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs",
+  ".rb", ".php", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".sql", ".graphql",
+]);
+
+export function isSupportedImageFile(mime?: string): boolean {
+  return SUPPORTED_IMAGE_MIMES.has((mime ?? "").trim().toLowerCase());
+}
+
+export function isSupportedTextFile(fileName: string, mime?: string): boolean {
+  const m = (mime ?? "").trim().toLowerCase();
+  if (
+    m.startsWith("text/") ||
+    m === "application/json" ||
+    m === "application/xml" ||
+    m === "application/javascript" ||
+    m === "application/typescript" ||
+    m === "application/x-yaml"
+  ) {
+    return true;
+  }
+  const lower = fileName.trim().toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot >= 0 && SUPPORTED_TEXT_EXTENSIONS.has(lower.slice(dot))) {
+    return true;
+  }
+  return lower === "dockerfile" || lower === "makefile" || lower.endsWith(".gitignore");
+}
+
+export function buildAttachmentTextBlock(name: string, content: string): string {
+  const cleanName = name.replace(/[\r\n`]/g, "_");
+  return `附件文件 \`${cleanName}\`：\n\`\`\`\n${content}\n\`\`\``;
+}
 
 export function isDirect(provider: string): provider is keyof typeof directEngines {
   return Object.hasOwn(directEngines, provider);
@@ -106,11 +180,60 @@ export function mentionsApi(text: string, handle: string): boolean {
     .some((match) => match[1].toLowerCase() === handle);
 }
 
-// Limit context to this Bot's own turns. Never forward unrelated group history.
-export function apiTurns(history: ChatMessage[], botId: string, chatId: string) {
-  const turns: { role: "assistant" | "user"; content: string }[] = [];
-  for (const msg of history) {
-    if (msg.chatId !== chatId) continue;
+export function formatDurationMs(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  if (ms < 1000) return `${ms}ms`;
+  const secs = ms / 1000;
+  return secs < 60 ? `${secs.toFixed(1)}s` : `${Math.floor(secs / 60)}m${Math.round(secs % 60)}s`;
+}
+
+export function formatUsageSummary(
+  usage?: ApiChatUsage,
+  durationMs?: number,
+  modelName?: string,
+): string {
+  const parts: string[] = [];
+  if (modelName?.trim()) parts.push(modelName.trim());
+  const dur = formatDurationMs(durationMs);
+  if (dur) parts.push(dur);
+  if (usage) {
+    if (usage.inputTokens != null && usage.outputTokens != null) {
+      parts.push(`输入 ${usage.inputTokens} / 输出 ${usage.outputTokens} tokens`);
+    } else if (usage.totalTokens != null) {
+      parts.push(`总计 ${usage.totalTokens} tokens`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+export interface ApiTurnPayload {
+  role: "system" | "assistant" | "user";
+  content: string;
+  images?: ApiImageInput[];
+}
+
+// Limit context to this Bot's own turns after the latest context divider.
+export function apiTurns(
+  history: ChatMessage[],
+  botId: string,
+  chatId: string,
+  opts?: {
+    systemPrompt?: string;
+    projectBackground?: string;
+    latestImages?: ApiImageInput[];
+  },
+): ApiTurnPayload[] {
+  const scoped = history.filter((msg) => msg.chatId === chatId);
+  let startIdx = 0;
+  for (let i = scoped.length - 1; i >= 0; i -= 1) {
+    if (scoped[i].kind === "context_divider") {
+      startIdx = i + 1;
+      break;
+    }
+  }
+
+  const turns: ApiTurnPayload[] = [];
+  for (const msg of scoped.slice(startIdx)) {
     if (msg.senderType === "user" && msg.apiRecipients?.includes(botId)) {
       const quote = msg.replyTo?.excerpt;
       turns.push({ role: "user", content: quote ? "引用：\n" + quote + "\n\n" + msg.text : msg.text });
@@ -118,7 +241,26 @@ export function apiTurns(history: ChatMessage[], botId: string, chatId: string) 
       turns.push({ role: "assistant", content: msg.text });
     }
   }
+
   const recent = turns.slice(-21);
   if (recent[0]?.role === "assistant") recent.shift();
+
+  if (opts?.latestImages && opts.latestImages.length > 0 && recent.length > 0) {
+    const last = recent[recent.length - 1];
+    if (last.role === "user") {
+      last.images = opts.latestImages;
+    }
+  }
+
+  const sysParts: string[] = [];
+  if (opts?.systemPrompt?.trim()) {
+    sysParts.push(opts.systemPrompt.trim());
+  }
+  if (opts?.projectBackground?.trim()) {
+    sysParts.push(`当前项目背景说明：\n${opts.projectBackground.trim()}`);
+  }
+  if (sysParts.length > 0 && recent.length > 0) {
+    recent.unshift({ role: "system", content: sysParts.join("\n\n") });
+  }
   return recent;
 }

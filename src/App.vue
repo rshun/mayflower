@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
 import Sidebar from "@/components/Sidebar.vue";
@@ -15,6 +15,7 @@ import ImportProjectsModal from "@/components/ImportProjectsModal.vue";
 import LightboxModal from "@/components/LightboxModal.vue";
 import AppUpdateModal from "@/components/AppUpdateModal.vue";
 import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue";
+import QuickSwitchModal from "@/components/QuickSwitchModal.vue";
 
 const store = useWorkbenchStore();
 
@@ -26,6 +27,7 @@ const groupModalOpen = ref(false);
 const projectModalOpen = ref(false);
 const editingProject = ref<ProjectItem | null>(null);
 const importModalOpen = ref(false);
+const quickSwitchOpen = ref(false);
 
 function openBotModal(bot?: BotConfig): void {
   editingBot.value = bot || null;
@@ -42,8 +44,20 @@ function openProjectModal(project?: ProjectItem): void {
   projectModalOpen.value = true;
 }
 
+function handleGlobalKeydown(ev: KeyboardEvent): void {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+    ev.preventDefault();
+    quickSwitchOpen.value = !quickSwitchOpen.value;
+  }
+}
+
 onMounted(() => {
   void store.bootstrap();
+  document.addEventListener("keydown", handleGlobalKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("keydown", handleGlobalKeydown);
 });
 </script>
 
@@ -62,6 +76,7 @@ onMounted(() => {
         @toggle-search="searchOpen = !searchOpen"
         @open-group-modal="groupModalOpen = true"
         @open-project-modal="openProjectModal"
+        @open-quick-switch="quickSwitchOpen = true"
       />
 
       <div class="mf-workspace-body">
@@ -100,6 +115,7 @@ onMounted(() => {
     <LightboxModal />
     <AppUpdateModal />
     <ExternalSendConfirmModal />
+    <QuickSwitchModal :open="quickSwitchOpen" @close="quickSwitchOpen = false" />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
   </div>
