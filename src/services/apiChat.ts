@@ -100,10 +100,83 @@ export function extractAtFileMentions(text: string, knownBotHandles: Iterable<st
   return out;
 }
 
+function createAttachmentBlockRegex(): RegExp {
+  return /附件文件 `([^`\n]+)`：\n(`{3,})\n([\s\S]*?)\n\2(?=\n|$)/g;
+}
+
+export type MessageTextSegment =
+  | { kind: "text"; content: string }
+  | {
+      kind: "attachment";
+      name: string;
+      content: string;
+      preview: string;
+      totalLines: number;
+      hiddenLines: number;
+      truncated: boolean;
+    };
+
+export function splitAttachmentTextBlocks(text: string, previewLineLimit = 6): MessageTextSegment[] {
+  if (!text) return [];
+  if (!text.includes("附件文件 `")) {
+    return [{ kind: "text", content: text }];
+  }
+
+  const limit = Math.max(1, previewLineLimit);
+  const blockRe = createAttachmentBlockRegex();
+  const segments: MessageTextSegment[] = [];
+  let cursor = 0;
+
+  for (const match of text.matchAll(blockRe)) {
+    const start = match.index ?? -1;
+    if (start < 0) continue;
+    if (start > cursor) {
+      const chunk = text.slice(cursor, start);
+      if (chunk.trim()) {
+        segments.push({ kind: "text", content: chunk });
+      }
+    }
+    const name = match[1].trim();
+    const content = match[3] ?? "";
+    const lines = content.split(/\r?\n/);
+    const totalLines = lines.length;
+    const truncated = totalLines > limit;
+    const hiddenLines = Math.max(0, totalLines - limit);
+    const preview = truncated ? lines.slice(0, limit).join("\n") : content;
+    segments.push({
+      kind: "attachment",
+      name,
+      content,
+      preview,
+      totalLines,
+      hiddenLines,
+      truncated,
+    });
+    cursor = start + match[0].length;
+  }
+
+  if (segments.length === 0) {
+    return [{ kind: "text", content: text }];
+  }
+  if (cursor < text.length) {
+    const tail = text.slice(cursor);
+    if (tail.trim()) {
+      segments.push({ kind: "text", content: tail });
+    }
+  }
+  return segments;
+}
+
+export function stripAttachmentTextBlocks(text: string): string {
+  if (!text || !text.includes("附件文件 `")) return text;
+  const stripped = text.replace(createAttachmentBlockRegex(), "").replace(/\n{3,}/g, "\n\n").trim();
+  return stripped || text;
+}
+
 export function dedupeAttachmentBlocksInTurns(turns: ApiTurnPayload[]): ApiTurnPayload[] {
   const seenFiles = new Set<string>();
   const cloned = turns.map((t) => ({ ...t }));
-  const blockRe = /附件文件 `([^`\n]+)`：\n(`{3,})\n([\s\S]*?)\n\2(?=\n|$)/g;
+  const blockRe = createAttachmentBlockRegex();
 
   for (let i = cloned.length - 1; i >= 0; i -= 1) {
     const turn = cloned[i];
@@ -278,7 +351,46 @@ export function computeAutoZoom(metrics: WindowZoomMetrics): number {
   return 1.1;
 }
 
-// Limit context to this Bot's own turns after the latest context divider.
+const MAX_QUOTED_MESSAGE_CHARS = 24_000;
+
+function resolveReplyQuote(
+  msg: ChatMessage,
+  msgById: Map<string, ChatMessage>,
+  includedIds: Set<string>,
+): string {
+  if (!msg.replyTo) return "";
+  if (msg.replyTo.messageId) {
+    const quoted = msgById.get(msg.replyTo.messageId);
+    if (quoted && !includedIds.has(quoted.id) && quoted.text) {
+      const body =
+        quoted.text.length > MAX_QUOTED_MESSAGE_CHARS
+          ? `${quoted.text.slice(0, MAX_QUOTED_MESSAGE_CHARS)}\n…（引用内容过长已截断）`
+          : quoted.text;
+      const sender = msg.replyTo.senderName || quoted.senderName || "消息";
+      return `引用 ${sender} 的消息：\n${body}`;
+    }
+  }
+  return msg.replyTo.excerpt ? `引用：\n${msg.replyTo.excerpt}` : "";
+}
+
+function mergeConsecutiveTurns(turns: ApiTurnPayload[]): ApiTurnPayload[] {
+  const merged: ApiTurnPayload[] = [];
+  for (const turn of turns) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === turn.role && (turn.role === "user" || turn.role === "assistant")) {
+      const sep = turn.role === "user" ? "\n\n---\n\n" : "\n\n";
+      prev.content = [prev.content, turn.content].filter(Boolean).join(sep);
+      if (turn.images && turn.images.length > 0) {
+        prev.images = prev.images ? [...prev.images, ...turn.images] : [...turn.images];
+      }
+    } else {
+      merged.push({ ...turn });
+    }
+  }
+  return merged;
+}
+
+// Build context turns after the latest context divider, optionally sharing group messages & peer Bot replies.
 export function apiTurns(
   history: ChatMessage[],
   botId: string,
@@ -287,9 +399,15 @@ export function apiTurns(
     systemPrompt?: string;
     projectBackground?: string;
     latestImages?: ApiImageInput[];
+    shareGroupContext?: boolean;
   },
 ): ApiTurnPayload[] {
   const scoped = history.filter((msg) => msg.chatId === chatId);
+  const msgById = new Map<string, ChatMessage>();
+  for (const m of scoped) {
+    if (m.id) msgById.set(m.id, m);
+  }
+
   let startIdx = 0;
   for (let i = scoped.length - 1; i >= 0; i -= 1) {
     if (scoped[i].kind === "context_divider") {
@@ -299,16 +417,49 @@ export function apiTurns(
   }
 
   const turns: ApiTurnPayload[] = [];
-  for (const msg of scoped.slice(startIdx)) {
-    if (msg.senderType === "user" && msg.apiRecipients?.includes(botId)) {
-      const quote = msg.replyTo?.excerpt;
-      turns.push({ role: "user", content: quote ? "引用：\n" + quote + "\n\n" + msg.text : msg.text });
-    } else if (msg.senderType === "bot" && msg.botId === botId) {
-      turns.push({ role: "assistant", content: msg.text });
+  const includedIds = new Set<string>();
+  const sliceAfterDivider = scoped.slice(startIdx);
+
+  if (opts?.shareGroupContext) {
+    const candidates = sliceAfterDivider
+      .filter((msg) => msg.kind !== "context_divider" && (msg.senderType === "user" || msg.senderType === "bot"))
+      .slice(-21);
+    for (const msg of candidates) {
+      if (msg.senderType === "bot" && msg.botId === botId) {
+        turns.push({ role: "assistant", content: msg.text });
+      } else if (msg.senderType === "bot") {
+        turns.push({
+          role: "user",
+          content: `[群聊记录 · ${msg.senderName || "其他 Bot"} 的回复]：\n${msg.text}`,
+        });
+      } else {
+        const quote = resolveReplyQuote(msg, msgById, includedIds);
+        const body = quote ? `${quote}\n\n${msg.text}` : msg.text;
+        const content = msg.apiRecipients?.includes(botId) ? body : `[群聊记录 · 用户发言]：\n${body}`;
+        turns.push({ role: "user", content });
+      }
+      if (msg.id) includedIds.add(msg.id);
+    }
+  } else {
+    const candidates = sliceAfterDivider
+      .filter(
+        (msg) =>
+          (msg.senderType === "user" && msg.apiRecipients?.includes(botId)) ||
+          (msg.senderType === "bot" && msg.botId === botId),
+      )
+      .slice(-21);
+    for (const msg of candidates) {
+      if (msg.senderType === "user") {
+        const quote = resolveReplyQuote(msg, msgById, includedIds);
+        turns.push({ role: "user", content: quote ? `${quote}\n\n${msg.text}` : msg.text });
+      } else {
+        turns.push({ role: "assistant", content: msg.text });
+      }
+      if (msg.id) includedIds.add(msg.id);
     }
   }
 
-  const recent = dedupeAttachmentBlocksInTurns(turns.slice(-21));
+  const recent = mergeConsecutiveTurns(dedupeAttachmentBlocksInTurns(turns));
   if (recent[0]?.role === "assistant") recent.shift();
 
   if (opts?.latestImages && opts.latestImages.length > 0 && recent.length > 0) {

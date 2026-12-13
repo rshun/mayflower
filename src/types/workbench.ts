@@ -326,6 +326,7 @@ export interface PersistedWorkbenchState {
   externalSendAckBotIds?: string[];
   chatSystemPrompts?: Record<string, string>;
   includeProjectBgByChat?: Record<string, boolean>;
+  shareGroupContextByChat?: Record<string, boolean>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

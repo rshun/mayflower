@@ -57,6 +57,8 @@ const projectBgEnabled = computed(() =>
   Boolean(store.activeChatId && store.includeProjectBgByChat[store.activeChatId]),
 );
 
+const groupContextShared = computed(() => store.isGroupContextShared(store.activeChatId));
+
 watch(
   () => store.activeChatId,
   () => {
@@ -432,6 +434,17 @@ onBeforeUnmount(() => {
           @click="store.toggleChatProjectBackground(store.activeChatId)"
         >
           {{ projectBgEnabled ? "📎 项目背景: 开" : "📎 项目背景: 关" }}
+        </button>
+
+        <button
+          v-if="!store.isPrivate"
+          type="button"
+          class="mf-header-btn"
+          :class="{ active: groupContextShared }"
+          title="开启后，群聊中被 @ 的 Bot 可自动看到本话题其他 Bot 的回复与已发送文档，无需重复引用；关闭则严格隔离各 Bot 历史"
+          @click="store.toggleChatGroupContext(store.activeChatId)"
+        >
+          {{ groupContextShared ? "🔗 共享群上下文: 开" : "🔒 共享群上下文: 关" }}
         </button>
       </template>
 

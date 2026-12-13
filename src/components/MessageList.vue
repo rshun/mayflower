@@ -2,7 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import { formatUsageSummary, isDirect } from "@/services/apiChat";
+import {
+  formatUsageSummary,
+  isDirect,
+  splitAttachmentTextBlocks,
+  stripAttachmentTextBlocks,
+} from "@/services/apiChat";
 import type { BotConfig, ChatMessage } from "@/types/workbench";
 import { copyCodeFromButton, renderMarkdown, renderStreamingMarkdown } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
@@ -21,6 +26,34 @@ const visibleStart = ref(0);
 const lastSelectedAnchorId = ref<string | null>(null);
 const batchConfirmKind = ref<"selected" | "all" | null>(null);
 const singleDeleteConfirmId = ref<string | null>(null);
+const expandedDocKeys = ref<Record<string, boolean>>({});
+const copiedDocKey = ref<string | null>(null);
+let copiedDocTimer: number | null = null;
+
+function isDocExpanded(key: string): boolean {
+  return Boolean(expandedDocKeys.value[key]);
+}
+
+function toggleDocExpanded(key: string): void {
+  expandedDocKeys.value = {
+    ...expandedDocKeys.value,
+    [key]: !expandedDocKeys.value[key],
+  };
+}
+
+async function copyDocContent(key: string, content: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(content);
+    copiedDocKey.value = key;
+    if (copiedDocTimer !== null) window.clearTimeout(copiedDocTimer);
+    copiedDocTimer = window.setTimeout(() => {
+      if (copiedDocKey.value === key) copiedDocKey.value = null;
+      copiedDocTimer = null;
+    }, 1500);
+  } catch {
+    store.showToast("复制文档内容失败");
+  }
+}
 
 const totalMessages = computed(() => store.activeMessages.length);
 const selectedSet = computed(() => new Set(store.selectedMessageIds));
@@ -186,6 +219,7 @@ watch(
     batchConfirmKind.value = null;
     singleDeleteConfirmId.value = null;
     lastSelectedAnchorId.value = null;
+    expandedDocKeys.value = {};
     stickToBottom.value = true;
     syncWindowToBottom();
     await nextTick();
@@ -257,6 +291,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (tickTimer !== null) window.clearInterval(tickTimer);
   if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
+  if (copiedDocTimer !== null) window.clearTimeout(copiedDocTimer);
   resizeObserver?.disconnect();
 });
 </script>
@@ -446,7 +481,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="mf-msg-action-btn"
                 title="回填到输入框修改重发"
-                @click.stop="store.prefillComposer(msg.text)"
+                @click.stop="store.prefillComposer(stripAttachmentTextBlocks(msg.text))"
               >
                 ✏️ 重发
               </button>
@@ -502,8 +537,47 @@ onBeforeUnmount(() => {
           <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
         </details>
 
-        <!-- eslint-disable-next-line vue/no-v-html -->
-        <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(msg.text)" />
+        <template v-if="msg.text">
+          <template v-for="(seg, segIdx) in splitAttachmentTextBlocks(msg.text)" :key="`${msg.id}_seg_${segIdx}`">
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div v-if="seg.kind === 'text'" class="mf-markdown" v-html="renderMarkdown(seg.content)" />
+            <div v-else class="mf-doc-preview-card" @click.stop>
+              <div class="mf-doc-preview-head">
+                <span class="mf-doc-preview-title" :title="seg.name">📄 {{ seg.name }}</span>
+                <div class="mf-doc-preview-actions">
+                  <span class="mf-doc-preview-meta">共 {{ seg.totalLines }} 行</span>
+                  <button
+                    type="button"
+                    class="mf-doc-preview-btn"
+                    @click.stop="copyDocContent(`${msg.id}:${segIdx}`, seg.content)"
+                  >
+                    {{ copiedDocKey === `${msg.id}:${segIdx}` ? "已复制" : "复制" }}
+                  </button>
+                  <button
+                    v-if="seg.truncated"
+                    type="button"
+                    class="mf-doc-preview-btn"
+                    @click.stop="toggleDocExpanded(`${msg.id}:${segIdx}`)"
+                  >
+                    {{ isDocExpanded(`${msg.id}:${segIdx}`) ? "收起" : `展开全文 (+${seg.hiddenLines} 行)` }}
+                  </button>
+                </div>
+              </div>
+              <pre
+                class="mf-doc-preview-body"
+                :class="{ expanded: isDocExpanded(`${msg.id}:${segIdx}`) }"
+              ><code>{{ isDocExpanded(`${msg.id}:${segIdx}`) ? seg.content : seg.preview }}</code></pre>
+              <button
+                v-if="seg.truncated && !isDocExpanded(`${msg.id}:${segIdx}`)"
+                type="button"
+                class="mf-doc-preview-more"
+                @click.stop="toggleDocExpanded(`${msg.id}:${segIdx}`)"
+              >
+                … 已折叠剩余 {{ seg.hiddenLines }} 行，点击展开全部
+              </button>
+            </div>
+          </template>
+        </template>
 
         <!-- Attachments / Images -->
         <div v-if="msg.attachments && msg.attachments.length > 0" class="mf-attachments">

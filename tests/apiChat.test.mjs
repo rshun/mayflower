@@ -19,6 +19,8 @@ import {
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
+  splitAttachmentTextBlocks,
+  stripAttachmentTextBlocks,
   SYSTEM_PROMPT_PRESETS,
   validateBaseUrl,
   validateDirectModel,
@@ -185,4 +187,145 @@ test("dynamic backtick fencing and cross-turn/same-turn document deduplication",
   ]);
   assert.equal((rawDeduped[0].content.match(/const x = 1;/g) || []).length, 1);
   assert.ok(rawDeduped[0].content.includes("重复文档 `docs/spec.md` 已去重"));
+});
+
+test("splitAttachmentTextBlocks collapses long embedded docs to preview lines and stripAttachmentTextBlocks cleans composer prefill", () => {
+  const tenLines = Array.from({ length: 10 }, (_, idx) => `line-${idx + 1}`).join("\n");
+  const docLong = buildAttachmentTextBlock("report.md", tenLines);
+  const docShort = buildAttachmentTextBlock("short.txt", "a\nb\nc");
+  const full = `请分析：\n\n${docLong}\n\n顺便看下：\n\n${docShort}`;
+
+  const segments = splitAttachmentTextBlocks(full, 6);
+  assert.equal(segments.length, 4);
+  assert.equal(segments[0].kind, "text");
+  assert.equal(segments[0].content.trim(), "请分析：");
+
+  assert.equal(segments[1].kind, "attachment");
+  if (segments[1].kind === "attachment") {
+    assert.equal(segments[1].name, "report.md");
+    assert.equal(segments[1].totalLines, 10);
+    assert.equal(segments[1].hiddenLines, 4);
+    assert.equal(segments[1].truncated, true);
+    assert.equal(segments[1].preview, "line-1\nline-2\nline-3\nline-4\nline-5\nline-6");
+    assert.equal(segments[1].content, tenLines);
+  }
+
+  assert.equal(segments[3].kind, "attachment");
+  if (segments[3].kind === "attachment") {
+    assert.equal(segments[3].name, "short.txt");
+    assert.equal(segments[3].truncated, false);
+    assert.equal(segments[3].hiddenLines, 0);
+  }
+
+  assert.equal(stripAttachmentTextBlocks(full), "请分析：\n\n顺便看下：");
+
+  const nestedFence = buildAttachmentTextBlock("docs/code.md", "head\n```ts\nconst a = 1;\n```\ntail\n6\n7\n8");
+  const nestedSegs = splitAttachmentTextBlocks(nestedFence, 3);
+  assert.equal(nestedSegs.length, 1);
+  assert.equal(nestedSegs[0].kind, "attachment");
+  if (nestedSegs[0].kind === "attachment") {
+    assert.equal(nestedSegs[0].truncated, true);
+    assert.equal(nestedSegs[0].totalLines, 8);
+    assert.equal(nestedSegs[0].hiddenLines, 5);
+  }
+});
+
+test("shareGroupContext shares docs and peer Bot replies without consecutive user turns, and resolves full reply quotes", () => {
+  const reportBlock = buildAttachmentTextBlock("美国站FBM选品方向报告_20261211.md", "FBM 报告全文：毛利率 35%，大件物流注意。");
+  const history = [
+    {
+      id: "m1",
+      chatId: "grp1",
+      senderType: "user",
+      text: `@opencode-cli @美国站FBM选品方向报告_20261211.md 请进行可行性分析\n\n${reportBlock}`,
+      apiRecipients: ["opencode"],
+    },
+    {
+      id: "m2",
+      chatId: "grp1",
+      senderType: "bot",
+      botId: "opencode",
+      senderName: "OpenCode",
+      text: "OpenCode 分析结果：优点是垂直类目清晰，缺点是退货率估算偏低。",
+    },
+    {
+      id: "m3",
+      chatId: "grp1",
+      senderType: "user",
+      text: "@deepseek 请阅读这个文档及OpenCode的回复，看看是否有问题？",
+      apiRecipients: ["deepseek"],
+    },
+  ];
+
+  // 1) Shared context ON without re-referencing doc: DeepSeek sees both doc & OpenCode reply, merged into 1 user turn
+  const sharedWithoutReref = apiTurns(history, "deepseek", "grp1", { shareGroupContext: true });
+  assert.equal(sharedWithoutReref.length, 1);
+  assert.equal(sharedWithoutReref[0].role, "user");
+  assert.ok(sharedWithoutReref[0].content.includes("FBM 报告全文：毛利率 35%"));
+  assert.ok(sharedWithoutReref[0].content.includes("[群聊记录 · OpenCode 的回复]"));
+  assert.ok(sharedWithoutReref[0].content.includes("缺点是退货率估算偏低"));
+  assert.ok(sharedWithoutReref[0].content.includes("@deepseek 请阅读这个文档及OpenCode的回复"));
+
+  // 2) Shared context ON with re-referencing doc: deduplicated to latest copy, OpenCode reply still included
+  const historyWithReref = [
+    ...history.slice(0, 2),
+    {
+      id: "m3b",
+      chatId: "grp1",
+      senderType: "user",
+      text: `@deepseek @美国站FBM选品方向报告_20261211.md 请对比分析\n\n${reportBlock}`,
+      apiRecipients: ["deepseek"],
+    },
+  ];
+  const sharedWithReref = apiTurns(historyWithReref, "deepseek", "grp1", { shareGroupContext: true });
+  assert.equal(sharedWithReref.length, 1);
+  assert.equal((sharedWithReref[0].content.match(/FBM 报告全文：毛利率 35%/g) || []).length, 1);
+  assert.ok(sharedWithReref[0].content.includes("重复文档 `美国站FBM选品方向报告_20261211.md` 已去重"));
+  assert.ok(sharedWithReref[0].content.includes("OpenCode 分析结果"));
+
+  // 3) Multi-turn with DeepSeek's own reply stays strictly alternating user / assistant / user
+  const multiTurn = [
+    ...history,
+    {
+      id: "m4",
+      chatId: "grp1",
+      senderType: "bot",
+      botId: "deepseek",
+      senderName: "DeepSeek",
+      text: "DeepSeek 初评：同意 OpenCode 对退货率的担忧。",
+    },
+    {
+      id: "m5",
+      chatId: "grp1",
+      senderType: "user",
+      text: "@deepseek 再补充物流建议",
+      apiRecipients: ["deepseek"],
+    },
+  ];
+  const alternating = apiTurns(multiTurn, "deepseek", "grp1", { shareGroupContext: true });
+  assert.deepEqual(
+    alternating.map((t) => t.role),
+    ["user", "assistant", "user"],
+  );
+
+  // 4) Isolated mode (shareGroupContext: false) with replyTo.messageId resolves full quoted OpenCode message
+  const isolatedHistory = [
+    ...history.slice(0, 2),
+    {
+      id: "m3_isolated",
+      chatId: "grp1",
+      senderType: "user",
+      text: "@deepseek 看看这段回复",
+      apiRecipients: ["deepseek"],
+      replyTo: {
+        messageId: "m2",
+        senderName: "OpenCode",
+        excerpt: "OpenCode 分析结果：优点是垂直类目...",
+      },
+    },
+  ];
+  const isolatedTurns = apiTurns(isolatedHistory, "deepseek", "grp1", { shareGroupContext: false });
+  assert.equal(isolatedTurns.length, 1);
+  assert.ok(isolatedTurns[0].content.includes("引用 OpenCode 的消息："));
+  assert.ok(isolatedTurns[0].content.includes("缺点是退货率估算偏低"));
 });

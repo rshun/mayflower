@@ -76,6 +76,7 @@ import {
   getProjectWriteLocks,
   getWindowZoomMetrics,
   isTauriRuntime,
+  listenWindowMetricsChanged,
   loadMessagesForChat,
   loadWorkbenchState,
   openAttachmentNative,
@@ -291,7 +292,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.4.2");
+  const appVersion = ref<string>("0.4.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -304,6 +305,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const pendingExternalSend = ref<PendingExternalSend | null>(null);
   const chatSystemPrompts = reactive<Record<string, string>>({});
   const includeProjectBgByChat = reactive<Record<string, boolean>>({});
+  const shareGroupContextByChat = reactive<Record<string, boolean>>({});
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
@@ -315,6 +317,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let lastDesktopNotifyAt = 0;
   let lastAppliedZoom = 1.0;
   let zoomResizeTimer: number | null = null;
+  let zoomSettleTimer: number | null = null;
+  let zoomSyncSeq = 0;
 
   function showToast(msg: string, durationMs = 3200): void {
     toastMessage.value = msg;
@@ -352,17 +356,61 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  async function syncUiZoom(): Promise<void> {
+  function resetViewportLayoutDrift(): void {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const clearDrift = () => {
+      window.scrollTo(0, 0);
+      document.documentElement.scrollLeft = 0;
+      document.documentElement.scrollTop = 0;
+      if (document.body) {
+        document.body.scrollLeft = 0;
+        document.body.scrollTop = 0;
+      }
+      for (const sel of [
+        ".mf-shell",
+        ".mf-main",
+        ".mf-chat-header",
+        ".mf-workspace-body",
+        ".mf-chat-column",
+      ]) {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        if (el) {
+          el.scrollLeft = 0;
+        }
+      }
+    };
+    clearDrift();
+    window.requestAnimationFrame(() => {
+      clearDrift();
+      void document.documentElement.offsetHeight;
+      window.requestAnimationFrame(clearDrift);
+    });
+  }
+
+  async function syncUiZoom(opts?: { settle?: boolean }): Promise<void> {
+    const seq = ++zoomSyncSeq;
     try {
       const target =
         uiZoomMode.value === "auto"
           ? computeAutoZoom(await getWindowZoomMetrics())
           : clampUiZoom(uiZoomScale.value);
+      if (seq !== zoomSyncSeq) return;
       effectiveUiZoom.value = target;
       if (Math.abs(target - lastAppliedZoom) > 0.005) {
         const applied = await setWebviewZoomNative(target);
+        if (seq !== zoomSyncSeq) return;
         lastAppliedZoom = applied;
         effectiveUiZoom.value = applied;
+      }
+      resetViewportLayoutDrift();
+      if (opts?.settle && uiZoomMode.value === "auto" && typeof window !== "undefined") {
+        if (zoomSettleTimer !== null) window.clearTimeout(zoomSettleTimer);
+        zoomSettleTimer = window.setTimeout(() => {
+          zoomSettleTimer = null;
+          if (uiZoomMode.value === "auto") {
+            void syncUiZoom();
+          }
+        }, 260);
       }
     } catch {
       // Ignore zoom failures in unsupported environments
@@ -525,6 +573,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       externalSendAckBotIds: externalSendAckBotIds.value,
       chatSystemPrompts: { ...chatSystemPrompts },
       includeProjectBgByChat: { ...includeProjectBgByChat },
+      shareGroupContextByChat: { ...shareGroupContextByChat },
       bots: snapshotBots,
       group: group.value,
       projects: projects.value,
@@ -583,17 +632,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (loaded.includeProjectBgByChat) {
       Object.assign(includeProjectBgByChat, loaded.includeProjectBgByChat);
     }
+    if (loaded.shareGroupContextByChat) {
+      Object.assign(shareGroupContextByChat, loaded.shareGroupContextByChat);
+    }
     applyThemeToDom();
     void syncUiZoom();
     if (typeof window !== "undefined") {
-      window.addEventListener("resize", () => {
+      const scheduleWindowMetricsSync = () => {
+        resetViewportLayoutDrift();
         if (uiZoomMode.value !== "auto") return;
         if (zoomResizeTimer !== null) window.clearTimeout(zoomResizeTimer);
         zoomResizeTimer = window.setTimeout(() => {
           zoomResizeTimer = null;
-          void syncUiZoom();
+          void syncUiZoom({ settle: true });
         }, 140);
-      });
+      };
+      window.addEventListener("resize", scheduleWindowMetricsSync);
+      void listenWindowMetricsChanged(scheduleWindowMetricsSync);
     }
 
     bots.value = loaded.bots;
@@ -675,7 +730,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
-    void getAppVersionNative("0.4.2").then((ver) => {
+    void getAppVersionNative("0.4.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1323,6 +1378,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         systemPrompt: chatPrompt || undefined,
         projectBackground: projectBackground || undefined,
         latestImages: opts?.latestImages,
+        shareGroupContext: isGroupContextShared(chatId),
       });
       let pendingDelta = "";
       let pendingReasoning = "";
@@ -2213,6 +2269,22 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast(includeProjectBgByChat[chatId] ? "📎 已开启：提问时自动带入项目背景" : "已关闭：不再自动带入项目背景");
   }
 
+  function isGroupContextShared(chatId: string): boolean {
+    return Boolean(chatId && !chatId.startsWith("dm:") && shareGroupContextByChat[chatId] !== false);
+  }
+
+  async function toggleChatGroupContext(chatId: string): Promise<void> {
+    if (!chatId || chatId.startsWith("dm:")) return;
+    const next = !isGroupContextShared(chatId);
+    shareGroupContextByChat[chatId] = next;
+    await saveState();
+    showToast(
+      next
+        ? "🔗 已开启：群聊中所有 @Bot 可共享本话题近期讨论与文档"
+        : "🔒 已关闭：各 Bot 仅接收自己被 @ 的对话与显式引用",
+    );
+  }
+
   async function toggleAutoCheckUpdates(): Promise<void> {
     autoCheckUpdates.value = !autoCheckUpdates.value;
     await saveState();
@@ -2833,6 +2905,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     autoCheckUpdates,
     chatSystemPrompts,
     includeProjectBgByChat,
+    shareGroupContextByChat,
     composerPrefillText,
     pendingExternalSend,
     pendingButtonKeys,
@@ -2865,6 +2938,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     insertContextDivider,
     setChatSystemPrompt,
     toggleChatProjectBackground,
+    isGroupContextShared,
+    toggleChatGroupContext,
     prefillComposer,
     regenerateBotMessage,
     clickInlineButton,
