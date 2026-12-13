@@ -1,10 +1,11 @@
 import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
-import { apiTurns, mentionsApi } from "@/services/apiChat";
-import { cancelApiChat, checkApiProfile, requestApiChat } from "@/utils/nativeBridge";
+import { apiTurns, isDirect, isDirectModelDefault, mentionsApi } from "@/services/apiChat";
+import { cancelApiChat, checkApiProfile, deleteApiSecret, requestApiChat } from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
   ActiveProgress,
+  ApiProfile,
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
   AttachmentMeta,
@@ -209,6 +210,21 @@ function createInitialState(): PersistedWorkbenchState {
   };
 }
 
+export interface PendingExternalSend {
+  chatId: string;
+  isGroup: boolean;
+  rawText: string;
+  stagedFiles: File[];
+  forceLockOverride: boolean;
+  bots: BotConfig[];
+  firstTimeBots: BotConfig[];
+  crossBotQuote?: {
+    senderName: string;
+    excerpt: string;
+  };
+  onConfirmed?: () => void;
+}
+
 export const useWorkbenchStore = defineStore("workbench", () => {
   const themeMode = ref<ThemeMode>("system");
   const colorPalette = ref<ColorPalette>("ocean");
@@ -245,13 +261,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.6");
+  const appVersion = ref<string>("0.3.7");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
+  const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
   const appUpdateModalOpen = ref<boolean>(false);
   const installingAppUpdate = ref<boolean>(false);
   const appUpdateProgress = ref<AppUpdateProgressPayload | null>(null);
   const appUpdateError = ref<string | null>(null);
+  const externalSendAckBotIds = ref<string[]>([]);
+  const pendingExternalSend = ref<PendingExternalSend | null>(null);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
@@ -397,6 +416,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       themeMode: themeMode.value,
       colorPalette: colorPalette.value,
       desktopNotifications: desktopNotifications.value,
+      externalSendAckBotIds: externalSendAckBotIds.value,
       bots: bots.value,
       group: group.value,
       projects: projects.value,
@@ -444,6 +464,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       colorPalette.value = "ocean";
     }
     desktopNotifications.value = loaded.desktopNotifications === true;
+    externalSendAckBotIds.value = Array.isArray(loaded.externalSendAckBotIds)
+      ? loaded.externalSendAckBotIds.filter((id): id is string => typeof id === "string")
+      : [];
     applyThemeToDom();
 
     bots.value = loaded.bots;
@@ -506,7 +529,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.6").then((ver) => {
+    void getAppVersionNative("0.3.7").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1132,20 +1155,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
   }
 
-  function stopApiTurn(botId: string, chatId: string): void {
+  function stopApiTurn(botId: string, chatId: string, silent = false): void {
     const key = `${botId}:${chatId}`;
     const requestId = apiPending.get(key);
     if (!requestId) return;
     apiPending.delete(key);
     delete progressByKey[key];
     cancelPhaseByChat[chatId] = "idle";
-    void cancelApiChat(requestId).catch(() => showToast("已停止接收回复，远端请求可能仍在运行"));
+    void cancelApiChat(requestId)
+      .then(() => {
+        if (!silent) {
+          showToast("已中断本地等待，远端服务可能仍在生成并产生费用", 4500);
+        }
+      })
+      .catch(() => {
+        if (!silent) {
+          showToast("已停止接收回复，远端请求可能仍在运行并产生费用", 4500);
+        }
+      });
   }
 
   async function sendChatMessage(
     rawText: string,
     stagedFiles: File[] = [],
     forceLockOverride = false,
+    opts?: { confirmedExternal?: boolean; onConfirmed?: () => void },
   ): Promise<boolean> {
     const target = activeTarget.value;
     if (!target) return false;
@@ -1170,6 +1204,35 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       if (stagedFiles.length || text.startsWith("/")) {
         showToast("直连和 API Bot 仅支持文字消息，不支持附件或本机 CLI 指令");
+        return false;
+      }
+    }
+    if (apiBots.length > 0 && !opts?.confirmedExternal) {
+      const acked = new Set(externalSendAckBotIds.value);
+      const firstTimeBots = apiBots.filter((b) => !acked.has(b.id));
+      let crossBotQuote: PendingExternalSend["crossBotQuote"];
+      if (!privateChat && replyQuote) {
+        const quotedMsg = (messagesByChat[target.chatId] || []).find((m) => m.id === replyQuote.messageId);
+        const targetIdSet = new Set(apiBots.map((b) => b.id));
+        if (quotedMsg?.senderType === "bot" && quotedMsg.botId && !targetIdSet.has(quotedMsg.botId)) {
+          crossBotQuote = {
+            senderName: replyQuote.senderName || quotedMsg.senderName,
+            excerpt: replyQuote.excerpt,
+          };
+        }
+      }
+      if (firstTimeBots.length > 0 || crossBotQuote) {
+        pendingExternalSend.value = {
+          chatId: target.chatId,
+          isGroup: !privateChat,
+          rawText,
+          stagedFiles,
+          forceLockOverride,
+          bots: apiBots,
+          firstTimeBots,
+          crossBotQuote,
+          onConfirmed: opts?.onConfirmed,
+        };
         return false;
       }
     }
@@ -1648,10 +1711,56 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  async function deleteBot(botId: string): Promise<void> {
-    for (const p of Object.values(progressByKey)) {
-      if (p.botId === botId) stopApiTurn(botId, p.chatId);
+  async function confirmPendingExternalSend(rememberBots: boolean): Promise<void> {
+    const pending = pendingExternalSend.value;
+    if (!pending) return;
+    pendingExternalSend.value = null;
+    if (rememberBots && pending.firstTimeBots.length > 0) {
+      const ackSet = new Set(externalSendAckBotIds.value);
+      for (const b of pending.firstTimeBots) ackSet.add(b.id);
+      externalSendAckBotIds.value = Array.from(ackSet);
+      await saveState();
     }
+    const ok = await sendChatMessage(
+      pending.rawText,
+      pending.stagedFiles,
+      pending.forceLockOverride,
+      { confirmedExternal: true },
+    );
+    if (ok) {
+      pending.onConfirmed?.();
+    }
+  }
+
+  function cancelPendingExternalSend(): void {
+    pendingExternalSend.value = null;
+  }
+
+  async function updateBotModel(botId: string, model: string, cachedModels?: string[]): Promise<void> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0 || !bots.value[idx].api) return;
+    const prev = bots.value[idx].api!;
+    const cleanModel = isDirect(prev.provider) && isDirectModelDefault(model) ? "" : model.trim();
+    if (!isDirect(prev.provider) && !cleanModel) return;
+    const nextApi: ApiProfile = {
+      ...prev,
+      model: cleanModel,
+      ...(cachedModels ? { cachedModels } : {}),
+    };
+    bots.value[idx] = { ...bots.value[idx], api: nextApi };
+    await saveState();
+    void checkApiBot(bots.value[idx]);
+  }
+
+  async function deleteBot(botId: string): Promise<void> {
+    const targetBot = bots.value.find((b) => b.id === botId);
+    for (const p of Object.values(progressByKey)) {
+      if (p.botId === botId) stopApiTurn(botId, p.chatId, true);
+    }
+    if (targetBot?.api?.secretId) {
+      void deleteApiSecret(targetBot.api.secretId).catch(() => {});
+    }
+    externalSendAckBotIds.value = externalSendAckBotIds.value.filter((id) => id !== botId);
     const conn = connections.get(botId);
     if (conn) {
       conn.disconnect(true);
@@ -2048,13 +2157,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         ? appUpdateInfo.value.latest_version
         : null;
       appUpdateInfo.value = info;
+      appUpdateLastStatus.value = info.update_available ? "available" : "latest";
 
       if (info.update_available) {
         if (!silent) {
           appUpdateModalOpen.value = true;
         } else if (previouslyNotifiedVer !== info.latest_version) {
           showToast(
-            `✨ 发现新版本 Mayflower v${info.latest_version}，点击左上角「⬆ 有更新」即可自动升级`,
+            `✨ 发现新版本 Mayflower v${info.latest_version}，点击左下角「检查更新」即可自动升级`,
             4800,
           );
         }
@@ -2063,6 +2173,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       return info;
     } catch (err) {
+      appUpdateLastStatus.value = "error";
+      if (!silent) {
       if (!silent) {
         showToast(err instanceof Error ? `检查更新失败：${err.message}` : "检查更新失败");
       }
@@ -2164,11 +2276,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     selectedMessageIds,
     appVersion,
     appUpdateInfo,
+    appUpdateLastStatus,
     checkingAppUpdate,
     appUpdateModalOpen,
     installingAppUpdate,
     appUpdateProgress,
     appUpdateError,
+    pendingExternalSend,
     pendingButtonKeys,
     bootstrap,
     setThemeMode,
@@ -2190,10 +2304,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     clearActiveChatMessages,
     resetActiveDmSession,
     sendChatMessage,
+    confirmPendingExternalSend,
+    cancelPendingExternalSend,
     clickInlineButton,
     cancelActiveExecution,
     syncRequirementContext,
     saveBot,
+    updateBotModel,
     deleteBot,
     syncDiscoveredLocalBots,
     startManagedBot,

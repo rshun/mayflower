@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { displayBotModeLabel } from "@/services/apiChat";
 import { useWorkbenchStore } from "@/stores/workbench";
 
 const props = defineProps<{ open: boolean }>();
@@ -56,7 +57,7 @@ async function handleSave(): Promise<void> {
                 @change="toggleBot(bot.id)"
               />
               <span><BotAvatar :bot-id="bot.id" /> {{ bot.name }}</span>
-              <span v-if="bot.api" class="mf-muted">{{ bot.api.keyEnv ? "API" : "直连" }} · @{{ bot.api.handle }}</span>
+              <span v-if="bot.api" class="mf-muted">{{ displayBotModeLabel(bot.api) }} · @{{ bot.api.handle }}</span>
               <span v-else class="mf-muted">
                 (:{{ bot.port }} · {{ store.botRuntime[bot.id]?.status === "online" ? "在线" : "离线" }})
               </span>

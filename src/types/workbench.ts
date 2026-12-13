@@ -11,6 +11,10 @@ export interface ApiProfile {
   keyEnv: string;
   model: string;
   handle: string;
+  authMode?: "stored" | "env";
+  secretId?: string;
+  baseUrl?: string;
+  cachedModels?: string[];
 }
 
 export interface BotConfig {
@@ -253,6 +257,7 @@ export interface PersistedWorkbenchState {
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
   desktopNotifications?: boolean;
+  externalSendAckBotIds?: string[];
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

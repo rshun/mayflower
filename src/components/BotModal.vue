@@ -2,9 +2,22 @@
 import { computed, ref, watch } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ApiProfile, BotConfig } from "@/types/workbench";
-import { apiProfileError, directEngines, isDirect } from "@/services/apiChat";
-import { checkApiProfile } from "@/utils/nativeBridge";
+import {
+  apiProfileError,
+  directEngines,
+  effectiveAuthMode,
+  isDirect,
+  isDirectModelDefault,
+} from "@/services/apiChat";
+import {
+  checkApiProfile,
+  deleteApiSecret,
+  hasApiSecret,
+  listApiModels,
+  saveApiSecret,
+} from "@/utils/nativeBridge";
 import { probeBotMeta } from "@/services/botClient";
+import { createId } from "@/utils/id";
 
 const props = defineProps<{ open: boolean; editingBot?: BotConfig | null }>();
 const emit = defineEmits<{
@@ -22,53 +35,125 @@ const token = ref("");
 const enabled = ref(true);
 const testResult = ref<string | null>(null);
 const testing = ref(false);
+const fetchingModels = ref(false);
+
 const mode = ref<"local" | ApiProfile["provider"]>("local");
 const direct = computed(() => isDirect(mode.value));
+const authMode = ref<"stored" | "env">("stored");
+const secretId = ref("");
+const secretInput = ref("");
+const hasSavedSecret = ref(false);
+const tempSecretWritten = ref(false);
+const baseUrl = ref("");
+const initialBaseUrl = ref("");
+const urlChangeConfirmed = ref(false);
 const keyEnv = ref("");
 const model = ref("");
 const handle = ref("");
-const profile = computed<ApiProfile | undefined>(() => mode.value === "local" ? undefined : {
-  provider: mode.value,
-  keyEnv: keyEnv.value.trim(),
-  model: model.value.trim(),
-  handle: handle.value.trim().toLowerCase(),
+const candidateModels = ref<string[]>([]);
+
+const baseUrlChangedWithSavedSecret = computed(
+  () =>
+    !!props.editingBot &&
+    mode.value === "compatible" &&
+    authMode.value === "stored" &&
+    hasSavedSecret.value &&
+    baseUrl.value.trim() !== initialBaseUrl.value,
+);
+
+const profile = computed<ApiProfile | undefined>(() => {
+  if (mode.value === "local") return undefined;
+  if (isDirect(mode.value)) {
+    return {
+      provider: mode.value,
+      keyEnv: "",
+      model: isDirectModelDefault(model.value) ? "" : model.value.trim(),
+      handle: handle.value.trim().toLowerCase(),
+      cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
+    };
+  }
+  return {
+    provider: mode.value,
+    authMode: authMode.value,
+    secretId: authMode.value === "stored" ? secretId.value : undefined,
+    keyEnv: authMode.value === "env" ? keyEnv.value.trim() : "",
+    baseUrl: mode.value === "compatible" && baseUrl.value.trim() ? baseUrl.value.trim() : undefined,
+    model: model.value.trim(),
+    handle: handle.value.trim().toLowerCase(),
+    cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
+  };
 });
 
 function applyPreset(): void {
   testResult.value = null;
+  candidateModels.value = [];
+  secretInput.value = "";
+  urlChangeConfirmed.value = false;
   if (isDirect(mode.value)) {
     name.value = directEngines[mode.value];
     avatar.value = "🤖";
-    model.value = "CLI 默认模型";
+    model.value = "";
     keyEnv.value = "";
+    baseUrl.value = "";
     handle.value = mode.value + "-cli";
     return;
   }
   const deepseek = mode.value === "deepseek";
   name.value = deepseek ? "DeepSeek" : "";
   avatar.value = deepseek ? "🐋" : "🤖";
-  model.value = deepseek ? "deepseek-flash" : "";
+  model.value = deepseek ? "deepseek-chat" : "";
+  authMode.value = "stored";
   keyEnv.value = deepseek ? "DEEPSEEK_API_KEY" : "MY_AI_API_KEY";
+  baseUrl.value = "";
   handle.value = deepseek ? "deepseek" : "";
 }
 
-function validateApi(api: ApiProfile): string {
-  const error = apiProfileError(api);
+function validateApi(api: ApiProfile, allowEmptyModel = false): string {
+  const toCheck = allowEmptyModel && !direct.value && !api.model.trim()
+    ? { ...api, model: "__fetch_models__" }
+    : api;
+  const error = apiProfileError(toCheck, {
+    hasSavedSecret: hasSavedSecret.value,
+    pendingSecret: secretInput.value,
+  });
   if (error) return error;
-  const duplicate = store.bots.some((b) => b.id !== props.editingBot?.id &&
-    (b.api?.handle || store.botRuntime[b.id]?.botHandle || b.name).toLowerCase() === api.handle);
+  const duplicate = store.bots.some(
+    (b) =>
+      b.id !== props.editingBot?.id &&
+      (b.api?.handle || store.botRuntime[b.id]?.botHandle || b.name).toLowerCase() === api.handle,
+  );
   return duplicate ? "点名标识已被其他 Bot 使用" : "";
 }
 
 watch(
-  () => [props.open, props.editingBot],
-  () => {
+  () => [props.open, props.editingBot] as const,
+  ([isOpen]) => {
+    if (!isOpen) {
+      if (tempSecretWritten.value && secretId.value) {
+        void deleteApiSecret(secretId.value).catch(() => {});
+      }
+      tempSecretWritten.value = false;
+      secretInput.value = "";
+      return;
+    }
     testResult.value = null;
+    secretInput.value = "";
+    tempSecretWritten.value = false;
+    urlChangeConfirmed.value = false;
+    hasSavedSecret.value = false;
+
     const api = props.editingBot?.api;
     mode.value = api?.provider ?? "local";
-    keyEnv.value = api?.keyEnv ?? "";
-    model.value = api?.model ?? "";
+    authMode.value = api ? effectiveAuthMode(api) : "stored";
+    secretId.value = api?.secretId || createId("sec");
+    baseUrl.value = api?.baseUrl ?? "";
+    initialBaseUrl.value = baseUrl.value.trim();
+    keyEnv.value = api?.keyEnv ?? (mode.value === "deepseek" ? "DEEPSEEK_API_KEY" : "");
+    model.value =
+      api && isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : (api?.model ?? "");
     handle.value = api?.handle ?? "";
+    candidateModels.value = api?.cachedModels ? [...api.cachedModels] : [];
+
     if (props.editingBot) {
       name.value = props.editingBot.name;
       avatar.value = props.editingBot.avatar;
@@ -76,6 +161,15 @@ watch(
       port.value = props.editingBot.port;
       token.value = props.editingBot.token;
       enabled.value = props.editingBot.enabled;
+      if (api && !isDirect(api.provider) && effectiveAuthMode(api) === "stored" && api.secretId) {
+        void hasApiSecret(api.secretId)
+          .then((exists) => {
+            hasSavedSecret.value = exists;
+          })
+          .catch(() => {
+            hasSavedSecret.value = false;
+          });
+      }
     } else {
       name.value = "";
       avatar.value = "🤖";
@@ -88,15 +182,81 @@ watch(
   { immediate: true },
 );
 
+async function persistPendingSecretIfAny(): Promise<void> {
+  if (direct.value || authMode.value !== "stored") return;
+  const raw = secretInput.value.trim();
+  if (!raw) return;
+  await saveApiSecret(secretId.value, raw);
+  hasSavedSecret.value = true;
+  if (!props.editingBot) {
+    tempSecretWritten.value = true;
+  }
+  secretInput.value = "";
+}
+
+async function handleClearSecret(): Promise<void> {
+  if (!secretId.value) return;
+  try {
+    await deleteApiSecret(secretId.value);
+    hasSavedSecret.value = false;
+    secretInput.value = "";
+    tempSecretWritten.value = false;
+    urlChangeConfirmed.value = false;
+    testResult.value = "已清除本机保存的 API 密钥";
+  } catch (err) {
+    testResult.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleFetchModels(): Promise<void> {
+  if (!profile.value) return;
+  if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
+    testResult.value = "接口地址已变更，请先勾选下方安全确认框再拉取模型";
+    return;
+  }
+  const error = validateApi(profile.value, true);
+  if (error) {
+    testResult.value = error;
+    return;
+  }
+  fetchingModels.value = true;
+  testResult.value = null;
+  try {
+    await persistPendingSecretIfAny();
+    const models = await listApiModels(profile.value);
+    candidateModels.value = models;
+    if (models.length === 0) {
+      testResult.value = direct.value
+        ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
+        : "接口未返回可用模型，请手动输入模型 ID";
+    } else {
+      if (!direct.value && !model.value.trim()) {
+        model.value = models[0];
+      }
+      testResult.value = `✅ 已拉取 ${models.length} 个可用模型`;
+    }
+  } catch (err) {
+    testResult.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    fetchingModels.value = false;
+  }
+}
+
 async function testConnection(): Promise<void> {
   testing.value = true;
   testResult.value = null;
   try {
     if (profile.value) {
+      if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
+        throw new Error("接口地址已变更，请先勾选下方安全确认框");
+      }
       const error = validateApi(profile.value);
       if (error) throw new Error(error);
+      await persistPendingSecretIfAny();
       await checkApiProfile(profile.value);
-      testResult.value = direct.value ? "已找到本机 CLI。首次发送时验证登录和模型权限。" : "环境变量和地址格式有效。未联网，首次发送时验证密钥和模型。";
+      testResult.value = direct.value
+        ? "已找到本机 CLI。首次发送时验证登录和模型权限。"
+        : "密钥、地址与模型配置格式有效。未发送对话，首次发送时验证远端权限。";
       return;
     }
     const { meta, latencyMs } = await probeBotMeta({
@@ -118,8 +278,22 @@ async function handleSubmit(): Promise<void> {
     return;
   }
   if (profile.value) {
-    testResult.value = validateApi(profile.value);
-    if (testResult.value) return;
+    if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
+      testResult.value = "接口地址已变更，请先勾选下方安全确认框以防止密钥误发";
+      return;
+    }
+    const err = validateApi(profile.value);
+    if (err) {
+      testResult.value = err;
+      return;
+    }
+    try {
+      await persistPendingSecretIfAny();
+    } catch (saveErr) {
+      testResult.value = saveErr instanceof Error ? saveErr.message : String(saveErr);
+      return;
+    }
+    tempSecretWritten.value = false;
   }
   await store.saveBot({
     id: props.editingBot?.id,
@@ -161,9 +335,10 @@ async function handleDelete(): Promise<void> {
             <option value="deepseek">API · DeepSeek 官方预设</option>
           </select>
         </div>
+
         <div class="mf-field">
           <label>Bot 名称</label>
-          <input v-model="name" type="text" class="mf-input" placeholder="例如 Codex / Antigravity" />
+          <input v-model="name" type="text" class="mf-input" placeholder="例如 Codex / Antigravity / DeepSeek" />
         </div>
 
         <div class="mf-field-grid">
@@ -185,31 +360,164 @@ async function handleDelete(): Promise<void> {
           </div>
         </div>
 
-        <div v-if="direct" class="mf-ops-hint-box">
-          请先在本机官方 CLI 登录并设置默认模型。私聊直接发送，群聊仅在 @点名时发送。
-          CLI 使用独立工作目录，接收文字、引用及本话题近期对话，可能联网、保存记录或产生费用。工具权限也受本机 CLI 设置影响。
-          请仅使用本人获授权的账号、模型和扩展，遵守对应服务商条款。
-        </div>
-        <template v-else-if="profile">
+        <!-- Direct CLI Mode -->
+        <template v-if="direct">
           <div class="mf-field">
-            <label>模型 ID</label>
-            <input v-model="model" class="mf-input" placeholder="填写服务商提供的模型 ID" />
+            <label>指定模型（留空使用 CLI 默认模型）</label>
+            <div class="mf-inline-row">
+              <input
+                v-model="model"
+                class="mf-input"
+                autocomplete="off"
+                placeholder="留空则沿用本机 CLI 默认模型"
+              />
+              <button
+                v-if="mode !== 'codex'"
+                type="button"
+                class="mf-mini-btn"
+                :disabled="fetchingModels"
+                @click="handleFetchModels"
+              >
+                {{ fetchingModels ? "拉取中…" : "拉取模型" }}
+              </button>
+            </div>
+            <select
+              v-if="candidateModels.length > 0"
+              :value="model"
+              class="mf-input mf-model-select"
+              @change="model = ($event.target as HTMLSelectElement).value"
+            >
+              <option value="">使用 CLI 默认模型</option>
+              <option v-for="m in candidateModels" :key="m" :value="m">{{ m }}</option>
+            </select>
           </div>
-          <div class="mf-field">
-            <label>密钥环境变量名（不要输入密钥）</label>
-            <input v-model="keyEnv" class="mf-input" :disabled="mode === 'deepseek' || !!editingBot"
-              autocomplete="off" placeholder="MY_AI_API_KEY" />
-          </div>
+
           <div class="mf-ops-hint-box">
-            <template v-if="mode === 'compatible'">
-              用本机环境变量 <code>{{ keyEnv.trim().replace(/_API_KEY$/, "") }}_BASE_URL</code>
-              指定接口根地址，例如 https://api.example.com/v1。自动补全 /chat/completions。
-            </template>
-            <template v-else>使用 https://api.deepseek.com 官方接口。</template>
-            设置环境变量后重新启动 Mayflower。私聊直接发送，群聊仅在 @点名时发送。
-            服务商会收到文字、引用和本话题中与该 Bot 的近期对话，可能产生费用。不会发送附件或自动读取项目文件。
+            请先在本机官方 CLI 登录。私聊直接发送，群聊仅在 @点名时发送。
+            Mayflower 以只读 / Plan 边界在独立工作目录调用 CLI，<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限）。
+            发送内容含文字、引用及本话题近期对话，可能联网、保存记录或消耗额度；请仅使用本人获授权的账号、模型和扩展，并遵守对应服务商条款。
           </div>
         </template>
+
+        <!-- HTTP API Mode -->
+        <template v-else-if="profile">
+          <div v-if="mode === 'compatible'" class="mf-field">
+            <label>接口根地址 (Base URL)</label>
+            <input
+              v-model="baseUrl"
+              type="url"
+              class="mf-input"
+              autocomplete="off"
+              placeholder="https://api.example.com/v1（本机测试可用 http://127.0.0.1:PORT/v1）"
+            />
+          </div>
+
+          <div v-if="baseUrlChangedWithSavedSecret" class="mf-danger-confirm-box">
+            <label class="mf-checkbox-line">
+              <input v-model="urlChangeConfirmed" type="checkbox" />
+              <span>接口地址已变更，我确认将已保存的 API 密钥发送至新地址</span>
+            </label>
+          </div>
+
+          <div class="mf-field">
+            <label>密钥提供方式</label>
+            <div class="mf-segmented-row">
+              <button
+                type="button"
+                class="mf-seg-btn"
+                :class="{ active: authMode === 'stored' }"
+                @click="authMode = 'stored'"
+              >
+                🔐 本机加密保存（推荐）
+              </button>
+              <button
+                type="button"
+                class="mf-seg-btn"
+                :class="{ active: authMode === 'env' }"
+                @click="authMode = 'env'"
+              >
+                ⚙ 环境变量
+              </button>
+            </div>
+          </div>
+
+          <div v-if="authMode === 'stored'" class="mf-field">
+            <div class="mf-label-row">
+              <label>API 密钥</label>
+              <span v-if="hasSavedSecret" class="mf-secret-badge">✓ 已加密保存（不回显明文）</span>
+            </div>
+            <div class="mf-inline-row">
+              <input
+                v-model="secretInput"
+                type="password"
+                class="mf-input"
+                autocomplete="new-password"
+                :placeholder="hasSavedSecret ? '已保存（如需覆盖请重新输入）' : '输入 API Key，将通过系统加密保存'"
+              />
+              <button
+                v-if="hasSavedSecret"
+                type="button"
+                class="mf-mini-btn danger"
+                @click="handleClearSecret"
+              >
+                清除密钥
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="mf-field">
+            <label>密钥环境变量名（不要输入明文密钥）</label>
+            <input
+              v-model="keyEnv"
+              class="mf-input"
+              :disabled="mode === 'deepseek'"
+              autocomplete="off"
+              placeholder="MY_AI_API_KEY"
+            />
+          </div>
+
+          <div class="mf-field">
+            <label>模型 ID</label>
+            <div class="mf-inline-row">
+              <input
+                v-model="model"
+                class="mf-input"
+                autocomplete="off"
+                placeholder="填写服务商模型 ID，或点击右侧拉取"
+              />
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :disabled="fetchingModels"
+                @click="handleFetchModels"
+              >
+                {{ fetchingModels ? "拉取中…" : "拉取模型" }}
+              </button>
+            </div>
+            <select
+              v-if="candidateModels.length > 0"
+              :value="model"
+              class="mf-input mf-model-select"
+              @change="model = ($event.target as HTMLSelectElement).value"
+            >
+              <option value="" disabled>选择已拉取的候选模型…</option>
+              <option v-for="m in candidateModels" :key="m" :value="m">{{ m }}</option>
+            </select>
+          </div>
+
+          <div class="mf-ops-hint-box">
+            <template v-if="mode === 'compatible'">
+              自动向 Base URL 补全 <code>/chat/completions</code> 与 <code>/models</code>。
+              <template v-if="authMode === 'env' && !baseUrl.trim()">
+                未填 Base URL 时将读取环境变量 <code>{{ keyEnv.trim().replace(/_API_KEY$/, "") }}_BASE_URL</code>。
+              </template>
+            </template>
+            <template v-else>使用 <code>https://api.deepseek.com</code> 官方接口。</template>
+            密钥仅在本机通过系统凭据能力（Windows DPAPI / macOS Keychain）加密保存或由环境变量读取，不会明文写入配置或日志。
+            私聊直接发送，群聊仅在 @点名时发送；服务商会收到文字、引用和本话题与该 Bot 的近期对话，可能产生费用。不会发送附件或读取本机文件。
+          </div>
+        </template>
+
         <div v-else class="mf-field">
           <label>桌面通道认证 Token (DESKTOP_TOKEN)</label>
           <input

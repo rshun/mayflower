@@ -3,6 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ColorPalette, ProjectItem, ThemeMode } from "@/types/workbench";
+import {
+  displayBotModeLabel,
+  displayBotModelLabel,
+  isDirect,
+  isDirectModelDefault,
+  validateDirectModel,
+} from "@/services/apiChat";
+import { listApiModels } from "@/utils/nativeBridge";
 import { THEME_PALETTES } from "@/utils/icons";
 
 const emit = defineEmits<{
@@ -14,10 +22,19 @@ const emit = defineEmits<{
 const store = useWorkbenchStore();
 const paletteOpen = ref(false);
 const paletteWrapRef = ref<HTMLElement | null>(null);
+const modelPickerOpen = ref(false);
+const modelPickerWrapRef = ref<HTMLElement | null>(null);
+const customModelInput = ref("");
+const refreshingModels = ref(false);
+const modelPickerError = ref<string | null>(null);
 
 const activePaletteMeta = computed(
   () => THEME_PALETTES.find((p) => p.id === store.colorPalette) || THEME_PALETTES[0],
 );
+
+const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
+
+const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 
 async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
@@ -30,11 +47,68 @@ async function selectPalette(id: ColorPalette): Promise<void> {
   await store.setColorPalette(id);
 }
 
+function toggleModelPicker(): void {
+  modelPickerOpen.value = !modelPickerOpen.value;
+  modelPickerError.value = null;
+  if (modelPickerOpen.value && activeApiBot.value?.api) {
+    const api = activeApiBot.value.api;
+    customModelInput.value = isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : api.model;
+  }
+}
+
+async function applyModelChoice(nextModel: string): Promise<void> {
+  const bot = activeApiBot.value;
+  if (!bot?.api) return;
+  if (isDirect(bot.api.provider)) {
+    const err = validateDirectModel(nextModel);
+    if (err) {
+      modelPickerError.value = err;
+      return;
+    }
+  } else if (!nextModel.trim()) {
+    modelPickerError.value = "请输入模型 ID";
+    return;
+  }
+  await store.updateBotModel(bot.id, nextModel);
+  modelPickerOpen.value = false;
+  modelPickerError.value = null;
+  store.showToast(
+    `已切换 ${bot.name} 模型为：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+  );
+}
+
+async function refreshActiveBotModels(): Promise<void> {
+  const bot = activeApiBot.value;
+  if (!bot?.api || refreshingModels.value) return;
+  refreshingModels.value = true;
+  modelPickerError.value = null;
+  try {
+    const models = await listApiModels(bot.api);
+    await store.updateBotModel(bot.id, bot.api.model, models);
+    if (models.length === 0) {
+      modelPickerError.value = isDirect(bot.api.provider)
+        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+        : "接口未返回可用模型列表，请手动输入模型 ID";
+    }
+  } catch (err) {
+    modelPickerError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    refreshingModels.value = false;
+  }
+}
+
 function handleOutsideClick(ev: MouseEvent): void {
-  if (!paletteOpen.value) return;
-  const el = paletteWrapRef.value;
-  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
-    paletteOpen.value = false;
+  if (paletteOpen.value) {
+    const el = paletteWrapRef.value;
+    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+      paletteOpen.value = false;
+    }
+  }
+  if (modelPickerOpen.value) {
+    const el = modelPickerWrapRef.value;
+    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+      modelPickerOpen.value = false;
+    }
   }
 }
 
@@ -55,10 +129,72 @@ onBeforeUnmount(() => {
           <span class="mf-crumb-muted">私聊</span>
           <span class="mf-crumb-sep">/</span>
           <span class="mf-crumb-main"><BotAvatar :bot-id="store.activeBot.id" /> {{ store.activeBot.name }}</span>
-          <span v-if="store.activeBot.api" class="mf-pill-subtle">{{ store.activeBot.api.keyEnv ? "API" : "直连" }} · {{ store.activeBot.api.model }}</span>
+          <div v-if="store.activeBot.api" ref="modelPickerWrapRef" class="mf-model-picker-wrap">
+            <button
+              type="button"
+              class="mf-pill-subtle clickable"
+              title="点击切换当前 Bot 使用的模型"
+              @click="toggleModelPicker"
+            >
+              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} ▾
+            </button>
+            <div v-if="modelPickerOpen" class="mf-model-popover">
+              <div class="mf-model-popover-head">
+                <span>切换模型</span>
+                <button
+                  v-if="store.activeBot.api.provider !== 'codex'"
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="refreshingModels"
+                  @click="refreshActiveBotModels"
+                >
+                  {{ refreshingModels ? "刷新中…" : "↻ 刷新列表" }}
+                </button>
+              </div>
+              <div class="mf-model-popover-custom">
+                <input
+                  v-model="customModelInput"
+                  class="mf-input"
+                  :placeholder="isDirect(store.activeBot.api.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                  @keydown.enter.prevent="applyModelChoice(customModelInput)"
+                />
+                <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
+                  应用
+                </button>
+              </div>
+              <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
+              <div class="mf-model-popover-list">
+                <button
+                  v-if="isDirect(store.activeBot.api.provider)"
+                  type="button"
+                  class="mf-model-option"
+                  :class="{ active: isDirectModelDefault(store.activeBot.api.model) }"
+                  @click="applyModelChoice('')"
+                >
+                  CLI 默认模型
+                </button>
+                <button
+                  v-for="m in activeBotModels"
+                  :key="m"
+                  type="button"
+                  class="mf-model-option"
+                  :class="{ active: store.activeBot.api.model === m }"
+                  @click="applyModelChoice(m)"
+                >
+                  {{ m }}
+                </button>
+              </div>
+            </div>
+          </div>
           <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
-        <div v-if="store.activeBot.api" class="mf-header-sub">文字会发送至模型服务商，可能产生费用</div>
+        <div v-if="store.activeBot.api" class="mf-header-sub">
+          {{
+            isDirect(store.activeBot.api.provider)
+              ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
+              : "文字会发送至模型服务商，可能产生费用"
+          }}
+        </div>
         <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
       </template>
 
@@ -84,9 +220,66 @@ onBeforeUnmount(() => {
           <span class="mf-crumb-main">
             {{ store.activeRequirement.icon || "💬" }} {{ store.activeRequirement.title }}
           </span>
+          <div v-if="store.activeBot?.api" ref="modelPickerWrapRef" class="mf-model-picker-wrap">
+            <button
+              type="button"
+              class="mf-pill-subtle clickable"
+              title="点击切换当前 Bot 使用的模型"
+              @click="toggleModelPicker"
+            >
+              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} ▾
+            </button>
+            <div v-if="modelPickerOpen" class="mf-model-popover">
+              <div class="mf-model-popover-head">
+                <span>切换模型</span>
+                <button
+                  v-if="store.activeBot.api.provider !== 'codex'"
+                  type="button"
+                  class="mf-mini-btn"
+                  :disabled="refreshingModels"
+                  @click="refreshActiveBotModels"
+                >
+                  {{ refreshingModels ? "刷新中…" : "↻ 刷新列表" }}
+                </button>
+              </div>
+              <div class="mf-model-popover-custom">
+                <input
+                  v-model="customModelInput"
+                  class="mf-input"
+                  :placeholder="isDirect(store.activeBot.api.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                  @keydown.enter.prevent="applyModelChoice(customModelInput)"
+                />
+                <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
+                  应用
+                </button>
+              </div>
+              <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
+              <div class="mf-model-popover-list">
+                <button
+                  v-if="isDirect(store.activeBot.api.provider)"
+                  type="button"
+                  class="mf-model-option"
+                  :class="{ active: isDirectModelDefault(store.activeBot.api.model) }"
+                  @click="applyModelChoice('')"
+                >
+                  CLI 默认模型
+                </button>
+                <button
+                  v-for="m in activeBotModels"
+                  :key="m"
+                  type="button"
+                  class="mf-model-option"
+                  :class="{ active: store.activeBot.api.model === m }"
+                  @click="applyModelChoice(m)"
+                >
+                  {{ m }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
-          {{ store.activeBot.api.keyEnv ? "API" : "直连" }} · {{ store.activeBot.api.model }} · 仅发送本话题近期对话与引用
+          {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话与引用
         </div>
         <div v-else class="mf-header-sub">
           <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">

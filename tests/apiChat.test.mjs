@@ -1,13 +1,33 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { directEngines, isDirect, apiProfileError, apiTurns, mentionsApi } from "../src/services/apiChat.ts";
+import {
+  apiProfileError,
+  apiTurns,
+  directEngines,
+  displayBotModeLabel,
+  displayBotModelLabel,
+  effectiveAuthMode,
+  isDirect,
+  isDirectModelDefault,
+  mentionsApi,
+  validateBaseUrl,
+  validateDirectModel,
+} from "../src/services/apiChat.ts";
 
-test("four local CLIs use native login and distinct group handles", () => {
+test("four local CLIs use native login, distinct group handles and safe optional models", () => {
   assert.deepEqual(Object.keys(directEngines).sort(), ["antigravity", "codex", "grok", "opencode"]);
   for (const provider of Object.keys(directEngines)) {
     const handle = provider + "-cli";
     assert.equal(isDirect(provider), true);
+    assert.equal(displayBotModeLabel({ provider, keyEnv: "", model: "", handle }), "直连");
+    assert.equal(isDirectModelDefault(""), true);
+    assert.equal(isDirectModelDefault("CLI 默认模型"), true);
+    assert.equal(displayBotModelLabel({ provider, keyEnv: "", model: "", handle }), "CLI 默认模型");
     assert.equal(apiProfileError({ provider, keyEnv: "", model: "", handle }), "");
+    assert.equal(apiProfileError({ provider, keyEnv: "", model: "CLI 默认模型", handle }), "");
+    assert.equal(apiProfileError({ provider, keyEnv: "", model: "gpt-5", handle }), "");
+    assert.ok(validateDirectModel("--dangerous"));
+    assert.ok(validateDirectModel("bad model"));
     assert.equal(mentionsApi("@" + handle + " hello", handle), true);
     assert.equal(mentionsApi("@" + provider + " hello", handle), false);
     assert.equal(mentionsApi("@" + handle + " hello", provider), false);
@@ -41,10 +61,41 @@ test("scope history to the recipient and topic, preserving explicit quotes", () 
   ]);
 });
 
-test("custom endpoints require a named variable and cannot reuse the DeepSeek preset", () => {
-  const profile = { provider: "compatible", keyEnv: "MY_AI_API_KEY", handle: "bot", model: "example" };
+test("custom endpoints require a named variable in env mode and cannot reuse DeepSeek preset", () => {
+  const profile = { provider: "compatible", authMode: "env", keyEnv: "MY_AI_API_KEY", handle: "bot", model: "example" };
   assert.equal(apiProfileError(profile), "");
+  assert.equal(displayBotModeLabel(profile), "API");
   for (const keyEnv of ["not-a-variable", "DEEPSEEK_API_KEY", ""]) {
     assert.ok(apiProfileError({ ...profile, keyEnv }));
+  }
+});
+
+test("stored secret mode validates secret state, Base URL, and distinguishes API from direct", () => {
+  const storedCompat = {
+    provider: "compatible",
+    authMode: "stored",
+    secretId: "sec_demo_1",
+    keyEnv: "",
+    baseUrl: "https://api.example.com/v1",
+    handle: "custom",
+    model: "demo-1",
+  };
+  assert.equal(effectiveAuthMode(storedCompat), "stored");
+  assert.equal(displayBotModeLabel(storedCompat), "API");
+  assert.equal(apiProfileError(storedCompat, { hasSavedSecret: true, pendingSecret: "" }), "");
+  assert.equal(apiProfileError(storedCompat, { hasSavedSecret: false, pendingSecret: "sk-test-123" }), "");
+  assert.ok(apiProfileError(storedCompat, { hasSavedSecret: false, pendingSecret: "" }));
+  assert.ok(apiProfileError(storedCompat, { hasSavedSecret: false, pendingSecret: 'bad"key' }));
+
+  assert.equal(validateBaseUrl("http://127.0.0.1:8080/v1"), "");
+  assert.equal(validateBaseUrl("https://api.example.com/v1"), "");
+  for (const badUrl of [
+    "",
+    "http://api.example.com/v1",
+    "https://user@api.example.com/v1",
+    "https://api.example.com/v1?a=1",
+    "https://api.example.com/v1#frag",
+  ]) {
+    assert.ok(validateBaseUrl(badUrl), `should reject ${badUrl}`);
   }
 });
