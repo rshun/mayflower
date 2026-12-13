@@ -2175,7 +2175,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } catch (err) {
       appUpdateLastStatus.value = "error";
       if (!silent) {
-      if (!silent) {
         showToast(err instanceof Error ? `检查更新失败：${err.message}` : "检查更新失败");
       }
       return null;
