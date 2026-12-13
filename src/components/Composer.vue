@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
+import type { BotConfig, ProjectFileEntry } from "@/types/workbench";
 import { formatBytes } from "@/utils/id";
+import { listProjectFilesNative } from "@/utils/nativeBridge";
 
 interface SlashCommandItem {
   name: string;
@@ -143,9 +145,15 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
 const inputText = ref("");
+const cursorPos = ref(0);
 const stagedFiles = ref<File[]>([]);
+const stagedProjectFiles = ref<ProjectFileEntry[]>([]);
+const projectFileResults = ref<ProjectFileEntry[]>([]);
+const loadingProjectFiles = ref(false);
 const isDragging = ref(false);
 const isSending = ref(false);
+let fileSearchTimer: number | null = null;
+let fileSearchSeq = 0;
 
 const plusMenuOpen = ref(false);
 const manualCmdMenuOpen = ref(false);
@@ -158,7 +166,10 @@ const isComposing = ref(false);
 let lastCompositionEndAt = 0;
 
 const isGroupChat = computed(() => store.activeTarget?.kind === "requirement" && !store.isPrivate);
-const drafts = new Map<string, { text: string; files: File[] }>();
+const activeWorkDir = computed(() =>
+  store.activeTarget?.kind === "requirement" ? store.activeProject?.workDir?.trim() || "" : "",
+);
+const drafts = new Map<string, { text: string; files: File[]; projectFiles: ProjectFileEntry[] }>();
 const selectedGroupBotIds = ref<string[]>([]);
 
 function toggleGroupTargetBot(botId: string): void {
@@ -202,13 +213,20 @@ watch(
 );
 
 watch(() => store.activeChatId, (id, previous) => {
-  if (previous && (inputText.value || stagedFiles.value.length)) {
-    drafts.set(previous, { text: inputText.value, files: stagedFiles.value });
+  if (previous && (inputText.value || stagedFiles.value.length || stagedProjectFiles.value.length)) {
+    drafts.set(previous, {
+      text: inputText.value,
+      files: stagedFiles.value,
+      projectFiles: stagedProjectFiles.value,
+    });
   }
   const draft = drafts.get(id);
   drafts.delete(id);
   inputText.value = draft?.text ?? "";
+  cursorPos.value = inputText.value.length;
   stagedFiles.value = draft?.files ?? [];
+  stagedProjectFiles.value = draft?.projectFiles ?? [];
+  projectFileResults.value = [];
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
 });
@@ -243,24 +261,88 @@ const showCommandPalette = computed(() => {
   return false;
 });
 
+type MentionItem =
+  | { kind: "bot"; key: string; bot: BotConfig }
+  | { kind: "file"; key: string; file: ProjectFileEntry };
+
+function syncCursor(): void {
+  const el = textareaRef.value;
+  cursorPos.value = el ? (el.selectionStart ?? inputText.value.length) : inputText.value.length;
+}
+
+const mentionMatch = computed(() => {
+  const pos = Math.min(cursorPos.value, inputText.value.length);
+  const head = inputText.value.slice(0, pos);
+  return head.match(/(^|[\s，。！？、：(\[「【])@([^\s@"'`<>()[\]{}，。！？、：；]*)$/);
+});
+
 const showMentionMenu = computed(() => {
-  if (!isGroupChat.value || showCommandPalette.value) return false;
-  return /(^|\s)@([a-zA-Z0-9_.-]*)$/.test(inputText.value);
+  if (showCommandPalette.value) return false;
+  if (!isGroupChat.value && !activeWorkDir.value) return false;
+  return Boolean(mentionMatch.value);
 });
 
-const mentionQuery = computed(() => {
-  const m = inputText.value.match(/(^|\s)@([a-zA-Z0-9_.-]*)$/);
-  return (m?.[2] || "").toLowerCase();
-});
+const mentionQuery = computed(() => (mentionMatch.value?.[2] || "").toLowerCase());
 
-const mentionCandidates = computed(() => {
-  if (!showMentionMenu.value) return [];
+const mentionBotCandidates = computed(() => {
+  if (!showMentionMenu.value || !isGroupChat.value) return [];
   const q = mentionQuery.value;
   return store.groupBots.filter((b) => {
     const handle = (store.botRuntime[b.id]?.botHandle || b.name).toLowerCase();
     return !q || handle.includes(q) || b.name.toLowerCase().includes(q);
   });
 });
+
+const mentionItems = computed<MentionItem[]>(() => {
+  if (!showMentionMenu.value) return [];
+  const items: MentionItem[] = [];
+  for (const bot of mentionBotCandidates.value) {
+    items.push({ kind: "bot", key: `bot:${bot.id}`, bot });
+  }
+  if (activeWorkDir.value) {
+    for (const file of projectFileResults.value) {
+      items.push({ kind: "file", key: `file:${file.relPath}`, file });
+    }
+  }
+  return items;
+});
+
+watch(
+  [showMentionMenu, mentionQuery, activeWorkDir],
+  ([open, query, workDir]) => {
+    if (fileSearchTimer !== null) {
+      window.clearTimeout(fileSearchTimer);
+      fileSearchTimer = null;
+    }
+    if (!open || !workDir) {
+      loadingProjectFiles.value = false;
+      projectFileResults.value = [];
+      return;
+    }
+    const seq = ++fileSearchSeq;
+    loadingProjectFiles.value = true;
+    fileSearchTimer = window.setTimeout(() => {
+      fileSearchTimer = null;
+      void listProjectFilesNative(workDir, query, 30)
+        .then((rows) => {
+          if (seq === fileSearchSeq) {
+            projectFileResults.value = rows;
+          }
+        })
+        .catch(() => {
+          if (seq === fileSearchSeq) {
+            projectFileResults.value = [];
+          }
+        })
+        .finally(() => {
+          if (seq === fileSearchSeq) {
+            loadingProjectFiles.value = false;
+          }
+        });
+    }, 90);
+  },
+  { immediate: true },
+);
 
 watch(inputText, (val) => {
   slashDismissed.value = false;
@@ -269,6 +351,7 @@ watch(inputText, (val) => {
   if (val.length > 0 && !val.startsWith("/")) {
     manualCmdMenuOpen.value = false;
   }
+  void nextTick(syncCursor);
 });
 
 function togglePlusMenu(): void {
@@ -341,11 +424,13 @@ function startAtMentionFromMenu(): void {
   plusMenuOpen.value = false;
   const needsSpace = inputText.value.length > 0 && !/\s$/.test(inputText.value);
   inputText.value = `${inputText.value}${needsSpace ? " " : ""}@`;
+  cursorPos.value = inputText.value.length;
   void nextTick(() => {
     const el = textareaRef.value;
     if (el) {
       el.focus();
       el.setSelectionRange(inputText.value.length, inputText.value.length);
+      syncCursor();
     }
   });
 }
@@ -353,17 +438,63 @@ function startAtMentionFromMenu(): void {
 function clearDraft(): void {
   plusMenuOpen.value = false;
   inputText.value = "";
+  cursorPos.value = 0;
   stagedFiles.value = [];
+  stagedProjectFiles.value = [];
   store.replyDraft = null;
   textareaRef.value?.focus();
+}
+
+function replaceMentionAtCursor(replacement: string): void {
+  const pos = Math.min(cursorPos.value, inputText.value.length);
+  const head = inputText.value.slice(0, pos);
+  const tail = inputText.value.slice(pos);
+  const m = head.match(/(^|[\s，。！？、：(\[「【])@([^\s@"'`<>()[\]{}，。！？、：；]*)$/);
+  if (!m) {
+    const needsSpace = inputText.value.length > 0 && !/\s$/.test(inputText.value);
+    inputText.value = `${inputText.value}${needsSpace ? " " : ""}${replacement} `;
+    cursorPos.value = inputText.value.length;
+  } else {
+    const prefixEnd = head.length - m[2].length - 1;
+    const nextHead = `${head.slice(0, prefixEnd)}${replacement} `;
+    inputText.value = `${nextHead}${tail}`;
+    cursorPos.value = nextHead.length;
+  }
+  const nextCaret = cursorPos.value;
+  void nextTick(() => {
+    const el = textareaRef.value;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    }
+  });
 }
 
 function insertMention(botId: string): void {
   const bot = store.bots.find((b) => b.id === botId);
   if (!bot) return;
   const handle = store.botRuntime[bot.id]?.botHandle || bot.name.toLowerCase();
-  inputText.value = inputText.value.replace(/(^|\s)@([a-zA-Z0-9_.-]*)$/, `$1@${handle} `);
-  textareaRef.value?.focus();
+  replaceMentionAtCursor(`@${handle}`);
+}
+
+function insertProjectFileMention(file: ProjectFileEntry): void {
+  replaceMentionAtCursor(`@${file.relPath}`);
+  const exists = stagedProjectFiles.value.some(
+    (f) => f.relPath.toLowerCase() === file.relPath.toLowerCase(),
+  );
+  if (exists) {
+    store.showToast(`已引用项目文件：${file.relPath}`, 1600);
+    return;
+  }
+  stagedProjectFiles.value.push(file);
+}
+
+function selectMentionItem(item: MentionItem): void {
+  if (item.kind === "bot") {
+    insertMention(item.bot.id);
+  } else {
+    insertProjectFileMention(item.file);
+  }
 }
 
 function handleCompositionStart(): void {
@@ -387,7 +518,7 @@ function handleKeydown(ev: KeyboardEvent): void {
   }
 
   if (ev.key === "Escape") {
-    if (showCommandPalette.value || plusMenuOpen.value || mentionCandidates.value.length > 0) {
+    if (showCommandPalette.value || plusMenuOpen.value || mentionItems.value.length > 0) {
       ev.preventDefault();
       manualCmdMenuOpen.value = false;
       plusMenuOpen.value = false;
@@ -427,9 +558,9 @@ function handleKeydown(ev: KeyboardEvent): void {
     }
   }
 
-  // @Mention Popup keyboard navigation
-  if (mentionCandidates.value.length > 0) {
-    const len = mentionCandidates.value.length;
+  // @Mention & Project File Popup keyboard navigation
+  if (mentionItems.value.length > 0) {
+    const len = mentionItems.value.length;
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
       selectedMentionIndex.value = (selectedMentionIndex.value + 1) % len;
@@ -442,7 +573,7 @@ function handleKeydown(ev: KeyboardEvent): void {
     }
     if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
       ev.preventDefault();
-      insertMention(mentionCandidates.value[selectedMentionIndex.value].id);
+      selectMentionItem(mentionItems.value[selectedMentionIndex.value]);
       return;
     }
   }
@@ -477,9 +608,20 @@ function handlePaste(ev: ClipboardEvent): void {
 }
 
 function appendFiles(incoming: File[]): void {
+  const skipped: string[] = [];
   for (const f of incoming) {
     if (stagedFiles.value.length >= 10) break;
+    const dup = stagedFiles.value.some(
+      (ex) => ex.name === f.name && ex.size === f.size && ex.lastModified === f.lastModified,
+    );
+    if (dup) {
+      skipped.push(f.name);
+      continue;
+    }
     stagedFiles.value.push(f);
+  }
+  if (skipped.length > 0) {
+    store.showToast(`已跳过重复文件：${skipped.join("、")}`, 2000);
   }
 }
 
@@ -487,11 +629,15 @@ function removeStagedFile(index: number): void {
   stagedFiles.value.splice(index, 1);
 }
 
+function removeStagedProjectFile(index: number): void {
+  stagedProjectFiles.value.splice(index, 1);
+}
+
 async function submit(forceLockOverride = false): Promise<void> {
   if (isSending.value) return;
   const chatId = store.activeChatId;
   const text = inputText.value.trim();
-  if (!text && stagedFiles.value.length === 0) return;
+  if (!text && stagedFiles.value.length === 0 && stagedProjectFiles.value.length === 0) return;
   isSending.value = true;
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
@@ -501,12 +647,15 @@ async function submit(forceLockOverride = false): Promise<void> {
         drafts.delete(chatId);
       } else {
         inputText.value = "";
+        cursorPos.value = 0;
         stagedFiles.value = [];
+        stagedProjectFiles.value = [];
         textareaRef.value?.focus();
       }
     };
     const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride, {
       onConfirmed: clearComposer,
+      stagedProjectFiles: [...stagedProjectFiles.value],
       explicitTargetBotIds:
         isGroupChat.value && selectedGroupBotIds.value.length > 0
           ? [...selectedGroupBotIds.value]
@@ -535,6 +684,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener("mousedown", handleOutsideMouseDown);
+  if (fileSearchTimer !== null) {
+    window.clearTimeout(fileSearchTimer);
+    fileSearchTimer = null;
+  }
 });
 </script>
 
@@ -591,12 +744,22 @@ onBeforeUnmount(() => {
       <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
     </div>
 
-    <!-- Staged Files / Images -->
-    <div v-if="stagedFiles.length > 0" class="mf-staged-strip">
+    <!-- Staged Files / Images / Project Files -->
+    <div v-if="stagedFiles.length > 0 || stagedProjectFiles.length > 0" class="mf-staged-strip">
       <div v-for="(file, idx) in stagedFiles" :key="`${file.name}_${idx}`" class="mf-staged-chip">
         <span>{{ file.type.startsWith("image/") ? "🖼" : "📎" }} {{ file.name }}</span>
         <span class="mf-staged-size">{{ formatBytes(file.size) }}</span>
         <button type="button" class="mf-staged-del" @click="removeStagedFile(idx)">✕</button>
+      </div>
+      <div
+        v-for="(pfile, idx) in stagedProjectFiles"
+        :key="`pf_${pfile.relPath}`"
+        class="mf-staged-chip project-file"
+        :title="`来自当前项目目录：${pfile.relPath}`"
+      >
+        <span>{{ pfile.isImage ? "🖼" : "📄" }} {{ pfile.relPath }}</span>
+        <span class="mf-staged-size">{{ formatBytes(pfile.size) }}</span>
+        <button type="button" class="mf-staged-del" @click="removeStagedProjectFile(idx)">✕</button>
       </div>
     </div>
 
@@ -618,16 +781,16 @@ onBeforeUnmount(() => {
         </div>
       </button>
 
-      <button v-if="isGroupChat" type="button" class="mf-plus-item" @click="startAtMentionFromMenu">
+      <button v-if="isGroupChat || activeWorkDir" type="button" class="mf-plus-item" @click="startAtMentionFromMenu">
         <span class="mf-plus-icon">@</span>
         <div>
-          <div class="mf-plus-label">@点名群内 Bot</div>
-          <div class="mf-plus-hint">指定回复的 Bot</div>
+          <div class="mf-plus-label">{{ activeWorkDir ? "@ 引用项目文件或点名" : "@点名群内 Bot" }}</div>
+          <div class="mf-plus-hint">{{ activeWorkDir ? "读取当前目录文件或指定群内 Bot" : "指定回复的 Bot" }}</div>
         </div>
       </button>
 
       <button
-        v-if="inputText || stagedFiles.length > 0 || store.replyDraft"
+        v-if="inputText || stagedFiles.length > 0 || stagedProjectFiles.length > 0 || store.replyDraft"
         type="button"
         class="mf-plus-item"
         @click="clearDraft"
@@ -678,20 +841,42 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- @Mention Autocomplete -->
-    <div v-if="mentionCandidates.length > 0" class="mf-floating-menu mf-mention-popup">
-      <button
-        v-for="(b, idx) in mentionCandidates"
-        :key="b.id"
-        type="button"
-        class="mf-mention-item"
-        :class="{ selected: idx === selectedMentionIndex }"
-        @mouseenter="selectedMentionIndex = idx"
-        @mousedown.prevent="insertMention(b.id)"
-      >
-        <span><BotAvatar :bot-id="b.id" /> {{ b.name }}</span>
-        <span class="mf-mention-handle">@{{ store.botRuntime[b.id]?.botHandle || b.name.toLowerCase() }}</span>
-      </button>
+    <!-- @Mention & Project File Autocomplete -->
+    <div
+      v-if="showMentionMenu && (mentionItems.length > 0 || loadingProjectFiles || activeWorkDir)"
+      class="mf-floating-menu mf-mention-popup"
+    >
+      <div v-if="activeWorkDir" class="mf-mention-head">
+        <span>📁 当前项目目录文件{{ isGroupChat ? " / 群内 Bot" : "" }}</span>
+        <span class="mf-cmd-kbd-hint">{{ loadingProjectFiles ? "检索中…" : "↑↓ 选择 · Enter 填入" }}</span>
+      </div>
+      <div class="mf-mention-list">
+        <button
+          v-for="(item, idx) in mentionItems"
+          :key="item.key"
+          type="button"
+          class="mf-mention-item"
+          :class="{ selected: idx === selectedMentionIndex }"
+          @mouseenter="selectedMentionIndex = idx"
+          @mousedown.prevent="selectMentionItem(item)"
+        >
+          <template v-if="item.kind === 'bot'">
+            <span><BotAvatar :bot-id="item.bot.id" /> {{ item.bot.name }}</span>
+            <span class="mf-mention-handle">
+              @{{ store.botRuntime[item.bot.id]?.botHandle || item.bot.name.toLowerCase() }}
+            </span>
+          </template>
+          <template v-else>
+            <span class="mf-mention-file-path">
+              {{ item.file.isImage ? "🖼" : "📄" }} {{ item.file.relPath }}
+            </span>
+            <span class="mf-mention-handle">{{ formatBytes(item.file.size) }}</span>
+          </template>
+        </button>
+        <div v-if="mentionItems.length === 0 && !loadingProjectFiles" class="mf-mention-empty">
+          当前目录未匹配到可读取文件
+        </div>
+      </div>
     </div>
 
     <div class="mf-composer-row">
@@ -734,13 +919,22 @@ onBeforeUnmount(() => {
         rows="2"
         :placeholder="
           store.activeBot?.api
-            ? '输入文字、拖拽或粘贴图片/代码文件发送给模型，Shift+Enter 换行'
+            ? activeWorkDir
+              ? '输入问题，输入 @ 读取当前项目目录文件，或拖拽/粘贴图片与代码文件，Shift+Enter 换行'
+              : '输入文字、拖拽或粘贴图片/代码文件发送给模型，Shift+Enter 换行'
             : isGroupChat
-            ? '输入消息（输入 / 呼出指令菜单，@ 点名或上方勾选 Bot 并发对比，Enter 发送）'
+            ? activeWorkDir
+              ? '输入消息（输入 / 呼出指令，@ 点名 Bot 或读取项目文件，上方可勾选并发对比）'
+              : '输入消息（输入 / 呼出指令菜单，@ 点名或上方勾选 Bot 并发对比，Enter 发送）'
+            : activeWorkDir
+            ? '输入私聊消息（输入 / 呼出指令菜单，@ 读取当前项目文件，Enter 发送）'
             : '输入私聊消息（输入 / 呼出指令菜单，Enter 发送，Shift+Enter 换行）'
         "
         @compositionstart="handleCompositionStart"
         @compositionend="handleCompositionEnd"
+        @input="syncCursor"
+        @click="syncCursor"
+        @keyup="syncCursor"
         @keydown="handleKeydown"
         @paste="handlePaste"
       />
@@ -757,7 +951,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mf-send-btn"
-        :disabled="isSending || (!inputText.trim() && stagedFiles.length === 0)"
+        :disabled="isSending || (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)"
         @click="submit(false)"
       >
         发送

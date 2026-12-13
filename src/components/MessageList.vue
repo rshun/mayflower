@@ -4,7 +4,7 @@ import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import { formatUsageSummary, isDirect } from "@/services/apiChat";
 import type { BotConfig, ChatMessage } from "@/types/workbench";
-import { copyCodeFromButton, renderMarkdown } from "@/utils/markdown";
+import { copyCodeFromButton, renderMarkdown, renderStreamingMarkdown } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
 
 const store = useWorkbenchStore();
@@ -13,6 +13,7 @@ const stickToBottom = ref(true);
 const nowTick = ref(Date.now());
 let tickTimer: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
+let scrollRafId: number | null = null;
 
 // Virtualized window slicing for long chats with anti-jitter bottom anchoring
 const WINDOW_SIZE = 120;
@@ -55,6 +56,14 @@ function scrollToBottom(force = false): void {
   if (force || stickToBottom.value) {
     el.scrollTop = el.scrollHeight;
   }
+}
+
+function scheduleScrollToBottom(): void {
+  if (scrollRafId !== null || typeof window === "undefined") return;
+  scrollRafId = window.requestAnimationFrame(() => {
+    scrollRafId = null;
+    scrollToBottom(true);
+  });
 }
 
 function handleScroll(): void {
@@ -208,7 +217,7 @@ watch(
     if (stickToBottom.value) {
       syncWindowToBottom();
       await nextTick();
-      scrollToBottom(true);
+      scheduleScrollToBottom();
     }
   },
 );
@@ -231,7 +240,9 @@ onMounted(() => {
   syncWindowToBottom();
   void nextTick(() => scrollToBottom(true));
   tickTimer = window.setInterval(() => {
-    nowTick.value = Date.now();
+    if (store.activeProgressList.length > 0) {
+      nowTick.value = Date.now();
+    }
   }, 1000);
   if (containerRef.value && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
@@ -245,6 +256,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (tickTimer !== null) window.clearInterval(tickTimer);
+  if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
   resizeObserver?.disconnect();
 });
 </script>
@@ -333,7 +345,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="mf-empty-title">五月花工作台 · 准备就绪</div>
       <div v-if="store.activeBot?.api" class="mf-empty-sub">
-        直接输入文字与 {{ store.activeBot.name }} 对话。Mayflower 发送本话题的近期对话和引用。{{ isDirect(store.activeBot.api.provider) ? "本机 CLI 运行在独立工作目录的只读/Plan 边界下，允许复用本机全局 Skill/MCP，且记录与额度受其本机设置影响。" : "API 模式不读取本机文件，也不上传附件。" }}
+        直接输入文字与 {{ store.activeBot.name }} 对话。Mayflower 发送本话题的近期对话和引用。{{ isDirect(store.activeBot.api.provider) ? "本机 CLI 在只读/Plan 边界下运行（已绑定项目目录时可读该项目文件），并支持 @ 读取当前目录文件。" : "API 模式支持通过 @ 或附件上传主动读取当前项目目录文件（默认排除 .env/密钥等敏感文件）。" }}
       </div>
       <div v-else class="mf-empty-sub">
         输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，在群聊中用 <code>@点名</code> 指定回复的 Bot。
@@ -587,12 +599,12 @@ onBeforeUnmount(() => {
       <details v-if="prog.streamingReasoning" class="mf-reasoning-box" open>
         <summary>💭 思考中（{{ prog.streamingReasoning.length }} 字）</summary>
         <!-- eslint-disable-next-line vue/no-v-html -->
-        <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(prog.streamingReasoning)" />
+        <div class="mf-markdown mf-reasoning-body" v-html="renderStreamingMarkdown(prog.streamingReasoning)" />
       </details>
 
       <div v-if="prog.streamingText" class="mf-stream-preview">
         <!-- eslint-disable-next-line vue/no-v-html -->
-        <div class="mf-markdown" v-html="renderMarkdown(prog.streamingText)" />
+        <div class="mf-markdown" v-html="renderStreamingMarkdown(prog.streamingText)" />
         <span class="mf-stream-cursor">▍</span>
       </div>
     </div>

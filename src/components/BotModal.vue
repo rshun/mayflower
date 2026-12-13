@@ -399,7 +399,7 @@ async function handleDelete(): Promise<void> {
 
           <div class="mf-ops-hint-box">
             请先在本机官方 CLI 登录。私聊直接发送，群聊仅在 @点名时发送。
-            Mayflower 以只读 / Plan 边界在独立工作目录调用 CLI，<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限）。
+            Mayflower 以只读 / Plan 边界调用 CLI（若话题绑定了项目目录则在该目录只读运行，否则在独立空目录运行），<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限），也支持通过 <code>@</code> 读取当前目录文件。
             发送内容含文字、引用及本话题近期对话，可能联网、保存记录或消耗额度；请仅使用本人获授权的账号、模型和扩展，并遵守对应服务商条款。
           </div>
         </template>
@@ -519,7 +519,7 @@ async function handleDelete(): Promise<void> {
             </template>
             <template v-else>使用 <code>https://api.deepseek.com</code> 官方接口。</template>
             密钥仅在本机通过系统凭据能力（Windows DPAPI / macOS Keychain）加密保存或由环境变量读取，不会明文写入配置或日志。
-            私聊直接发送，群聊仅在 @点名时发送；服务商会收到文字、引用和本话题与该 Bot 的近期对话，可能产生费用。不会发送附件或读取本机文件。
+            私聊直接发送，群聊仅在 @点名时发送；服务商会收到文字、引用、本话题与该 Bot 的近期对话，以及你主动上传或通过 <code>@</code> 引用的项目文件（默认自动排除 <code>.env</code>/密钥等敏感文件），可能产生费用。
           </div>
         </template>
 
