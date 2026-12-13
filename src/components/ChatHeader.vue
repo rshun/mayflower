@@ -55,9 +55,11 @@ onBeforeUnmount(() => {
           <span class="mf-crumb-muted">私聊</span>
           <span class="mf-crumb-sep">/</span>
           <span class="mf-crumb-main"><BotAvatar :bot-id="store.activeBot.id" /> {{ store.activeBot.name }}</span>
-          <span class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
+          <span v-if="store.activeBot.api" class="mf-pill-subtle">{{ store.activeBot.api.keyEnv ? "API" : "直连" }} · {{ store.activeBot.api.model }}</span>
+          <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
-        <div class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
+        <div v-if="store.activeBot.api" class="mf-header-sub">文字会发送至模型服务商，可能产生费用</div>
+        <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
       </template>
 
       <template
@@ -83,7 +85,10 @@ onBeforeUnmount(() => {
             {{ store.activeRequirement.icon || "💬" }} {{ store.activeRequirement.title }}
           </span>
         </div>
-        <div class="mf-header-sub">
+        <div v-if="store.activeBot?.api" class="mf-header-sub">
+          {{ store.activeBot.api.keyEnv ? "API" : "直连" }} · {{ store.activeBot.api.model }} · 仅发送本话题近期对话与引用
+        </div>
+        <div v-else class="mf-header-sub">
           <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">
             目录：{{ store.activeProject.workDir }}
           </span>
@@ -106,7 +111,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="mf-header-right">
-      <template v-if="store.isPrivate && store.activeBot">
+      <template v-if="store.isPrivate && store.activeBot && !store.activeBot.api">
         <button
           type="button"
           class="mf-header-btn"

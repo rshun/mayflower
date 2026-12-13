@@ -1,4 +1,5 @@
 import type {
+  ApiProfile,
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
   ChatMessage,
@@ -31,6 +32,23 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 }
 
 const LS_STATE_KEY = "mayflower:workbench_v1";
+
+export async function checkApiProfile(profile: ApiProfile): Promise<void> {
+  if (!isTauriRuntime()) throw new Error("直连和 API Bot 需要 Mayflower 桌面版");
+  return tauriInvoke("check_api_profile", { profile });
+}
+
+export function requestApiChat(
+  profile: ApiProfile,
+  messages: { role: "user" | "assistant"; content: string }[],
+  requestId: string,
+): Promise<string> {
+  return tauriInvoke("api_chat", { profile, messages, requestId });
+}
+
+export function cancelApiChat(requestId: string): Promise<void> {
+  return tauriInvoke("cancel_api_chat", { requestId });
+}
 const LS_MSGS_PREFIX = "mayflower:msgs:";
 const LS_CURSOR_PREFIX = "mayflower:cursor:";
 const browserLocks = new Map<string, ProjectWriteLock>();
@@ -367,7 +385,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.3.5"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.3.6"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -379,7 +397,7 @@ export async function getAppVersionNative(fallback = "0.3.5"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.3.5"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.3.6"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

@@ -47,7 +47,7 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-body">
         <div class="mf-field">
-          <label>拉入群组的本地 Bot</label>
+          <label>选择群组成员</label>
           <div class="mf-bot-check-list">
             <label v-for="bot in store.bots" :key="bot.id" class="mf-bot-check-item">
               <input
@@ -56,14 +56,15 @@ async function handleSave(): Promise<void> {
                 @change="toggleBot(bot.id)"
               />
               <span><BotAvatar :bot-id="bot.id" /> {{ bot.name }}</span>
-              <span class="mf-muted">
+              <span v-if="bot.api" class="mf-muted">{{ bot.api.keyEnv ? "API" : "直连" }} · @{{ bot.api.handle }}</span>
+              <span v-else class="mf-muted">
                 (:{{ bot.port }} · {{ store.botRuntime[bot.id]?.status === "online" ? "在线" : "离线" }})
               </span>
             </label>
           </div>
         </div>
 
-        <p class="mf-muted">在群聊中 @点名指定 Bot 回复。</p>
+        <p class="mf-muted">在群聊中 @点名指定 Bot 回复。直连和 API Bot 仅收到点名它的文字、引用及与它的近期对话。</p>
       </div>
 
       <div class="mf-modal-footer">

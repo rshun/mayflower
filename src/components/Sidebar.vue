@@ -17,7 +17,8 @@ const emit = defineEmits<{
 
 const store = useWorkbenchStore();
 const scanningBots = ref(false);
-const showArchivedProjects = ref(false);
+const showArchivedProjects = ref<Record<string, boolean>>({});
+const foldedBots = ref<Record<string, boolean>>({});
 const collapsedProjects = ref<Record<string, boolean>>({});
 const openProjectMenuId = ref<string | null>(null);
 const confirmingDeleteProjId = ref<string | null>(null);
@@ -36,9 +37,25 @@ const newReqIcon = ref("💬");
 const renamingReqId = ref<string | null>(null);
 const renameReqTitle = ref("");
 
-const visibleProjects = computed(() =>
-  store.scopedProjects.filter((p) => (showArchivedProjects.value ? true : !p.archived)),
-);
+const sections = computed(() => {
+  const owners: (BotConfig | null)[] = [...store.bots, null];
+  return owners.map((bot) => {
+    const scope = bot ? dmChatId(bot.id) : store.group.id;
+    const projects = store.projects.filter((p) => p.groupId === scope);
+    return { bot, scope, projects: projects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
+      hasArchived: projects.some((p) => p.archived) };
+  });
+});
+
+async function openInScope(scope: string, action: "new" | "import", project?: ProjectItem) {
+  if (store.projectScope !== scope) {
+    if (scope.startsWith("dm:")) await store.selectDM(scope.slice(3));
+    else await store.selectProjectHome(scope);
+  }
+  if (store.projectScope !== scope) return;
+  if (action === "import") emit("open-import-projects");
+  else emit("open-project-modal", project);
+}
 
 function reqsForProject(projectId: string): RequirementItem[] {
   return store.requirements.filter((r) => r.projectId === projectId);
@@ -140,6 +157,11 @@ function botStatusDotClass(botId: string): string {
 function botStatusLabel(botId: string): string {
   const bot = store.bots.find((b) => b.id === botId);
   const rt = store.botRuntime[botId];
+  if (bot?.api) {
+    if (!bot.enabled) return "已停用";
+    if (rt?.status === "error") return rt.lastError || "请检查接入配置";
+    return `@${bot.api.handle} · ${rt?.status === "online" ? bot.api.model : "检查中…"}`;
+  }
   const managedSuffix = bot?.exePath ? (bot.autoStart ? " · 自启" : " · 托管") : "";
   if (!rt || rt.status === "offline") return `离线${managedSuffix}`;
   if (rt.status === "connecting") return "连接中…";
@@ -270,9 +292,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
     </div>
 
     <!-- Section 1: Direct Bot Instances (1-on-1 isolated DM & Auto-Discovery) -->
-    <div class="mf-section">
+    <div class="mf-section mf-section-grow">
       <div class="mf-section-header">
-        <span>本地 Bot 私聊</span>
+        <span>Bot 私聊</span>
         <div class="mf-header-actions">
           <button
             type="button"
@@ -286,25 +308,28 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button type="button" class="mf-mini-btn" @click="emit('open-bot-modal')">+ 添加</button>
         </div>
       </div>
-      <div class="mf-list">
-        <div
-          v-for="bot in store.bots"
-          :key="bot.id"
+      <div class="mf-conversations">
+      <section v-for="{ bot, scope, projects, hasArchived } in sections" :key="scope" :class="{ 'mf-group-section': !bot }">
+        <div v-if="bot"
           class="mf-bot-row"
           :class="{
             active: store.activeBot?.id === bot.id,
           }"
           @click="store.selectDM(bot.id)"
         >
+          <button class="mf-collapse-btn" type="button" :aria-expanded="!foldedBots[scope]"
+            :aria-label="bot.name + ' 私聊项目'" @click.stop="foldedBots[scope] = !foldedBots[scope]">
+            {{ foldedBots[scope] ? "▸" : "▾" }}
+          </button>
           <BotAvatar class="mf-avatar" :bot-id="bot.id">
             <span :class="botStatusDotClass(bot.id)" />
           </BotAvatar>
           <div class="mf-bot-info">
             <div class="mf-bot-name-row">
               <span class="mf-bot-name">{{ bot.name }}</span>
-              <span class="mf-bot-port">:{{ bot.port }}</span>
+              <span class="mf-bot-port">{{ bot.api ? (bot.api.keyEnv ? "API" : "直连") : ":" + bot.port }}</span>
             </div>
-            <div class="mf-bot-sub">{{ botStatusLabel(bot.id) }}</div>
+            <div class="mf-bot-sub" :title="botStatusLabel(bot.id)">{{ botStatusLabel(bot.id) }}</div>
           </div>
           <span v-if="privateUnread(bot.id)" class="mf-unread-pill">
             {{ privateUnread(bot.id) }}
@@ -326,6 +351,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               ▶
             </button>
             <button
+              v-if="!bot.api"
               type="button"
               class="mf-row-action"
               title="实例运维（启停 / 自启动 / 在线更新 / 查看日志）"
@@ -343,28 +369,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
             </button>
           </div>
         </div>
-      </div>
-    </div>
-
-    <!-- The same project tree serves the selected Bot and the default group. -->
-    <div class="mf-section mf-section-grow">
-      <div v-if="store.isPrivate" class="mf-section-header">
-        <span class="mf-group-title">
-          <span class="mf-group-name">{{ store.activeBot?.name }} · 私聊项目</span>
-        </span>
-        <button type="button" class="mf-mini-btn" @click="store.selectProjectHome(store.group.id)">
-          切回群聊
-        </button>
-      </div>
+      <div v-if="!bot || !foldedBots[scope]" :class="{ 'mf-private-projects': bot }">
       <div class="mf-section-header">
-        <button
-          v-if="store.isPrivate && store.activeBot"
-          type="button"
-          class="mf-mode-chip clickable"
-          @click="store.selectDM(store.activeBot.id)"
-        >
-          普通私聊
-        </button>
+        <span v-if="bot" class="mf-group-name">私聊项目</span>
         <span v-else class="mf-group-title">
           <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
           <button
@@ -381,7 +388,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-mini-btn"
             title="读取并导入本机现有 AI 项目（Claude / Codex / 代码目录）"
-            @click="emit('open-import-projects')"
+            @click="openInScope(scope, 'import')"
           >
             📥 导入
           </button>
@@ -389,7 +396,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-mini-btn"
             title="新建工作项目"
-            @click="emit('open-project-modal')"
+            @click="openInScope(scope, 'new')"
           >
             + 项目
           </button>
@@ -397,10 +404,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
 
       <div class="mf-tree">
-        <p v-if="store.isPrivate && !visibleProjects.length" class="mf-muted">
-          点击「+ 项目」新建私聊项目，每个话题只发给当前 Bot。
-        </p>
-        <div v-for="proj in visibleProjects" :key="proj.id" class="mf-project-node">
+        <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
             :class="{ 'menu-open': openProjectMenuId === proj.id }"
@@ -496,7 +500,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="
                 openProjectMenuId = null;
                 confirmingDeleteProjId = null;
-                emit('open-project-modal', proj);
+                openInScope(scope, 'new', proj);
               "
             >
               <span>⚙️</span>
@@ -681,10 +685,13 @@ function statusBadgeLabel(status: RequirementStatus): string {
           </div>
         </div>
 
-        <label class="mf-archive-toggle">
-          <input v-model="showArchivedProjects" type="checkbox" />
+        <label v-if="hasArchived" class="mf-archive-toggle">
+          <input v-model="showArchivedProjects[scope]" type="checkbox" />
           <span>显示已归档项目</span>
         </label>
+      </div>
+      </div>
+      </section>
       </div>
     </div>
   </aside>
