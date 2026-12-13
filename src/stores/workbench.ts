@@ -294,8 +294,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const toastMessage = ref<string | null>(null);
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
+  const aiFilterBotIds = ref<string[]>([]);
+  const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.4.4");
+  const appVersion = ref<string>("0.4.5");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -739,7 +741,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
-    void getAppVersionNative("0.4.4").then((ver) => {
+    void getAppVersionNative("0.4.5").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -932,8 +934,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast("🧹 已清空当前会话的全部本地消息");
   }
 
+  function resetAiFilter(): void {
+    aiFilterBotIds.value = [];
+    aiFilterIncludeUser.value = false;
+  }
+
+  function toggleAiFilterBot(botId: string): void {
+    const idx = aiFilterBotIds.value.indexOf(botId);
+    if (idx >= 0) {
+      aiFilterBotIds.value = aiFilterBotIds.value.filter((id) => id !== botId);
+    } else {
+      aiFilterBotIds.value = [...aiFilterBotIds.value, botId];
+    }
+  }
+
+  function toggleAiFilterIncludeUser(): void {
+    aiFilterIncludeUser.value = !aiFilterIncludeUser.value;
+  }
+
   async function selectDM(botId: string): Promise<void> {
     const cid = dmChatId(botId);
+    if (activeChatId.value !== cid) resetAiFilter();
     exitMessageSelectMode();
     activeTarget.value = { kind: "dm", botId, chatId: cid };
     unreadByChat[cid] = 0;
@@ -946,6 +967,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function selectRequirement(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    if (activeChatId.value !== req.chatId) resetAiFilter();
     exitMessageSelectMode();
     activeTarget.value = {
       kind: "requirement",
@@ -968,6 +990,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (req) return selectRequirement(req.id);
     const owner = bots.value.find((b) => dmChatId(b.id) === scope);
     if (owner) return selectDM(owner.id);
+    resetAiFilter();
     exitMessageSelectMode();
     activeTarget.value = null;
     replyDraft.value = null;
@@ -1378,12 +1401,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
     let flushTimer: number | null = null;
     try {
-      const chatPrompt = chatSystemPrompts[chatId]?.trim() || bot.api.systemPrompt?.trim() || "";
+      const chatPrompt =
+        chatSystemPrompts[chatId]?.trim() ||
+        (!chatId.startsWith("dm:") ? chatSystemPrompts[group.value.id]?.trim() : "") ||
+        bot.api.systemPrompt?.trim() ||
+        "";
       const req = requirements.value.find((r) => r.chatId === chatId);
       const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
       const projectWorkDir = proj?.workDir?.trim() || undefined;
       const projectBackground =
-        includeProjectBgByChat[chatId] && proj?.background?.trim() ? proj.background.trim() : "";
+        isChatProjectBackgroundEnabled(chatId) && proj?.background?.trim() ? proj.background.trim() : "";
       const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId, {
         systemPrompt: chatPrompt || undefined,
         projectBackground: projectBackground || undefined,
@@ -2380,8 +2407,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     pendingExternalSend.value = null;
   }
 
-  async function insertContextDivider(): Promise<void> {
-    const cid = activeChatId.value;
+  async function insertContextDivider(targetChatId?: string): Promise<void> {
+    const cid = targetChatId || activeChatId.value;
     if (!cid) return;
     await appendAndPersistMessage({
       id: createId("div"),
@@ -2406,15 +2433,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
+  function isChatProjectBackgroundEnabled(chatId: string): boolean {
+    if (!chatId) return false;
+    if (typeof includeProjectBgByChat[chatId] === "boolean") {
+      return includeProjectBgByChat[chatId];
+    }
+    return !chatId.startsWith("dm:") && Boolean(includeProjectBgByChat[group.value.id]);
+  }
+
   async function toggleChatProjectBackground(chatId: string): Promise<void> {
     if (!chatId) return;
-    includeProjectBgByChat[chatId] = !includeProjectBgByChat[chatId];
+    const next = !isChatProjectBackgroundEnabled(chatId);
+    includeProjectBgByChat[chatId] = next;
     await saveState();
-    showToast(includeProjectBgByChat[chatId] ? "📎 已开启：提问时自动带入项目背景" : "已关闭：不再自动带入项目背景");
+    showToast(next ? "📎 已开启：提问时自动带入项目背景" : "已关闭：不再自动带入项目背景");
   }
 
   function isGroupContextShared(chatId: string): boolean {
-    return Boolean(chatId && !chatId.startsWith("dm:") && shareGroupContextByChat[chatId] !== false);
+    if (!chatId || chatId.startsWith("dm:")) return false;
+    if (typeof shareGroupContextByChat[chatId] === "boolean") {
+      return shareGroupContextByChat[chatId];
+    }
+    return shareGroupContextByChat[group.value.id] !== false;
   }
 
   async function toggleChatGroupContext(chatId: string): Promise<void> {
@@ -2427,6 +2467,71 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         ? "🔗 已开启：群聊中所有 @Bot 可共享本话题近期讨论与文档"
         : "🔒 已关闭：各 Bot 仅接收自己被 @ 的对话与显式引用",
     );
+  }
+
+  async function setGroupSystemPrompt(prompt: string): Promise<void> {
+    const clean = prompt.trim();
+    const gid = group.value.id;
+    if (clean) {
+      chatSystemPrompts[gid] = clean;
+    } else {
+      delete chatSystemPrompts[gid];
+    }
+    for (const r of requirements.value) {
+      if (r.groupId !== gid) continue;
+      if (clean) {
+        chatSystemPrompts[r.chatId] = clean;
+      } else {
+        delete chatSystemPrompts[r.chatId];
+      }
+    }
+    await saveState();
+  }
+
+  async function toggleGroupProjectBackground(): Promise<void> {
+    const gid = group.value.id;
+    const next = !Boolean(includeProjectBgByChat[gid]);
+    includeProjectBgByChat[gid] = next;
+    for (const r of requirements.value) {
+      if (r.groupId === gid) {
+        includeProjectBgByChat[r.chatId] = next;
+      }
+    }
+    await saveState();
+    showToast(next ? "📎 默认群组已开启：所有群组话题自动带入项目背景" : "默认群组已关闭：不再自动带入项目背景");
+  }
+
+  async function toggleGroupShareContext(): Promise<void> {
+    const gid = group.value.id;
+    const next = !(shareGroupContextByChat[gid] !== false);
+    shareGroupContextByChat[gid] = next;
+    for (const r of requirements.value) {
+      if (r.groupId === gid) {
+        shareGroupContextByChat[r.chatId] = next;
+      }
+    }
+    await saveState();
+    showToast(
+      next
+        ? "🔗 默认群组已开启：群聊话题共享各 Bot 讨论与文档"
+        : "🔒 默认群组已关闭：群聊话题严格隔离各 Bot 历史",
+    );
+  }
+
+  async function exportGroupProjectsToJson(): Promise<void> {
+    const gid = group.value.id;
+    if (activeProject.value && activeProject.value.groupId === gid) {
+      await exportProjectToJson(activeProject.value.id);
+      return;
+    }
+    const targetProj =
+      projects.value.find((p) => p.groupId === gid && !p.archived) ||
+      projects.value.find((p) => p.groupId === gid);
+    if (!targetProj) {
+      showToast("默认群组下暂无可导出的工作项目");
+      return;
+    }
+    await exportProjectToJson(targetProj.id);
   }
 
   async function toggleAutoCheckUpdates(): Promise<void> {
@@ -2710,6 +2815,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       updatedAt: now,
     };
     requirements.value.push(req);
+    if (proj.groupId === group.value.id) {
+      const gid = group.value.id;
+      if (chatSystemPrompts[gid]?.trim()) {
+        chatSystemPrompts[req.chatId] = chatSystemPrompts[gid].trim();
+      }
+      if (typeof includeProjectBgByChat[gid] === "boolean") {
+        includeProjectBgByChat[req.chatId] = includeProjectBgByChat[gid];
+      }
+      if (typeof shareGroupContextByChat[gid] === "boolean") {
+        shareGroupContextByChat[req.chatId] = shareGroupContextByChat[gid];
+      }
+    }
     await saveState();
     return req;
   }
@@ -3049,6 +3166,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     toastMessage,
     isSelectingMessages,
     selectedMessageIds,
+    aiFilterBotIds,
+    aiFilterIncludeUser,
+    toggleAiFilterBot,
+    toggleAiFilterIncludeUser,
+    resetAiFilter,
     appVersion,
     appUpdateInfo,
     appUpdateLastStatus,
@@ -3096,9 +3218,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     cancelPendingExternalSend,
     insertContextDivider,
     setChatSystemPrompt,
+    isChatProjectBackgroundEnabled,
     toggleChatProjectBackground,
     isGroupContextShared,
     toggleChatGroupContext,
+    setGroupSystemPrompt,
+    toggleGroupProjectBackground,
+    toggleGroupShareContext,
+    exportGroupProjectsToJson,
     prefillComposer,
     regenerateBotMessage,
     clickInlineButton,

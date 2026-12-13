@@ -2,86 +2,101 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ColorPalette, ProjectItem, ThemeMode } from "@/types/workbench";
+import type { ProjectItem } from "@/types/workbench";
 import {
   displayBotModeLabel,
   displayBotModelLabel,
   isDirect,
   isDirectModelDefault,
-  SYSTEM_PROMPT_PRESETS,
   validateDirectModel,
 } from "@/services/apiChat";
 import { listApiModels } from "@/utils/nativeBridge";
-import { THEME_PALETTES } from "@/utils/icons";
 
 const emit = defineEmits<{
   (e: "toggle-search"): void;
-  (e: "open-group-modal"): void;
   (e: "open-project-modal", project: ProjectItem): void;
   (e: "open-quick-switch"): void;
 }>();
 
 const store = useWorkbenchStore();
-const paletteOpen = ref(false);
-const paletteWrapRef = ref<HTMLElement | null>(null);
 const modelPickerOpen = ref(false);
 const modelPickerWrapRef = ref<HTMLElement | null>(null);
-const presetPickerOpen = ref(false);
-const presetPickerWrapRef = ref<HTMLElement | null>(null);
-const customPromptDraft = ref("");
+const aiFilterOpen = ref(false);
+const aiFilterWrapRef = ref<HTMLElement | null>(null);
 const customModelInput = ref("");
 const refreshingModels = ref(false);
 const modelPickerError = ref<string | null>(null);
 
-const activePaletteMeta = computed(
-  () => THEME_PALETTES.find((p) => p.id === store.colorPalette) || THEME_PALETTES[0],
-);
-
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
-
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 
-const hasApiTargets = computed(() => {
-  if (store.activeBot?.api) return true;
-  if (store.activeTarget?.kind === "requirement" && !store.isPrivate) {
-    return store.groupBots.some((b) => Boolean(b.api));
+const filterableBots = computed(() => {
+  const counts = new Map<string, number>();
+  const metaMap = new Map<string, { id: string; name: string; avatar?: string; color?: string }>();
+  for (const m of store.activeMessages) {
+    if (m.senderType === "bot" && m.botId) {
+      counts.set(m.botId, (counts.get(m.botId) || 0) + 1);
+      if (!metaMap.has(m.botId)) {
+        metaMap.set(m.botId, {
+          id: m.botId,
+          name: m.senderName || "Bot",
+          avatar: m.senderAvatar,
+          color: m.senderColor,
+        });
+      }
+    }
   }
-  return false;
+  const ordered: Array<{ id: string; name: string; avatar?: string; color?: string; count: number }> = [];
+  const seen = new Set<string>();
+  for (const b of store.chatBots) {
+    if (!store.isPrivate || (counts.get(b.id) || 0) > 0) {
+      seen.add(b.id);
+      ordered.push({
+        id: b.id,
+        name: b.name,
+        avatar: b.avatar,
+        color: b.color,
+        count: counts.get(b.id) || 0,
+      });
+    }
+  }
+  for (const [id, meta] of metaMap.entries()) {
+    if (!seen.has(id)) {
+      ordered.push({ ...meta, count: counts.get(id) || 0 });
+    }
+  }
+  return ordered;
 });
 
-const currentChatPrompt = computed(() =>
-  store.activeChatId ? store.chatSystemPrompts[store.activeChatId] || "" : "",
+const showAiFilter = computed(
+  () =>
+    Boolean(store.activeTarget) &&
+    filterableBots.value.length > 0 &&
+    (!store.isPrivate || filterableBots.value.some((b) => b.count > 0)),
 );
 
-const projectBgEnabled = computed(() =>
-  Boolean(store.activeChatId && store.includeProjectBgByChat[store.activeChatId]),
-);
+const isAiFilterActive = computed(() => store.aiFilterBotIds.length > 0);
 
-const groupContextShared = computed(() => store.isGroupContextShared(store.activeChatId));
+const aiFilterButtonLabel = computed(() => {
+  if (!isAiFilterActive.value) return "👁 只看 AI";
+  const firstId = store.aiFilterBotIds[0];
+  const firstName = filterableBots.value.find((b) => b.id === firstId)?.name || "AI";
+  return store.aiFilterBotIds.length === 1
+    ? `👁 只看: ${firstName}`
+    : `👁 只看: ${firstName} +${store.aiFilterBotIds.length - 1}`;
+});
 
 watch(
   () => store.activeChatId,
   () => {
     modelPickerOpen.value = false;
-    presetPickerOpen.value = false;
-    paletteOpen.value = false;
+    aiFilterOpen.value = false;
   },
 );
 
-async function switchTheme(mode: ThemeMode): Promise<void> {
-  if (store.themeMode === mode) return;
-  await store.setThemeMode(mode);
-}
-
-async function selectPalette(id: ColorPalette): Promise<void> {
-  paletteOpen.value = false;
-  if (store.colorPalette === id) return;
-  await store.setColorPalette(id);
-}
-
 function toggleModelPicker(): void {
   modelPickerOpen.value = !modelPickerOpen.value;
-  presetPickerOpen.value = false;
+  aiFilterOpen.value = false;
   modelPickerError.value = null;
   if (modelPickerOpen.value && activeApiBot.value?.api) {
     const api = activeApiBot.value.api;
@@ -89,20 +104,9 @@ function toggleModelPicker(): void {
   }
 }
 
-function togglePresetPicker(): void {
-  presetPickerOpen.value = !presetPickerOpen.value;
+function toggleAiFilterMenu(): void {
+  aiFilterOpen.value = !aiFilterOpen.value;
   modelPickerOpen.value = false;
-  if (presetPickerOpen.value) {
-    customPromptDraft.value = currentChatPrompt.value;
-  }
-}
-
-async function applyPromptPreset(prompt: string): Promise<void> {
-  if (!store.activeChatId) return;
-  await store.setChatSystemPrompt(store.activeChatId, prompt);
-  customPromptDraft.value = prompt;
-  presetPickerOpen.value = false;
-  store.showToast(prompt.trim() ? "🎭 已更新当前会话 System Prompt 预设" : "已清除当前会话 System Prompt");
 }
 
 async function applyModelChoice(nextModel: string): Promise<void> {
@@ -147,22 +151,16 @@ async function refreshActiveBotModels(): Promise<void> {
 }
 
 function handleOutsideClick(ev: MouseEvent): void {
-  if (paletteOpen.value) {
-    const el = paletteWrapRef.value;
-    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
-      paletteOpen.value = false;
-    }
-  }
   if (modelPickerOpen.value) {
     const el = modelPickerWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
       modelPickerOpen.value = false;
     }
   }
-  if (presetPickerOpen.value) {
-    const el = presetPickerWrapRef.value;
+  if (aiFilterOpen.value) {
+    const el = aiFilterWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
-      presetPickerOpen.value = false;
+      aiFilterOpen.value = false;
     }
   }
 }
@@ -335,23 +333,6 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
           <span>{{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话</span>
-          <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">
-            目录：{{ store.activeProject.workDir }}（支持 @ 读文件）
-          </span>
-          <span v-else class="mf-dir-chip warn">未绑定项目目录（点击项目名配置）</span>
-        </div>
-        <div v-else class="mf-header-sub">
-          <span v-if="store.activeProject.workDir" class="mf-dir-chip" :title="store.activeProject.workDir">
-            目录：{{ store.activeProject.workDir }}
-          </span>
-          <span v-else class="mf-dir-chip warn">未绑定项目目录（点击项目名配置）</span>
-          <span class="mf-dir-chip">
-            可写边界：{{
-              store.activeProject.writeDirs.length > 0
-                ? `${store.activeProject.writeDirs.length} 个目录`
-                : "仅只读"
-            }}
-          </span>
         </div>
       </template>
 
@@ -374,209 +355,81 @@ onBeforeUnmount(() => {
         </button>
       </template>
 
-      <template v-if="store.activeTarget && hasApiTargets">
+      <!-- Non-floating AI Filter Dropdown (Item 4) -->
+      <div v-if="showAiFilter" ref="aiFilterWrapRef" class="mf-ai-filter-header-wrap">
         <button
           type="button"
           class="mf-header-btn"
-          title="插入上下文分隔线（保留历史记录，但之后只从此处开始发送上下文）"
-          @click="store.insertContextDivider()"
+          :class="{ active: isAiFilterActive }"
+          title="筛选只看某一个或多个 AI 的回复"
+          @click="toggleAiFilterMenu"
         >
-          🧹 新上下文
+          {{ aiFilterButtonLabel }} ▾
+        </button>
+        <button
+          v-if="isAiFilterActive"
+          type="button"
+          class="mf-header-btn mf-filter-clear-btn"
+          title="清除 AI 筛选，显示全部消息"
+          @click="store.resetAiFilter()"
+        >
+          ✕
         </button>
 
-        <div ref="presetPickerWrapRef" class="mf-model-picker-wrap">
-          <button
-            type="button"
-            class="mf-header-btn"
-            :class="{ active: Boolean(currentChatPrompt) }"
-            title="为当前会话设置 System Prompt 角色预设"
-            @click="togglePresetPicker"
-          >
-            {{ currentChatPrompt ? "🎭 预设已启用" : "🎭 预设" }}
-          </button>
-          <div v-if="presetPickerOpen" class="mf-model-popover mf-preset-popover">
-            <div class="mf-model-popover-head">
-              <span>当前会话 System Prompt</span>
-            </div>
-            <div class="mf-model-popover-list">
-              <button
-                v-for="preset in SYSTEM_PROMPT_PRESETS"
-                :key="preset.id"
-                type="button"
-                class="mf-model-option"
-                :class="{ active: currentChatPrompt === preset.prompt }"
-                @click="applyPromptPreset(preset.prompt)"
-              >
-                {{ preset.label }}
-              </button>
-            </div>
-            <textarea
-              v-model="customPromptDraft"
-              rows="3"
-              class="mf-input mf-preset-textarea"
-              placeholder="输入自定义 System Prompt（留空表示不使用）"
-            />
-            <div class="mf-model-popover-head">
-              <button type="button" class="mf-mini-btn" @click="applyPromptPreset('')">清空</button>
-              <button type="button" class="mf-mini-btn" @click="applyPromptPreset(customPromptDraft)">
-                保存生效
-              </button>
-            </div>
+        <div v-if="aiFilterOpen" class="mf-model-popover mf-ai-filter-popover">
+          <div class="mf-model-popover-head">
+            <span>筛选 AI 回复（可多选）</span>
+            <button
+              v-if="isAiFilterActive"
+              type="button"
+              class="mf-mini-btn"
+              @click="store.resetAiFilter()"
+            >
+              全部
+            </button>
+          </div>
+          <div class="mf-model-popover-list">
+            <button
+              type="button"
+              class="mf-model-option mf-ai-filter-option"
+              :class="{ active: !isAiFilterActive }"
+              @click="store.resetAiFilter()"
+            >
+              <span>{{ !isAiFilterActive ? "✓" : "" }}</span>
+              <span class="mf-ai-filter-opt-name">全部消息</span>
+              <span class="mf-ai-filter-count">{{ store.activeMessages.length }}</span>
+            </button>
+            <button
+              v-for="fb in filterableBots"
+              :key="fb.id"
+              type="button"
+              class="mf-model-option mf-ai-filter-option"
+              :class="{ active: store.aiFilterBotIds.includes(fb.id) }"
+              @click="store.toggleAiFilterBot(fb.id)"
+            >
+              <span class="mf-ai-filter-check">
+                {{ store.aiFilterBotIds.includes(fb.id) ? "✓" : "" }}
+              </span>
+              <BotAvatar :bot-id="fb.id" :fallback="fb.avatar" :color="fb.color" />
+              <span class="mf-ai-filter-opt-name">{{ fb.name }}</span>
+              <span class="mf-ai-filter-count">{{ fb.count }}</span>
+            </button>
+          </div>
+          <div v-if="isAiFilterActive" class="mf-ai-filter-popover-foot">
+            <button
+              type="button"
+              class="mf-mini-btn"
+              :class="{ active: store.aiFilterIncludeUser }"
+              @click="store.toggleAiFilterIncludeUser()"
+            >
+              {{ store.aiFilterIncludeUser ? "✓ 含我的提问" : "含我的提问" }}
+            </button>
+            <button type="button" class="mf-mini-btn" @click="store.resetAiFilter()">
+              重置筛选
+            </button>
           </div>
         </div>
-
-        <button
-          v-if="store.activeTarget.kind === 'requirement' && store.activeProject?.background?.trim()"
-          type="button"
-          class="mf-header-btn"
-          :class="{ active: projectBgEnabled }"
-          title="提问时是否将当前项目的「背景说明」自动附带给 API / 直连模型"
-          @click="store.toggleChatProjectBackground(store.activeChatId)"
-        >
-          {{ projectBgEnabled ? "📎 项目背景: 开" : "📎 项目背景: 关" }}
-        </button>
-
-        <button
-          v-if="!store.isPrivate"
-          type="button"
-          class="mf-header-btn"
-          :class="{ active: groupContextShared }"
-          title="开启后，群聊中被 @ 的 Bot 可自动看到本话题其他 Bot 的回复与已发送文档，无需重复引用；关闭则严格隔离各 Bot 历史"
-          @click="store.toggleChatGroupContext(store.activeChatId)"
-        >
-          {{ groupContextShared ? "🔗 共享群上下文: 开" : "🔒 共享群上下文: 关" }}
-        </button>
-      </template>
-
-      <template v-if="store.activeTarget?.kind === 'requirement' && store.activeProject">
-        <button
-          type="button"
-          class="mf-header-btn"
-          title="将当前工作项目与话题记录导出为 JSON"
-          @click="store.exportProjectToJson(store.activeProject.id)"
-        >
-          📤 导出 JSON
-        </button>
-
-        <button v-if="!store.isPrivate" type="button" class="mf-header-btn" @click="emit('open-group-modal')">
-          群内 Bot ({{ store.groupBots.length }})
-        </button>
-      </template>
-
-      <button
-        v-if="store.activeTarget && (store.activeMessages.length > 0 || store.isSelectingMessages)"
-        type="button"
-        class="mf-header-btn"
-        :class="{ active: store.isSelectingMessages }"
-        :title="store.isSelectingMessages ? '退出消息多选模式' : '多选并批量删除本地聊天记录'"
-        @click="store.toggleMessageSelectMode()"
-      >
-        {{ store.isSelectingMessages ? `✕ 退出多选 (${store.selectedMessageIds.length})` : "☑ 多选删除" }}
-      </button>
-
-      <!-- 6-Palette Color Theme Switcher -->
-      <div ref="paletteWrapRef" class="mf-palette-wrap">
-        <button
-          type="button"
-          class="mf-header-btn"
-          style="display: inline-flex; align-items: center; gap: 6px"
-          title="切换主题配色风格"
-          @click="paletteOpen = !paletteOpen"
-        >
-          <span class="mf-palette-dot" :style="{ backgroundColor: activePaletteMeta.swatch }" />
-          <span>{{ activePaletteMeta.name }}</span>
-        </button>
-
-        <div v-if="paletteOpen" class="mf-palette-popover">
-          <div class="mf-palette-title">🎨 选择界面主题配色</div>
-          <button
-            v-for="pal in THEME_PALETTES"
-            :key="pal.id"
-            type="button"
-            class="mf-palette-option"
-            :class="{ active: store.colorPalette === pal.id }"
-            @click="selectPalette(pal.id)"
-          >
-            <span class="mf-palette-swatch" :style="{ backgroundColor: pal.swatch }" />
-            <div>
-              <div class="mf-palette-name">{{ pal.name }}</div>
-              <div class="mf-palette-desc">{{ pal.desc }}</div>
-            </div>
-          </button>
-        </div>
       </div>
-
-      <!-- UI Zoom Switcher -->
-      <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="界面缩放设置">
-        <button
-          type="button"
-          title="缩小界面 (Ctrl+-)"
-          @click="store.adjustUiZoom(-0.05)"
-        >
-          A-
-        </button>
-        <button
-          type="button"
-          :class="{ active: store.uiZoomMode === 'auto' }"
-          :title="
-            store.uiZoomMode === 'auto'
-              ? `当前为最大化/大屏自动缩放 (${Math.round(store.effectiveUiZoom * 100)}%)，点击或 Ctrl+0 重新适配`
-              : `当前为手动缩放 (${Math.round(store.effectiveUiZoom * 100)}%)，点击或 Ctrl+0 恢复自动适配`
-          "
-          @click="store.resetUiZoomAuto()"
-        >
-          {{ Math.round(store.effectiveUiZoom * 100) }}%
-        </button>
-        <button
-          type="button"
-          title="放大界面 (Ctrl++)"
-          @click="store.adjustUiZoom(0.05)"
-        >
-          A+
-        </button>
-      </div>
-
-      <!-- Light / Soft-Dark / System (Auto) Brightness Switcher -->
-      <div class="mf-theme-switch" role="group" aria-label="界面明暗外观设置">
-        <button
-          type="button"
-          :class="{ active: store.themeMode === 'light' }"
-          title="明亮模式"
-          @click="switchTheme('light')"
-        >
-          ☀ 明
-        </button>
-        <button
-          type="button"
-          :class="{ active: store.themeMode === 'dark' }"
-          title="柔和暗色模式"
-          @click="switchTheme('dark')"
-        >
-          🌙 暗
-        </button>
-        <button
-          type="button"
-          :class="{ active: store.themeMode === 'system' }"
-          title="自动跟随系统明暗设置"
-          @click="switchTheme('system')"
-        >
-          🖥 自动
-        </button>
-      </div>
-
-      <button
-        type="button"
-        class="mf-header-btn"
-        :class="{ active: store.desktopNotifications }"
-        :title="
-          store.desktopNotifications
-            ? 'Windows 消息推送已开启：后台或非当前会话收到新回复时推送系统通知（点击关闭）'
-            : 'Windows 消息推送默认关闭（点击开启后台新回复系统通知）'
-        "
-        @click="store.toggleDesktopNotifications()"
-      >
-        {{ store.desktopNotifications ? "🔔 推送开" : "🔕 推送关" }}
-      </button>
 
       <button
         type="button"
