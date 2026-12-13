@@ -605,6 +605,25 @@ select {
   padding-bottom: 14px;
 }
 
+.mf-conversations { overflow-y: auto; min-height: 0; }
+.mf-conversations .mf-bot-row { gap: 6px; padding-left: 3px; }
+.mf-collapse-btn {
+  flex: 0 0 18px;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.mf-collapse-btn:hover { color: var(--accent-text); }
+.mf-conversations .mf-tree { overflow: visible; padding-bottom: 0; }
+.mf-private-projects {
+  margin: 5px 0 12px 12px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.mf-group-section { border-top: 1px solid var(--border); padding: 12px 0; }
+
 /* Bot Row */
 .mf-bot-row {
   display: flex;

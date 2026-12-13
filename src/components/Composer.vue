@@ -183,6 +183,7 @@ const slashQuery = computed(() => {
 });
 
 const filteredCommands = computed<SlashCommandItem[]>(() => {
+  if (store.activeBot?.api) return [];
   const q = slashQuery.value;
   return SLASH_COMMANDS.filter((cmd) => {
     if (cmd.groupOnly && !isGroupChat.value) return false;
@@ -630,7 +631,7 @@ onBeforeUnmount(() => {
         @change="handleFileSelect"
       />
 
-      <div class="mf-composer-tools">
+      <div v-if="!store.activeBot?.api" class="mf-composer-tools">
         <button
           type="button"
           class="mf-tool-btn"
@@ -659,7 +660,9 @@ onBeforeUnmount(() => {
         class="mf-textarea"
         rows="2"
         :placeholder="
-          isGroupChat
+          store.activeBot?.api
+            ? '输入文字发送给模型，Shift+Enter 换行'
+            : isGroupChat
             ? '输入消息（输入 / 呼出指令菜单，@ 点名 Bot，Enter 发送，Shift+Enter 换行）'
             : '输入私聊消息（输入 / 呼出指令菜单，Enter 发送，Shift+Enter 换行）'
         "

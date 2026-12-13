@@ -1,3 +1,4 @@
+mod api_chat;
 mod discovery;
 mod storage;
 mod updater;
@@ -320,6 +321,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            api_chat::check_api_profile,
+            api_chat::api_chat,
+            api_chat::cancel_api_chat,
             load_workbench_state,
             save_workbench_state,
             upsert_message,

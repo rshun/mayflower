@@ -1,5 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
+import { apiTurns, mentionsApi } from "@/services/apiChat";
+import { cancelApiChat, checkApiProfile, requestApiChat } from "@/utils/nativeBridge";
 import type {
   ActiveChatTarget,
   ActiveProgress,
@@ -243,7 +245,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const isSelectingMessages = ref<boolean>(false);
   const selectedMessageIds = ref<string[]>([]);
 
-  const appVersion = ref<string>("0.3.5");
+  const appVersion = ref<string>("0.3.6");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const checkingAppUpdate = ref<boolean>(false);
   const appUpdateModalOpen = ref<boolean>(false);
@@ -504,7 +506,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks
-    void getAppVersionNative("0.3.5").then((ver) => {
+    void getAppVersionNative("0.3.6").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -518,7 +520,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
-  function ensureBotConnection(bot: BotConfig): BotConnection {
+  async function checkApiBot(bot: BotConfig): Promise<void> {
+    if (!bot.api) return;
+    const rt = ensureRuntime(bot.id);
+    rt.botHandle = bot.api.handle;
+    rt.lastError = undefined;
+    rt.status = bot.enabled ? "connecting" : "offline";
+    if (!bot.enabled) return;
+    const profile = bot.api;
+    try {
+      await checkApiProfile(profile);
+      if (bots.value.find((b) => b.id === bot.id)?.api === profile) rt.status = "online";
+    } catch (err) {
+      if (bots.value.find((b) => b.id === bot.id)?.api !== profile) return;
+      rt.status = "error";
+      rt.lastError = String(err);
+    }
+  }
+
+  function ensureBotConnection(bot: BotConfig): BotConnection | undefined {
+    if (bot.api) {
+      void checkApiBot(bot);
+      return;
+    }
     const existing = connections.get(bot.id);
     if (existing) {
       existing.updateConfig(bot);
@@ -557,6 +581,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function syncAllConnections(): Promise<void> {
+    await Promise.all(bots.value.filter((bot) => bot.api).map(checkApiBot));
     for (const conn of connections.values()) {
       await conn.syncNow();
     }
@@ -1073,6 +1098,50 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return Array.from(found);
   }
 
+  const apiPending = new Map<string, string>();
+
+  async function runApiTurn(bot: BotConfig, chatId: string): Promise<void> {
+    if (!bot.api) return;
+    const key = `${bot.id}:${chatId}`;
+    const requestId = createId("api");
+    apiPending.set(key, requestId);
+    progressByKey[key] = {
+      botId: bot.id, chatId, progressId: requestId, displayName: bot.name,
+      text: "正在等待模型回复…", startedAt: Date.now(), updatedAt: Date.now(), cancelPhase: "idle",
+    };
+    try {
+      const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId);
+      const answer = await requestApiChat(bot.api, turns, requestId);
+      if (apiPending.get(key) !== requestId || !messagesByChat[chatId]) return;
+      await appendAndPersistMessage({
+        id: createId("amsg"), chatId, botId: bot.id, senderType: "bot",
+        senderName: bot.name, senderAvatar: bot.avatar, senderColor: bot.color,
+        text: answer, createdAt: new Date().toISOString(),
+      });
+      notifyIfInactive(chatId, bot.name, answer);
+    } catch (err) {
+      if (apiPending.get(key) === requestId) {
+        showToast(`${bot.name} 请求失败：${typeof err === "string" ? err : "请检查接入配置"}`, 6000);
+      }
+    } finally {
+      if (apiPending.get(key) === requestId) {
+        apiPending.delete(key);
+        delete progressByKey[key];
+        cancelPhaseByChat[chatId] = "idle";
+      }
+    }
+  }
+
+  function stopApiTurn(botId: string, chatId: string): void {
+    const key = `${botId}:${chatId}`;
+    const requestId = apiPending.get(key);
+    if (!requestId) return;
+    apiPending.delete(key);
+    delete progressByKey[key];
+    cancelPhaseByChat[chatId] = "idle";
+    void cancelApiChat(requestId).catch(() => showToast("已停止接收回复，远端请求可能仍在运行"));
+  }
+
   async function sendChatMessage(
     rawText: string,
     stagedFiles: File[] = [],
@@ -1087,9 +1156,29 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const targetBots = chatBots.value;
     const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
 
-    const onlineBots = targetBots.filter((b) => ensureRuntime(b.id).status === "online");
+    const mentions = extractMentions(text);
+    const apiBots = targetBots.filter((b) => b.api && (privateChat || mentionsApi(text, b.api.handle)));
+    for (const b of apiBots) {
+      const rt = ensureRuntime(b.id);
+      if (rt.status !== "online") {
+        showToast(rt.lastError || `请先启用并配置 ${b.name}`);
+        return false;
+      }
+      if (apiPending.has(`${b.id}:${target.chatId}`)) {
+        showToast(`${b.name} 仍在回复，请稍候或先停止请求`);
+        return false;
+      }
+      if (stagedFiles.length || text.startsWith("/")) {
+        showToast("直连和 API Bot 仅支持文字消息，不支持附件或本机 CLI 指令");
+        return false;
+      }
+    }
+    const localBots = targetBots.filter((b) => !b.api && ensureRuntime(b.id).status === "online" &&
+      (!apiBots.length || mentions.includes((ensureRuntime(b.id).botHandle || b.name).toLowerCase())));
+    const onlineBots = [...localBots, ...apiBots];
     if (onlineBots.length === 0) {
-      showToast("当前会话没有在线的 Bot，请先检查本地 agent-bot 是否已启动并启用连接。");
+      showToast(!privateChat && targetBots.some((b) => b.api)
+        ? "请使用 @点名选择要回复的 Bot" : "当前会话没有在线的 Bot，请检查连接。");
       return false;
     }
 
@@ -1104,11 +1193,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast("话题与项目不匹配，请重新选择话题");
         return false;
       }
-      if (!(await syncRequirementContext(target.requirementId))) {
+      if (localBots.length && !(await syncRequirementContext(target.requirementId))) {
         showToast("项目上下文同步失败，请检查 Bot 连接与目录设置。消息未发送。");
         return false;
       }
-      if (proj.writeDirs.length > 0) {
+      if (localBots.length && proj.writeDirs.length > 0) {
         const res = await acquireProjectWriteLock(proj.id, req.id, req.title, forceLockOverride);
         if (!res.acquired && res.holder) {
           projectLocks[proj.id] = res.holder;
@@ -1125,7 +1214,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const messageId = createId("umsg");
     if (activeChatId.value === target.chatId) replyDraft.value = null;
-    const mentions = extractMentions(text);
 
     // Upload staged files per target bot & retain first preview metadata for local bubble
     const attachmentsByBot = new Map<string, string[]>();
@@ -1151,6 +1239,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const localMsg: ChatMessage = {
       id: messageId,
+      apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
       chatId: target.chatId,
       senderType: "user",
       senderName: "你",
@@ -1163,6 +1252,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
+        if (bot.api) {
+          void runApiTurn(bot, target.chatId);
+          return;
+        }
         const conn = connections.get(bot.id);
         if (!conn) throw new Error("Bot 已断开连接");
         await conn.sendMessage({
@@ -1232,6 +1325,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
 
+    for (const b of targetBots) {
+      if (b.api) stopApiTurn(b.id, target.chatId);
+    }
     await Promise.allSettled(
       targetBots
         .filter((b) => ensureRuntime(b.id).status === "online")
@@ -1248,7 +1344,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const privateChat = proj.groupId.startsWith("dm:");
     const memberSet = new Set(group.value.botIds);
     const list = bots.value.filter((b) =>
-      (!onlyBotIds || onlyBotIds.includes(b.id)) &&
+      !b.api && (!onlyBotIds || onlyBotIds.includes(b.id)) &&
       (!privateChat || dmChatId(b.id) === proj.groupId),
     );
 
@@ -1419,7 +1515,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (!target || !target.enabled) return;
         const rt = ensureRuntime(botId);
         if (rt.status !== "online") {
-          ensureBotConnection(target).connect();
+          ensureBotConnection(target)?.connect();
         }
       }, delay);
     }
@@ -1547,12 +1643,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (!group.value.botIds.includes(created.id)) {
         group.value.botIds.push(created.id);
       }
-      ensureBotConnection(created);
+      ensureBotConnection(bots.value[bots.value.length - 1]);
     }
     await saveState();
   }
 
   async function deleteBot(botId: string): Promise<void> {
+    for (const p of Object.values(progressByKey)) {
+      if (p.botId === botId) stopApiTurn(botId, p.chatId);
+    }
     const conn = connections.get(botId);
     if (conn) {
       conn.disconnect(true);
@@ -2050,6 +2149,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     activeProgressList,
     activeCancelPhase,
     groupBots,
+    projectScope,
     scopedProjects,
     isPrivate,
     selectProjectHome,

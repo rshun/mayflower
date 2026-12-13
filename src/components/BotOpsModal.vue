@@ -55,7 +55,7 @@ const directCLI = computed(() => {
 const canUpdateCLI = computed(() => {
   const info = upgradeInfo.value;
   return info?.cli_supported && info.cli_writable && !info.cli_error &&
-    (info.cli_update_available || directCLI.value);
+    info.cli_update_available;
 });
 const canUpdateBot = computed(() => upgradeInfo.value?.bot_update_available && upgradeInfo.value.bot_writable);
 const hasAnyUpdate = computed(() => canUpdateBot.value || canUpdateCLI.value);
@@ -478,10 +478,10 @@ onBeforeUnmount(() => {
                 v-if="upgradeInfo.cli_supported"
                 type="button"
                 class="mf-mini-btn"
-                :disabled="upgradeBusy || !canUpdateCLI"
+                :disabled="upgradeBusy || !(canUpdateCLI || (directCLI && upgradeInfo.cli_writable && !upgradeInfo.cli_error))"
                 @click="handleRunUpgrade('cli')"
               >
-                {{ runningUpgrade === "cli" ? "正在更新 CLI…" : directCLI ? "检查并更新 CLI" : "仅升级 CLI" }}
+                {{ runningUpgrade === "cli" ? "正在更新 CLI…" : directCLI ? "按需检查并安装（如有更新）" : "仅升级 CLI" }}
               </button>
               <span
                 v-if="upgradeInfo.auto_upgrade"

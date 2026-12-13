@@ -6,7 +6,15 @@ export type ButtonStyle = "secondary" | "primary" | "success" | "danger";
 export type ThemeMode = "light" | "dark" | "system";
 export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
 
+export interface ApiProfile {
+  provider: "deepseek" | "compatible" | "codex" | "antigravity" | "grok" | "opencode";
+  keyEnv: string;
+  model: string;
+  handle: string;
+}
+
 export interface BotConfig {
+  api?: ApiProfile;
   id: string;
   name: string;
   avatar: string;
@@ -185,6 +193,7 @@ export interface ReplyQuote {
 }
 
 export interface ChatMessage {
+  apiRecipients?: string[];
   id: string;
   chatId: string;
   botId?: string;
