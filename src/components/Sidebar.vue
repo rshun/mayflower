@@ -840,6 +840,16 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
+              void store.selectRequirement(contextMenu.req.id).then(() => store.requestOpenTopicModelPicker());
+              closeContextMenu();
+            "
+          >
+            <span>🧠 话题模型</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
               emit('open-preset-modal', {
                 scope: 'topic',
                 chatId: contextMenu.req.chatId,

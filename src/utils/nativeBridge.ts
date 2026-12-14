@@ -6,13 +6,19 @@ import type {
   AppUpdateCheckInfo,
   AppUpdateProgressPayload,
   ChatMessage,
+  DetectedExtensionPaths,
   DiscoveredAiProject,
   DiscoveredLocalBot,
+  ExtensionsConfig,
+  McpProbeResult,
+  McpServerSummary,
   PersistedWorkbenchState,
   ProjectFileContent,
   ProjectFileEntry,
   ProjectWriteLock,
   SearchHit,
+  SkillContent,
+  SkillSummary,
   WindowZoomMetrics,
 } from "@/types/workbench";
 
@@ -75,6 +81,7 @@ export async function requestApiChat(
   requestId: string,
   onChunk?: (chunk: ApiChatChunkEvent) => void,
   workDir?: string,
+  enableMcp?: boolean,
 ): Promise<ApiChatResult> {
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
@@ -82,6 +89,7 @@ export async function requestApiChat(
       messages,
       requestId,
       workDir: workDir || null,
+      enableMcp: Boolean(enableMcp),
     });
   }
   const { listen } = await import("@tauri-apps/api/event");
@@ -96,10 +104,94 @@ export async function requestApiChat(
       messages,
       requestId,
       workDir: workDir || null,
+      enableMcp: Boolean(enableMcp),
     });
   } finally {
     unlisten();
   }
+}
+
+export function defaultExtensionsConfig(): ExtensionsConfig {
+  return {
+    skillsDirs: ["~/.gemini/config/skills", "~/.agents/skills", "~/.mayflower/skills"],
+    mcpConfigPath: "~/.mayflower/mcp_config.json",
+    disabledSkills: [],
+    disabledMcpServers: [],
+    autoInjectSkillIndex: true,
+    enableApiMcpTools: true,
+    includeProjectSkills: true,
+  };
+}
+
+export async function getExtensionsConfigNative(): Promise<ExtensionsConfig> {
+  if (!isTauriRuntime()) return defaultExtensionsConfig();
+  return tauriInvoke<ExtensionsConfig>("get_extensions_config");
+}
+
+export async function saveExtensionsConfigNative(
+  config: ExtensionsConfig,
+): Promise<ExtensionsConfig> {
+  if (!isTauriRuntime()) return config;
+  return tauriInvoke<ExtensionsConfig>("save_extensions_config", { config });
+}
+
+export async function detectCommonExtensionPathsNative(): Promise<DetectedExtensionPaths> {
+  if (!isTauriRuntime()) {
+    return { configPath: "~/.mayflower/extensions.json", configExists: false, items: [] };
+  }
+  return tauriInvoke<DetectedExtensionPaths>("detect_common_extension_paths");
+}
+
+export async function listSkillsNative(workDir?: string): Promise<SkillSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke<SkillSummary[]>("list_skills", { workDir: workDir?.trim() || null });
+}
+
+export async function readSkillNative(name: string, workDir?: string): Promise<SkillContent> {
+  if (!isTauriRuntime()) {
+    throw new Error("读取 Skill 需要 Mayflower 桌面版");
+  }
+  return tauriInvoke<SkillContent>("read_skill", {
+    name,
+    workDir: workDir?.trim() || null,
+  });
+}
+
+export async function listMcpServersNative(): Promise<McpServerSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke<McpServerSummary[]>("list_mcp_servers");
+}
+
+export async function probeMcpServerNative(serverName: string): Promise<McpProbeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("探测 MCP 服务需要 Mayflower 桌面版");
+  }
+  return tauriInvoke<McpProbeResult>("probe_mcp_server", { serverName });
+}
+
+export async function openExtensionPathNative(
+  targetKind: "extensions_config" | "mcp_config" | "skills_dir",
+  pathOverride?: string,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("浏览器预览模式不支持打开本地目录或配置文件");
+  }
+  return tauriInvoke<string>("open_extension_path", {
+    targetKind,
+    pathOverride: pathOverride?.trim() || null,
+  });
+}
+
+export async function pickJsonFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: "选择 MCP 配置文件 (JSON)",
+    filters: [{ name: "JSON 配置文件", extensions: ["json"] }],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function listProjectFilesNative(
@@ -495,7 +587,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.4.5"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.5.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -507,7 +599,7 @@ export async function getAppVersionNative(fallback = "0.4.5"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.4.5"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.5.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

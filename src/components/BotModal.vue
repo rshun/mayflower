@@ -94,8 +94,16 @@ function applyPreset(): void {
   urlChangeConfirmed.value = false;
   systemPrompt.value = "";
   if (isDirect(mode.value)) {
+    const directAppearances: Record<string, { avatar: string; color: string }> = {
+      codex: { avatar: "⚡", color: "#10a37f" },
+      antigravity: { avatar: "🚀", color: "#3b82f6" },
+      grok: { avatar: "🌌", color: "#f59e0b" },
+      opencode: { avatar: "🧩", color: "#8b5cf6" },
+    };
+    const appearance = directAppearances[mode.value] ?? { avatar: "🤖", color: "#4f8cff" };
     name.value = directEngines[mode.value];
-    avatar.value = "🤖";
+    avatar.value = appearance.avatar;
+    color.value = appearance.color;
     model.value = "";
     keyEnv.value = "";
     baseUrl.value = "";
@@ -105,6 +113,7 @@ function applyPreset(): void {
   const deepseek = mode.value === "deepseek";
   name.value = deepseek ? "DeepSeek" : "";
   avatar.value = deepseek ? "🐋" : "🤖";
+  color.value = deepseek ? "#0ea5e9" : "#4f8cff";
   model.value = deepseek ? "deepseek-chat" : "";
   authMode.value = "stored";
   keyEnv.value = deepseek ? "DEEPSEEK_API_KEY" : "MY_AI_API_KEY";

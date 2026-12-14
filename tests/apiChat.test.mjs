@@ -4,6 +4,7 @@ import {
   apiProfileError,
   apiTurns,
   buildAttachmentTextBlock,
+  buildSkillSystemSection,
   clampUiZoom,
   computeAutoZoom,
   dedupeAttachmentBlocksInTurns,
@@ -20,6 +21,10 @@ import {
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
+  parseHexRgb,
+  resolveEffectiveBotModel,
+  resolveGroupBotColors,
+  resolveMessageBotColor,
   resolveOrderedTargetBots,
   splitAttachmentTextBlocks,
   stripAttachmentTextBlocks,
@@ -364,4 +369,77 @@ test("resolveOrderedTargetBots preserves explicit user click order and filterCha
     filterChatMessagesByBots(msgs, ["b3"], { includeUser: true }).map((m) => m.id),
     ["u1", "m3"],
   );
+});
+
+test("group bot tint colors distinguish duplicate colors and parse hex RGB", () => {
+  assert.equal(parseHexRgb("#abc"), "170, 187, 204");
+  assert.equal(parseHexRgb("#10a37f"), "16, 163, 127");
+  assert.equal(parseHexRgb("invalid"), null);
+
+  const map = resolveGroupBotColors([
+    { id: "b1", color: "#4f8cff" },
+    { id: "b2", color: "#4f8cff" },
+    { id: "b3", color: "#10a37f" },
+    { id: "b4" },
+  ]);
+  assert.equal(map.b1.hex, "#4f8cff");
+  assert.equal(map.b3.hex, "#10a37f");
+  const distinctHexes = new Set(Object.values(map).map((v) => v.hex));
+  assert.equal(distinctHexes.size, 4);
+
+  assert.equal(resolveMessageBotColor("b2", map).hex, map.b2.hex);
+  assert.equal(resolveMessageBotColor("unknown", map, "#ef4444").rgb, "239, 68, 68");
+});
+
+test("resolveEffectiveBotModel follows topic > project > bot precedence including explicit CLI default", () => {
+  const apiBot = {
+    id: "b_api",
+    api: { provider: "deepseek", keyEnv: "", model: "deepseek-chat", handle: "ds" },
+  };
+  const directBot = {
+    id: "b_cli",
+    api: { provider: "codex", keyEnv: "", model: "gpt-5", handle: "codex-cli" },
+  };
+  const projectOverrides = {
+    p1: { b_api: "deepseek-reasoner", b_cli: "o3" },
+  };
+  const topicOverrides = {
+    c1: { b_api: "deepseek-v3", b_cli: "" },
+  };
+
+  assert.deepEqual(resolveEffectiveBotModel(apiBot, { chatId: "c1", projectId: "p1", topicOverrides, projectOverrides }), {
+    model: "deepseek-v3",
+    displayLabel: "deepseek-v3",
+    source: "topic",
+  });
+  assert.deepEqual(resolveEffectiveBotModel(directBot, { chatId: "c1", projectId: "p1", topicOverrides, projectOverrides }), {
+    model: "",
+    displayLabel: "CLI 默认模型",
+    source: "topic",
+  });
+  assert.deepEqual(resolveEffectiveBotModel(apiBot, { chatId: "c2", projectId: "p1", topicOverrides, projectOverrides }), {
+    model: "deepseek-reasoner",
+    displayLabel: "deepseek-reasoner",
+    source: "project",
+  });
+  assert.deepEqual(resolveEffectiveBotModel(apiBot, { chatId: "c2", projectId: "p2", topicOverrides, projectOverrides }), {
+    model: "deepseek-chat",
+    displayLabel: "deepseek-chat",
+    source: "bot",
+  });
+});
+
+test("buildSkillSystemSection injects active skill content and deduplicates index", () => {
+  const text = buildSkillSystemSection({
+    autoIndexSkills: [
+      { name: "code-review", description: "Review code" },
+      { name: "deploy-check", description: "Verify release" },
+    ],
+    activeSkills: [{ name: "code-review", content: "1. Check bugs\n2. Check tests" }],
+  });
+  assert.ok(text.includes("### Skill: code-review"));
+  assert.ok(text.includes("1. Check bugs"));
+  assert.ok(text.includes("- `deploy-check`: Verify release"));
+  assert.ok(!text.includes("- `code-review`:"));
+  assert.equal(buildSkillSystemSection({ autoIndexSkills: [], activeSkills: [] }), "");
 });

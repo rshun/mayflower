@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
+import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ProjectItem } from "@/types/workbench";
-import { pickLocalDirectory } from "@/utils/nativeBridge";
+import type { BotConfig, ProjectItem } from "@/types/workbench";
+import { listApiModels, pickLocalDirectory } from "@/utils/nativeBridge";
 import { ICON_CATEGORIES, projectIcon } from "@/utils/icons";
+import { displayBotModelLabel, isDirect, isDirectModelDefault, validateDirectModel } from "@/services/apiChat";
 
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -19,6 +21,19 @@ const background = ref("");
 const writeDirsText = ref("");
 const archived = ref(false);
 const confirmingDelete = ref(false);
+const projectModelDrafts = reactive<Record<string, string>>({});
+const refreshingBotModels = reactive<Record<string, boolean>>({});
+const MODEL_INHERIT = "__inherit__";
+
+const targetScope = computed(() => props.editingProject?.groupId ?? store.projectScope);
+const scopedApiBots = computed<BotConfig[]>(() => {
+  if (targetScope.value.startsWith("dm:")) {
+    const botId = targetScope.value.slice(3);
+    const bot = store.bots.find((b) => b.id === botId);
+    return bot?.api ? [bot] : [];
+  }
+  return store.groupBots.filter((b) => Boolean(b.api));
+});
 
 const categoryIcons = computed(() => {
   const found = ICON_CATEGORIES.find((c) => c.id === activeIconCat.value);
@@ -48,6 +63,19 @@ watch(
       archived.value = false;
     }
     activeIconCat.value = ICON_CATEGORIES.find((cat) => cat.icons.includes(icon.value))?.id ?? "dev";
+    for (const k of Object.keys(projectModelDrafts)) {
+      delete projectModelDrafts[k];
+    }
+    const existingOverrides = props.editingProject
+      ? store.projectModelOverrides[props.editingProject.id] || {}
+      : {};
+    for (const bot of scopedApiBots.value) {
+      if (Object.prototype.hasOwnProperty.call(existingOverrides, bot.id)) {
+        projectModelDrafts[bot.id] = existingOverrides[bot.id] ?? "";
+      } else {
+        projectModelDrafts[bot.id] = MODEL_INHERIT;
+      }
+    }
     if (props.open) nextTick(() => nameInput.value?.focus());
   },
   { immediate: true },
@@ -99,6 +127,22 @@ async function handleDeleteProject(): Promise<void> {
   emit("close");
 }
 
+async function refreshProjectBotModels(bot: BotConfig): Promise<void> {
+  if (!bot.api || refreshingBotModels[bot.id]) return;
+  refreshingBotModels[bot.id] = true;
+  try {
+    const models = await listApiModels(bot.api);
+    await store.updateBotCachedModels(bot.id, models);
+    if (models.length === 0) {
+      store.showToast("未返回可用模型列表，可手动输入模型 ID");
+    }
+  } catch (err) {
+    store.showToast(err instanceof Error ? err.message : String(err));
+  } finally {
+    refreshingBotModels[bot.id] = false;
+  }
+}
+
 async function handleSave(): Promise<void> {
   if (icon.value.trim() && projectIcon(icon.value) !== icon.value.trim()) {
     store.showToast("项目图标只能填写一个字符或 Emoji");
@@ -108,11 +152,22 @@ async function handleSave(): Promise<void> {
     store.showToast("请输入项目名称");
     return;
   }
+  for (const bot of scopedApiBots.value) {
+    if (!bot.api) continue;
+    const draft = projectModelDrafts[bot.id] ?? MODEL_INHERIT;
+    if (draft !== MODEL_INHERIT && isDirect(bot.api.provider)) {
+      const err = validateDirectModel(draft);
+      if (err) {
+        store.showToast(`${bot.name}：${err}`);
+        return;
+      }
+    }
+  }
   const writeDirs = writeDirsText.value
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  await store.saveProject({
+  const saved = await store.saveProject({
     id: props.editingProject?.id,
     name: name.value.trim(),
     icon: icon.value.trim() || "📁",
@@ -121,6 +176,15 @@ async function handleSave(): Promise<void> {
     writeDirs,
     archived: archived.value,
   });
+  for (const bot of scopedApiBots.value) {
+    if (!bot.api) continue;
+    const draft = projectModelDrafts[bot.id] ?? MODEL_INHERIT;
+    if (draft === MODEL_INHERIT) {
+      await store.setProjectBotModel(saved.id, bot.id, null);
+    } else if (isDirect(bot.api.provider) || draft.trim()) {
+      await store.setProjectBotModel(saved.id, bot.id, draft);
+    }
+  }
   store.showToast(props.editingProject ? "项目设置已更新" : "已新建工作项目");
   emit("close");
 }
@@ -211,6 +275,77 @@ async function handleSave(): Promise<void> {
                 class="mf-textarea-field"
                 placeholder="仅列入此名单的目录允许 Bot 写入，不同项目之间完全隔离"
               />
+            </div>
+
+            <div class="mf-field">
+              <div class="mf-label-row">
+                <label>🧠 项目级默认模型（本项目下所有话题继承）</label>
+              </div>
+              <div v-if="scopedApiBots.length > 0" class="mf-project-models-list">
+                <div v-for="bot in scopedApiBots" :key="bot.id" class="mf-project-model-row">
+                  <div class="mf-project-model-bot">
+                    <BotAvatar :bot-id="bot.id" />
+                    <span>{{ bot.name }}</span>
+                  </div>
+                  <div class="mf-project-model-controls">
+                    <select
+                      :value="
+                        projectModelDrafts[bot.id] === MODEL_INHERIT
+                          ? MODEL_INHERIT
+                          : isDirect(bot.api!.provider) && isDirectModelDefault(projectModelDrafts[bot.id])
+                            ? ''
+                            : (bot.api?.cachedModels ?? []).includes(projectModelDrafts[bot.id] || '')
+                              ? projectModelDrafts[bot.id]
+                              : '__custom__'
+                      "
+                      class="mf-input mf-project-model-select"
+                      @change="
+                        (ev) => {
+                          const v = (ev.target as HTMLSelectElement).value;
+                          if (v !== '__custom__') {
+                            projectModelDrafts[bot.id] = v;
+                          } else if (projectModelDrafts[bot.id] === MODEL_INHERIT) {
+                            projectModelDrafts[bot.id] = bot.api?.model || '';
+                          }
+                        }
+                      "
+                    >
+                      <option :value="MODEL_INHERIT">
+                        跟随 Bot 默认（{{ displayBotModelLabel(bot.api!) }}）
+                      </option>
+                      <option v-if="isDirect(bot.api!.provider)" value="">CLI 默认模型</option>
+                      <option
+                        v-for="m in bot.api?.cachedModels ?? []"
+                        :key="m"
+                        :value="m"
+                      >
+                        {{ m }}
+                      </option>
+                      <option value="__custom__">自定义模型 ID…</option>
+                    </select>
+                    <input
+                      v-if="projectModelDrafts[bot.id] !== MODEL_INHERIT"
+                      v-model="projectModelDrafts[bot.id]"
+                      type="text"
+                      class="mf-input mf-project-model-input"
+                      :placeholder="isDirect(bot.api!.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                    />
+                    <button
+                      v-if="bot.api!.provider !== 'codex'"
+                      type="button"
+                      class="mf-mini-btn"
+                      :disabled="refreshingBotModels[bot.id]"
+                      title="刷新可用模型列表"
+                      @click="refreshProjectBotModels(bot)"
+                    >
+                      {{ refreshingBotModels[bot.id] ? "…" : "↻" }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="mf-muted">
+                当前作用域暂无直连/API Bot（本地托管 agent-bot 请在对话中通过 /model 指令切换模型）。
+              </div>
             </div>
 
             <label v-if="editingProject" class="mf-checkbox-line">

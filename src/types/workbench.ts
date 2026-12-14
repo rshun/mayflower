@@ -332,6 +332,8 @@ export interface PersistedWorkbenchState {
   shareGroupContextByChat?: Record<string, boolean>;
   multiBotDispatchMode?: MultiBotDispatchMode;
   dmGroupFolded?: boolean;
+  projectModelOverrides?: Record<string, Record<string, string>>;
+  topicModelOverrides?: Record<string, Record<string, string>>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];
@@ -372,4 +374,72 @@ export interface BotMetaResponse {
   version: string;
   group_bus_enabled: boolean;
   latest_seq: number;
+}
+
+export interface ExtensionsConfig {
+  skillsDirs: string[];
+  mcpConfigPath: string;
+  disabledSkills: string[];
+  disabledMcpServers: string[];
+  autoInjectSkillIndex: boolean;
+  enableApiMcpTools: boolean;
+  includeProjectSkills: boolean;
+}
+
+export interface DetectedExtensionPathItem {
+  label: string;
+  path: string;
+  resolvedPath: string;
+  exists: boolean;
+  kind: "skills_dir" | "mcp_file";
+}
+
+export interface DetectedExtensionPaths {
+  configPath: string;
+  configExists: boolean;
+  items: DetectedExtensionPathItem[];
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  scope: "project" | "global";
+  sourceDir: string;
+  skillDir: string;
+  enabled: boolean;
+}
+
+export interface SkillContent {
+  name: string;
+  description: string;
+  scope: "project" | "global";
+  content: string;
+  truncated: boolean;
+}
+
+export interface McpServerSummary {
+  name: string;
+  transport: "stdio" | "http";
+  commandPreview?: string | null;
+  urlPreview?: string | null;
+  envKeyNames: string[];
+  headerKeyNames: string[];
+  enabled: boolean;
+  configDisabled: boolean;
+  configError?: string | null;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  serverName: string;
+  transport: string;
+  tools: McpToolInfo[];
+  latencyMs: number;
+  error?: string | null;
 }

@@ -1,9 +1,9 @@
 #[path = "direct.rs"]
 mod direct;
-use crate::{secrets, AppState};
+use crate::{extensions, mcp_client, secrets, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -115,6 +115,22 @@ pub(super) fn emit_status_reset(app: Option<&AppHandle>, request_id: &str, statu
             delta: None,
             reasoning_delta: None,
             reset: Some(true),
+            status_text: Some(status_text.to_owned()),
+        },
+    );
+}
+
+pub(super) fn emit_status(app: Option<&AppHandle>, request_id: &str, status_text: &str) {
+    let Some(handle) = app else {
+        return;
+    };
+    let _ = handle.emit(
+        "api-chat-chunk",
+        ApiChatChunkEvent {
+            request_id: request_id.to_owned(),
+            delta: None,
+            reasoning_delta: None,
+            reset: None,
             status_text: Some(status_text.to_owned()),
         },
     );
@@ -402,6 +418,7 @@ fn redact(text: &str, key: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn parse_non_stream_json(body: &str, key: &str, duration_ms: u64) -> Result<ApiChatResult, String> {
     let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
     let msg = &data["choices"][0]["message"];
@@ -420,6 +437,97 @@ fn parse_non_stream_json(body: &str, key: &str, duration_ms: u64) -> Result<ApiC
         reasoning,
         usage: extract_usage(&data),
         duration_ms,
+    })
+}
+
+#[derive(Default, Clone)]
+struct AccumulatedToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct RoundOutcome {
+    content: String,
+    reasoning: Option<String>,
+    usage: Option<ApiChatUsage>,
+    tool_calls: Vec<AccumulatedToolCall>,
+}
+
+fn merge_usage(acc: Option<ApiChatUsage>, next: Option<ApiChatUsage>) -> Option<ApiChatUsage> {
+    match (acc, next) {
+        (None, n) => n,
+        (a, None) => a,
+        (Some(a), Some(b)) => Some(ApiChatUsage {
+            input_tokens: match (a.input_tokens, b.input_tokens) {
+                (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+            output_tokens: match (a.output_tokens, b.output_tokens) {
+                (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+            total_tokens: match (a.total_tokens, b.total_tokens) {
+                (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+        }),
+    }
+}
+
+fn parse_non_stream_round(body: &str, key: &str) -> Result<RoundOutcome, String> {
+    let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
+    let msg = &data["choices"][0]["message"];
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for (idx, tc) in arr.iter().enumerate() {
+            let name = tc["function"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let id = tc["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let arguments = match &tc["function"]["arguments"] {
+                Value::String(s) => s.clone(),
+                v if !v.is_null() => v.to_string(),
+                _ => "{}".to_owned(),
+            };
+            tool_calls.push(AccumulatedToolCall {
+                id,
+                name,
+                arguments: redact(&arguments, key),
+            });
+        }
+    }
+    let answer = msg["content"]
+        .as_str()
+        .map(|s| redact(s, key))
+        .unwrap_or_default();
+    if answer.trim().is_empty() && tool_calls.is_empty() {
+        return Err("接口未返回文字，请检查模型是否支持 Chat Completions".into());
+    }
+    let reasoning = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(|v| v.as_str())
+        .map(|s| redact(s, key))
+        .filter(|s| !s.trim().is_empty());
+    Ok(RoundOutcome {
+        content: answer,
+        reasoning,
+        usage: extract_usage(&data),
+        tool_calls,
     })
 }
 
@@ -528,6 +636,7 @@ fn complete(
     id: String,
     data_dir: &Path,
     work_dir: Option<&str>,
+    enable_mcp: bool,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     if direct::supported(&profile.provider) {
@@ -535,9 +644,23 @@ fn complete(
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
     let url = endpoint(&base)?;
-    send(profile, messages, id, url, key, app)
+    let mcp_hub = if enable_mcp {
+        let cfg = extensions::load_extensions_config();
+        if cfg.enable_api_mcp_tools {
+            extensions::parse_mcp_servers_from_file(&cfg)
+                .ok()
+                .map(|servers| mcp_client::ActiveMcpHub::connect_enabled(&servers))
+                .filter(|hub| !hub.is_empty())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    send_with_mcp(profile, messages, id, url, key, mcp_hub, app)
 }
 
+#[allow(dead_code)]
 fn send(
     profile: ApiProfile,
     messages: Vec<Turn>,
@@ -546,15 +669,29 @@ fn send(
     key: String,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
-    let started = Instant::now();
-    let (api_messages, has_images) = build_api_messages_json(&messages)?;
+    send_with_mcp(profile, messages, id, url, key, None, app)
+}
+
+fn execute_chat_round(
+    profile: &ApiProfile,
+    working_messages: &[Value],
+    has_images: bool,
+    tools: Option<&[Value]>,
+    id: &str,
+    url: &str,
+    key: &str,
+    app: Option<&AppHandle>,
+) -> Result<RoundOutcome, (String, bool)> {
     let mut payload = json!({
         "model": profile.model,
         "stream": true,
-        "messages": api_messages
+        "messages": working_messages
     });
     if profile.provider == "deepseek" {
         payload["stream_options"] = json!({ "include_usage": true });
+    }
+    if let Some(t) = tools.filter(|arr| !arr.is_empty()) {
+        payload["tools"] = json!(t);
     }
     let body = payload.to_string();
     let max_body = if has_images {
@@ -563,26 +700,27 @@ fn send(
         512 * 1024
     };
     if body.len() > max_body {
-        return Err("对话或附件过长，请新建上下文或精简内容".into());
+        return Err(("对话或附件过长，请新建上下文或精简内容".into(), false));
     }
     // Neither the key nor the prompt goes into process arguments, files or logs.
     let config = format!(
         "header = \"Authorization: Bearer {key}\"\ndata-binary = {}\n",
         json!(body)
     );
-    let cmd = curl_command(&url, &profile.key_env, true)?;
+    let cmd = curl_command(url, &profile.key_env, true).map_err(|e| (e, false))?;
 
-    let req_id_emit = id.clone();
-    let key_clone = key.clone();
+    let req_id_emit = id.to_owned();
+    let key_clone = key.to_owned();
     let mut saw_sse = false;
     let mut stream_err = false;
     let mut content_acc = String::new();
     let mut reasoning_acc = String::new();
     let mut usage_acc: Option<ApiChatUsage> = None;
+    let mut tool_calls_map: BTreeMap<u64, AccumulatedToolCall> = BTreeMap::new();
 
     let raw = exchange_streaming(
         cmd,
-        id,
+        id.to_owned(),
         config,
         "无法启动系统 curl",
         "连接失败或超时，请检查网络与 API 地址",
@@ -620,6 +758,21 @@ fn send(
                 .and_then(|v| v.as_str())
                 .map(|s| redact(s, &key_clone))
                 .filter(|s| !s.is_empty());
+            if let Some(tcs) = delta_obj.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let entry = tool_calls_map.entry(idx).or_default();
+                    if let Some(tc_id) = tc.get("id").and_then(|v| v.as_str()) {
+                        entry.id.push_str(tc_id);
+                    }
+                    if let Some(fn_name) = tc["function"]["name"].as_str() {
+                        entry.name.push_str(fn_name);
+                    }
+                    if let Some(fn_args) = tc["function"]["arguments"].as_str() {
+                        entry.arguments.push_str(&redact(fn_args, &key_clone));
+                    }
+                }
+            }
             if let Some(ref d) = delta {
                 content_acc.push_str(d);
             }
@@ -628,23 +781,45 @@ fn send(
             }
             emit_chunk(app, &req_id_emit, delta, r_delta);
         },
-    )?;
+    )
+    .map_err(|e| (e, false))?;
 
-    let duration_ms = started.elapsed().as_millis() as u64;
-    let raw_str = std::str::from_utf8(&raw).map_err(|_| "响应编码无效")?;
+    let raw_str = std::str::from_utf8(&raw).map_err(|_| ("响应编码无效".into(), false))?;
     let (resp_body, code) = raw_str
         .rsplit_once(STATUS_MARKER)
-        .ok_or("API 未返回有效响应")?;
-    http_code_error(code)?;
+        .ok_or_else(|| ("API 未返回有效响应".into(), false))?;
+    let trimmed_code = code.trim();
+    if let Err(err) = http_code_error(trimmed_code) {
+        let can_retry_without_tools = tools.is_some() && matches!(trimmed_code, "400" | "422");
+        return Err((err, can_retry_without_tools));
+    }
 
     if saw_sse {
-        if stream_err && content_acc.trim().is_empty() {
-            return Err("API 流式响应返回错误，请检查模型和额度".into());
+        let tool_calls: Vec<AccumulatedToolCall> = tool_calls_map
+            .into_values()
+            .enumerate()
+            .filter_map(|(pos, mut tc)| {
+                let clean_name = tc.name.trim().to_owned();
+                if clean_name.is_empty() {
+                    return None;
+                }
+                tc.name = clean_name;
+                if tc.id.trim().is_empty() {
+                    tc.id = format!("call_{pos}");
+                }
+                Some(tc)
+            })
+            .collect();
+        if stream_err && content_acc.trim().is_empty() && tool_calls.is_empty() {
+            return Err(("API 流式响应返回错误，请检查模型和额度".into(), false));
         }
-        if content_acc.trim().is_empty() {
-            return Err("接口未返回文字，请检查模型是否支持 Chat Completions".into());
+        if content_acc.trim().is_empty() && tool_calls.is_empty() {
+            return Err((
+                "接口未返回文字，请检查模型是否支持 Chat Completions".into(),
+                false,
+            ));
         }
-        return Ok(ApiChatResult {
+        return Ok(RoundOutcome {
             content: content_acc,
             reasoning: if reasoning_acc.trim().is_empty() {
                 None
@@ -652,11 +827,139 @@ fn send(
                 Some(reasoning_acc)
             },
             usage: usage_acc,
-            duration_ms,
+            tool_calls,
         });
     }
 
-    parse_non_stream_json(resp_body, &key, duration_ms)
+    parse_non_stream_round(resp_body, key).map_err(|e| (e, false))
+}
+
+fn send_with_mcp(
+    profile: ApiProfile,
+    messages: Vec<Turn>,
+    id: String,
+    url: String,
+    key: String,
+    mut mcp_hub: Option<mcp_client::ActiveMcpHub>,
+    app: Option<&AppHandle>,
+) -> Result<ApiChatResult, String> {
+    let started = Instant::now();
+    let (mut working_messages, has_images) = build_api_messages_json(&messages)?;
+    let mut total_reasoning = String::new();
+    let mut total_usage: Option<ApiChatUsage> = None;
+    let mut use_tools = mcp_hub.as_ref().is_some_and(|h| !h.is_empty());
+    const MAX_TOOL_ROUNDS: usize = 6;
+
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let tools_slice = if use_tools && round < MAX_TOOL_ROUNDS {
+            mcp_hub.as_ref().map(|h| h.openai_tools())
+        } else {
+            None
+        };
+        let outcome = match execute_chat_round(
+            &profile,
+            &working_messages,
+            has_images,
+            tools_slice,
+            &id,
+            &url,
+            &key,
+            app,
+        ) {
+            Ok(out) => out,
+            Err((err, can_retry)) => {
+                if can_retry && round == 0 {
+                    use_tools = false;
+                    emit_status(app, &id, "当前模型不支持工具调用，已自动切换为纯对话模式…");
+                    execute_chat_round(
+                        &profile,
+                        &working_messages,
+                        has_images,
+                        None,
+                        &id,
+                        &url,
+                        &key,
+                        app,
+                    )
+                    .map_err(|(e, _)| e)?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        total_usage = merge_usage(total_usage, outcome.usage);
+        if let Some(ref r) = outcome.reasoning {
+            if !total_reasoning.is_empty() {
+                total_reasoning.push_str("\n\n");
+            }
+            total_reasoning.push_str(r);
+        }
+
+        if outcome.tool_calls.is_empty() || round >= MAX_TOOL_ROUNDS {
+            let final_content = if outcome.content.trim().is_empty() {
+                return Err("接口未返回最终文字回复".into());
+            } else {
+                outcome.content
+            };
+            return Ok(ApiChatResult {
+                content: final_content,
+                reasoning: if total_reasoning.trim().is_empty() {
+                    None
+                } else {
+                    Some(total_reasoning)
+                },
+                usage: total_usage,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+
+        let Some(ref mut hub) = mcp_hub else {
+            return Err("模型请求了未启用的 MCP 工具".into());
+        };
+        let tc_json: Vec<Value> = outcome
+            .tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.as_str() }
+                    }
+                })
+            })
+            .collect();
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": if outcome.content.is_empty() { Value::Null } else { Value::String(outcome.content.clone()) },
+            "tool_calls": tc_json
+        });
+        if let Some(ref r) = outcome.reasoning {
+            if profile.provider == "deepseek" {
+                assistant_msg["reasoning_content"] = Value::String(r.clone());
+            }
+        }
+        working_messages.push(assistant_msg);
+
+        for tc in &outcome.tool_calls {
+            let label = hub
+                .resolve_route(&tc.name)
+                .map(|(s, t)| format!("{s}/{t}"))
+                .unwrap_or_else(|| tc.name.clone());
+            emit_status(app, &id, &format!("🔌 正在调用 MCP 工具：{label}…"));
+            let tool_output = redact(&hub.call_openai_tool(&tc.name, &tc.arguments), &key);
+            working_messages.push(json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": tool_output
+            }));
+        }
+        emit_status(app, &id, "正在整合 MCP 工具结果继续回复…");
+    }
+
+    Err("MCP 工具调用轮次超出限制".into())
 }
 
 pub(super) struct ExchangeOutput {
@@ -864,8 +1167,10 @@ pub async fn api_chat(
     messages: Vec<Turn>,
     request_id: String,
     work_dir: Option<String>,
+    enable_mcp: Option<bool>,
 ) -> Result<ApiChatResult, String> {
     let data_dir = state.data_dir.clone();
+    let mcp_enabled = enable_mcp.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         complete(
             profile,
@@ -873,6 +1178,7 @@ pub async fn api_chat(
             request_id,
             &data_dir,
             work_dir.as_deref(),
+            mcp_enabled,
             Some(&app),
         )
     })
@@ -1179,5 +1485,201 @@ mod tests {
         assert!(streamed_lines.iter().any(|l| l.contains("out-line")));
         assert!(String::from_utf8_lossy(&res.stderr)
             .contains("permission required: rag-mcp__get_index_stats"));
+    }
+
+    #[test]
+    fn mcp_tool_calling_loop_via_loopback_http() {
+        use std::io::{BufRead, BufReader, Read};
+        let mcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mcp_url = format!("http://{}/mcp", mcp_listener.local_addr().unwrap());
+
+        let mcp_thread = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = mcp_listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut headers).unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let size = headers
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                if let Some(id) = req.get("id").cloned() {
+                    let resp = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-calc", "version": "1.0" }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "multiply",
+                                    "description": "Multiply two integers",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } }
+                                    }
+                                }]
+                            }
+                        }),
+                        "tools/call" => {
+                            let a = req["params"]["arguments"]["a"].as_i64().unwrap_or(0);
+                            let b = req["params"]["arguments"]["b"].as_i64().unwrap_or(0);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("{}", a * b) }],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        _ => {
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"not found"}})
+                        }
+                    };
+                    let body_str = resp.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let llm_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm_url =
+            endpoint(&format!("http://{}/v1", llm_listener.local_addr().unwrap())).unwrap();
+        let llm_thread = std::thread::spawn(move || {
+            // Round 1: LLM receives tools and streams tool_call
+            let (mut s1, _) = llm_listener.accept().unwrap();
+            let mut r1 = BufReader::new(&s1);
+            let mut h1 = String::new();
+            while !h1.ends_with("\r\n\r\n") {
+                assert!(r1.read_line(&mut h1).unwrap() > 0);
+            }
+            let sz1 = h1
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut b1 = vec![0; sz1];
+            r1.read_exact(&mut b1).unwrap();
+            let d1: Value = serde_json::from_slice(&b1).unwrap();
+            assert_eq!(d1["tools"][0]["function"]["name"], "mcp__calc__multiply");
+            let sse1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__calc__multiply\",\"arguments\":\"{\\\"a\\\":6,\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"b\\\":7}\"}}]}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse1.len(),
+                sse1
+            )
+            .unwrap();
+
+            // Round 2: LLM receives tool output "42" and returns final answer
+            let (mut s2, _) = llm_listener.accept().unwrap();
+            let mut r2 = BufReader::new(&s2);
+            let mut h2 = String::new();
+            while !h2.ends_with("\r\n\r\n") {
+                assert!(r2.read_line(&mut h2).unwrap() > 0);
+            }
+            let sz2 = h2
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut b2 = vec![0; sz2];
+            r2.read_exact(&mut b2).unwrap();
+            let d2: Value = serde_json::from_slice(&b2).unwrap();
+            let msgs = d2["messages"].as_array().unwrap();
+            assert_eq!(msgs.last().unwrap()["role"], "tool");
+            assert_eq!(msgs.last().unwrap()["content"], "42");
+            let sse2 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"结果是 42\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse2.len(),
+                sse2
+            )
+            .unwrap();
+        });
+
+        let raw_srv = extensions::RawMcpServer {
+            name: "calc".into(),
+            transport: extensions::RawMcpTransport::Http {
+                url: mcp_url,
+                headers: HashMap::new(),
+            },
+            enabled: true,
+            config_disabled: false,
+            config_error: None,
+        };
+        let hub = mcp_client::ActiveMcpHub::connect_enabled(&[raw_srv]);
+        assert!(!hub.is_empty());
+
+        let profile = ApiProfile {
+            provider: "compatible".into(),
+            key_env: String::new(),
+            model: "demo".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: None,
+        };
+        let res = send_with_mcp(
+            profile,
+            vec![Turn {
+                role: "user".into(),
+                content: "6*7?".into(),
+                images: vec![],
+            }],
+            "test_mcp_loop".into(),
+            llm_url,
+            "example_key".into(),
+            Some(hub),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.content, "结果是 42");
+        assert_eq!(res.usage.as_ref().and_then(|u| u.total_tokens), Some(39));
+        mcp_thread.join().unwrap();
+        llm_thread.join().unwrap();
     }
 }

@@ -157,6 +157,8 @@ let fileSearchSeq = 0;
 
 const plusMenuOpen = ref(false);
 const manualCmdMenuOpen = ref(false);
+const skillMenuOpen = ref(false);
+const skillSearchQuery = ref("");
 const slashDismissed = ref(false);
 const selectedCmdIndex = ref(0);
 const selectedMentionIndex = ref(0);
@@ -169,8 +171,43 @@ const isGroupChat = computed(() => store.activeTarget?.kind === "requirement" &&
 const activeWorkDir = computed(() =>
   store.activeTarget?.kind === "requirement" ? store.activeProject?.workDir?.trim() || "" : "",
 );
-const drafts = new Map<string, { text: string; files: File[]; projectFiles: ProjectFileEntry[] }>();
+const drafts = new Map<
+  string,
+  { text: string; files: File[]; projectFiles: ProjectFileEntry[]; skillNames: string[] }
+>();
 const selectedGroupBotIds = ref<string[]>([]);
+const selectedSkillNames = ref<string[]>([]);
+
+const enabledSkills = computed(() => store.skills.filter((s) => s.enabled));
+const filteredSkills = computed(() => {
+  const q = skillSearchQuery.value.trim().toLowerCase();
+  if (!q) return enabledSkills.value;
+  return enabledSkills.value.filter(
+    (s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+  );
+});
+
+function toggleSkillMenu(): void {
+  skillMenuOpen.value = !skillMenuOpen.value;
+  if (skillMenuOpen.value) {
+    plusMenuOpen.value = false;
+    manualCmdMenuOpen.value = false;
+    skillSearchQuery.value = "";
+  }
+}
+
+function toggleSkillSelection(name: string): void {
+  const idx = selectedSkillNames.value.indexOf(name);
+  if (idx >= 0) {
+    selectedSkillNames.value.splice(idx, 1);
+  } else {
+    selectedSkillNames.value.push(name);
+  }
+}
+
+function removeSelectedSkill(index: number): void {
+  selectedSkillNames.value.splice(index, 1);
+}
 
 function toggleGroupTargetBot(botId: string): void {
   const idx = selectedGroupBotIds.value.indexOf(botId);
@@ -223,11 +260,18 @@ watch(
 );
 
 watch(() => store.activeChatId, (id, previous) => {
-  if (previous && (inputText.value || stagedFiles.value.length || stagedProjectFiles.value.length)) {
+  if (
+    previous &&
+    (inputText.value ||
+      stagedFiles.value.length ||
+      stagedProjectFiles.value.length ||
+      selectedSkillNames.value.length)
+  ) {
     drafts.set(previous, {
       text: inputText.value,
       files: stagedFiles.value,
       projectFiles: stagedProjectFiles.value,
+      skillNames: selectedSkillNames.value,
     });
   }
   const draft = drafts.get(id);
@@ -236,9 +280,11 @@ watch(() => store.activeChatId, (id, previous) => {
   cursorPos.value = inputText.value.length;
   stagedFiles.value = draft?.files ?? [];
   stagedProjectFiles.value = draft?.projectFiles ?? [];
+  selectedSkillNames.value = draft?.skillNames ?? [];
   projectFileResults.value = [];
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
+  skillMenuOpen.value = false;
 });
 
 // Detect typing `/...` at start of input (single token without spaces yet)
@@ -368,12 +414,14 @@ function togglePlusMenu(): void {
   plusMenuOpen.value = !plusMenuOpen.value;
   if (plusMenuOpen.value) {
     manualCmdMenuOpen.value = false;
+    skillMenuOpen.value = false;
   }
 }
 
 function toggleSlashMenu(): void {
   manualCmdMenuOpen.value = !manualCmdMenuOpen.value;
   plusMenuOpen.value = false;
+  skillMenuOpen.value = false;
   slashDismissed.value = false;
   selectedCmdIndex.value = 0;
   if (manualCmdMenuOpen.value) {
@@ -447,10 +495,12 @@ function startAtMentionFromMenu(): void {
 
 function clearDraft(): void {
   plusMenuOpen.value = false;
+  skillMenuOpen.value = false;
   inputText.value = "";
   cursorPos.value = 0;
   stagedFiles.value = [];
   stagedProjectFiles.value = [];
+  selectedSkillNames.value = [];
   store.replyDraft = null;
   textareaRef.value?.focus();
 }
@@ -528,10 +578,16 @@ function handleKeydown(ev: KeyboardEvent): void {
   }
 
   if (ev.key === "Escape") {
-    if (showCommandPalette.value || plusMenuOpen.value || mentionItems.value.length > 0) {
+    if (
+      showCommandPalette.value ||
+      plusMenuOpen.value ||
+      skillMenuOpen.value ||
+      mentionItems.value.length > 0
+    ) {
       ev.preventDefault();
       manualCmdMenuOpen.value = false;
       plusMenuOpen.value = false;
+      skillMenuOpen.value = false;
       slashDismissed.value = true;
       return;
     }
@@ -651,6 +707,7 @@ async function submit(forceLockOverride = false): Promise<void> {
   isSending.value = true;
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
+  skillMenuOpen.value = false;
   try {
     const clearComposer = () => {
       if (chatId !== store.activeChatId) {
@@ -660,12 +717,15 @@ async function submit(forceLockOverride = false): Promise<void> {
         cursorPos.value = 0;
         stagedFiles.value = [];
         stagedProjectFiles.value = [];
+        selectedSkillNames.value = [];
         textareaRef.value?.focus();
       }
     };
     const ok = await store.sendChatMessage(text, [...stagedFiles.value], forceLockOverride, {
       onConfirmed: clearComposer,
       stagedProjectFiles: [...stagedProjectFiles.value],
+      activeSkillNames:
+        selectedSkillNames.value.length > 0 ? [...selectedSkillNames.value] : undefined,
       explicitTargetBotIds:
         isGroupChat.value && selectedGroupBotIds.value.length > 0
           ? [...selectedGroupBotIds.value]
@@ -686,6 +746,7 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
   if (ev.target instanceof Node && !root.contains(ev.target)) {
     plusMenuOpen.value = false;
     manualCmdMenuOpen.value = false;
+    skillMenuOpen.value = false;
   }
 }
 
@@ -782,8 +843,20 @@ onBeforeUnmount(() => {
       <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
     </div>
 
-    <!-- Staged Files / Images / Project Files -->
-    <div v-if="stagedFiles.length > 0 || stagedProjectFiles.length > 0" class="mf-staged-strip">
+    <!-- Staged Files / Images / Project Files / Active Skills -->
+    <div
+      v-if="stagedFiles.length > 0 || stagedProjectFiles.length > 0 || selectedSkillNames.length > 0"
+      class="mf-staged-strip"
+    >
+      <div
+        v-for="(skillName, idx) in selectedSkillNames"
+        :key="`skill_${skillName}`"
+        class="mf-staged-chip skill-chip"
+        title="已挂载 Skill 指南（发送本条消息时注入全文）"
+      >
+        <span>🧩 {{ skillName }}</span>
+        <button type="button" class="mf-staged-del" @click="removeSelectedSkill(idx)">✕</button>
+      </div>
       <div v-for="(file, idx) in stagedFiles" :key="`${file.name}_${idx}`" class="mf-staged-chip">
         <span>{{ file.type.startsWith("image/") ? "🖼" : "📎" }} {{ file.name }}</span>
         <span class="mf-staged-size">{{ formatBytes(file.size) }}</span>
@@ -917,6 +990,49 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Skill Picker Popover -->
+    <div v-if="skillMenuOpen" class="mf-floating-menu mf-skill-picker-menu">
+      <div class="mf-cmd-palette-header">
+        <span>🧩 选择本轮激活的 Skill（已启用的 {{ enabledSkills.length }} 个）</span>
+        <span class="mf-cmd-kbd-hint">可多选 · Esc 关闭</span>
+      </div>
+      <div class="mf-skill-picker-search">
+        <input
+          v-model="skillSearchQuery"
+          type="text"
+          class="mf-input"
+          placeholder="搜索 Skill 名称或描述…"
+          autofocus
+        />
+      </div>
+      <div class="mf-skill-picker-list">
+        <button
+          v-for="sk in filteredSkills"
+          :key="sk.name"
+          type="button"
+          class="mf-skill-picker-item"
+          :class="{ active: selectedSkillNames.includes(sk.name) }"
+          @click="toggleSkillSelection(sk.name)"
+        >
+          <span class="mf-ai-filter-check">
+            {{ selectedSkillNames.includes(sk.name) ? "✓" : "" }}
+          </span>
+          <div class="mf-skill-picker-info">
+            <div class="mf-skill-picker-name">
+              <span>{{ sk.name }}</span>
+              <span class="mf-ext-scope-badge" :class="sk.scope">
+                {{ sk.scope === "project" ? "项目" : "全局" }}
+              </span>
+            </div>
+            <div class="mf-skill-picker-desc">{{ sk.description }}</div>
+          </div>
+        </button>
+        <div v-if="filteredSkills.length === 0" class="mf-mention-empty">
+          未匹配到已启用的 Skill（可在 ⚙️ 设置 → Skills 中配置目录）
+        </div>
+      </div>
+    </div>
+
     <div class="mf-composer-row">
       <input
         ref="fileInputRef"
@@ -935,6 +1051,18 @@ onBeforeUnmount(() => {
           @click="togglePlusMenu"
         >
           ＋
+        </button>
+
+        <button
+          v-if="enabledSkills.length > 0"
+          type="button"
+          class="mf-tool-btn"
+          :class="{ active: skillMenuOpen || selectedSkillNames.length > 0 }"
+          title="挂载 Skill 技能指南（来自通用目录与项目 .agents/skills）"
+          @click="toggleSkillMenu"
+        >
+          <span>🧩</span>
+          <span>{{ selectedSkillNames.length > 0 ? `Skill (${selectedSkillNames.length})` : "Skill" }}</span>
         </button>
 
         <button
