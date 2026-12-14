@@ -1,5 +1,7 @@
 mod api_chat;
 mod discovery;
+mod extensions;
+mod mcp_client;
 mod project_files;
 mod secrets;
 mod storage;
@@ -439,7 +441,15 @@ pub fn run() {
             get_window_zoom_metrics,
             set_webview_zoom,
             project_files::list_project_files,
-            project_files::read_project_file
+            project_files::read_project_file,
+            extensions::get_extensions_config,
+            extensions::save_extensions_config,
+            extensions::detect_common_extension_paths,
+            extensions::list_skills,
+            extensions::read_skill,
+            extensions::list_mcp_servers,
+            extensions::probe_mcp_server,
+            extensions::open_extension_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

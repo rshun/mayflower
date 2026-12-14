@@ -26,6 +26,8 @@
   - **可折叠「Bot 私聊」分组**：侧边栏支持一键折叠/展开所有 Bot 私聊列表并汇总未读角标，直达默认群组与工作项目。
   - **本机官方 CLI 直连**：支持调用本机已登录的官方 CLI（`Codex`、`Antigravity`、`Grok`、`OpenCode`），支持流式输出、思考过程折叠、耗时与 Token 统计、模型切换与枚举；当无交互只读模式拦截未预授权的 Skill/MCP 工具审批时，不跳过权限，而是自动切换纯只读降级重试并透明说明。
   - **OpenAI 兼容 & DeepSeek API**：支持界面输入 API 密钥（系统原生加密保存，不落明文）及自定义 Base URL、SSE 流式逐字渲染、推理思考折叠、`/models` 拉取与切换，同时兼容环境变量模式。
+  - **项目与话题级模型覆盖、群聊气泡配色**：支持按「话题 > 项目 > Bot 默认」三级优先级为私聊与群聊项目/话题独立指定模型；群聊中自动为不同 Bot 的消息气泡与进度卡片叠加柔和区分底色（自适应明/暗主题与 6 套配色）。
+  - **通用目录 Skill & MCP 扩展**：通过 `~/.mayflower/extensions.json` 指针配置通用 `skills/` 目录列表（预设关联 `~/.gemini/config/skills`、`~/.agents/skills`、`~/.mayflower/skills` 并自动扫描项目 `.agents/skills`）与标准 `mcp_config.json`（支持一键指向 `~/.gemini/config/mcp_config.json`），支持输入框按需挂载 Skill、Stdio / Streamable HTTP MCP 服务探测及 HTTP API Bot 自动工具调用闭环（敏感 `env`/`headers` 仅保留在 Rust 后端，前端脱敏）。
   - **效率与工作流增强**：支持消息区按一个或多个 AI 筛选回复、「回到顶部 / 回到底部」快捷悬浮按钮、双栏宽屏项目背景编辑器、「🧹 新上下文」分隔线、会话/Bot 级 System Prompt 角色预设、项目话题按需带入项目背景、文本/代码/日志与图片附件（Vision + Codex `-i`）、一键重答/换 Bot 重答/编辑重发，以及 `Ctrl+K` / `Cmd+K` 全局快速跳转。
   - **目录边界与并发写锁**：项目级绑定本机工作目录、共享背景说明及可写目录白名单，并提供同项目多话题并发写文件互斥锁与冲突接管提醒。
 - **Telegram / Discord 风格输入框菜单与高可靠性**

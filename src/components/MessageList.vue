@@ -6,6 +6,8 @@ import {
   filterChatMessagesByBots,
   formatUsageSummary,
   isDirect,
+  resolveGroupBotColors,
+  resolveMessageBotColor,
   splitAttachmentTextBlocks,
   stripAttachmentTextBlocks,
 } from "@/services/apiChat";
@@ -58,6 +60,23 @@ async function copyDocContent(key: string, content: string): Promise<void> {
 }
 
 const isFilterActive = computed(() => store.aiFilterBotIds.length > 0);
+const isGroupView = computed(
+  () => !store.isPrivate && store.activeTarget?.kind === "requirement",
+);
+const groupBotColorMap = computed(() => resolveGroupBotColors(store.bots));
+
+function groupTintStyle(
+  botId?: string,
+  senderColor?: string,
+): Record<string, string> | undefined {
+  if (!isGroupView.value) return undefined;
+  const tint = resolveMessageBotColor(botId, groupBotColorMap.value, senderColor);
+  return {
+    "--bot-rgb": tint.rgb,
+    "--bot-hex": tint.hex,
+  };
+}
+
 const filteredMessages = computed(() =>
   filterChatMessagesByBots(store.activeMessages, store.aiFilterBotIds, {
     includeUser: store.aiFilterIncludeUser,
@@ -473,11 +492,17 @@ onBeforeUnmount(() => {
         `mf-msg-${msg.senderType}`,
         {
           'mf-msg-divider-row': msg.kind === 'context_divider',
+          'mf-group-bot-tint': isGroupView && msg.senderType === 'bot' && msg.kind !== 'context_divider',
           highlighted: store.highlightedMessageId === msg.id,
           'select-mode': store.isSelectingMessages,
           selected: store.isSelectingMessages && selectedSet.has(msg.id),
         },
       ]"
+      :style="
+        isGroupView && msg.senderType === 'bot' && msg.kind !== 'context_divider'
+          ? groupTintStyle(msg.botId, msg.senderColor)
+          : undefined
+      "
       @click="handleMessageRowClick($event, msg)"
     >
       <template v-if="msg.kind === 'context_divider'">
@@ -722,7 +747,13 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Real-time Progress & Streaming Cards -->
-    <div v-for="prog in store.activeProgressList" :key="prog.progressId" class="mf-progress-card">
+    <div
+      v-for="prog in store.activeProgressList"
+      :key="prog.progressId"
+      class="mf-progress-card"
+      :class="{ 'mf-group-bot-tint': isGroupView }"
+      :style="isGroupView ? groupTintStyle(prog.botId) : undefined"
+    >
       <div class="mf-progress-top">
         <div class="mf-progress-left">
           <span class="mf-spinner" />

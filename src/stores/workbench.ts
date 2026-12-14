@@ -3,6 +3,7 @@ import { computed, reactive, ref } from "vue";
 import {
   apiTurns,
   buildAttachmentTextBlock,
+  buildSkillSystemSection,
   clampUiZoom,
   computeAutoZoom,
   displayBotModelLabel,
@@ -12,7 +13,9 @@ import {
   isSupportedImageFile,
   isSupportedTextFile,
   mentionsApi,
+  resolveEffectiveBotModel,
   resolveOrderedTargetBots,
+  type ResolvedBotModel,
 } from "@/services/apiChat";
 import {
   cancelApiChat,
@@ -41,9 +44,13 @@ import type {
   ConnectionStatus,
   DefaultGroupConfig,
   DesktopEventEnvelope,
+  DetectedExtensionPaths,
   DiscoveredAiProject,
   DiscoveredLocalBot,
+  ExtensionsConfig,
   InlineButton,
+  McpProbeResult,
+  McpServerSummary,
   MultiBotDispatchMode,
   PersistedWorkbenchState,
   ProjectExportBundle,
@@ -54,6 +61,7 @@ import type {
   ReplyQuote,
   RequirementItem,
   RequirementStatus,
+  SkillSummary,
   ThemeMode,
   UiZoomMode,
 } from "@/types/workbench";
@@ -66,8 +74,10 @@ import {
 import {
   acquireProjectWriteLock,
   checkAppUpdateNative,
+  defaultExtensionsConfig,
   deletePersistedMessagesByIds,
   deletePersistedMessagesForChat,
+  detectCommonExtensionPathsNative,
   discoverLocalAiProjects,
   discoverLocalBots,
   downloadAndInstallAppUpdateNative,
@@ -75,19 +85,26 @@ import {
   exportJsonDocument,
   getAppVersionNative,
   getBotCursor,
+  getExtensionsConfigNative,
   getProjectWriteLocks,
   getWindowZoomMetrics,
   isTauriRuntime,
+  listMcpServersNative,
+  listSkillsNative,
   listenWindowMetricsChanged,
   loadMessagesForChat,
   loadWorkbenchState,
   openAttachmentNative,
+  openExtensionPathNative,
   openExternalUrlNative,
   openProjectFileNative,
   persistMessage,
+  probeMcpServerNative,
   readLocalBotLog,
   readProjectFileNative,
+  readSkillNative,
   releaseProjectWriteLock,
+  saveExtensionsConfigNative,
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
@@ -244,6 +261,7 @@ export interface PendingExternalSend {
   rawText: string;
   stagedFiles: File[];
   stagedProjectFiles?: ProjectFileEntry[];
+  activeSkillNames?: string[];
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
   dispatchMode?: MultiBotDispatchMode;
@@ -297,7 +315,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.4.5");
+  const appVersion = ref<string>("0.5.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -313,7 +331,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const shareGroupContextByChat = reactive<Record<string, boolean>>({});
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
+  const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
+  const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
+  const modelPickerTriggerSeq = ref<number>(0);
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
+  const extensionsConfig = ref<ExtensionsConfig>(defaultExtensionsConfig());
+  const detectedExtensionPaths = ref<DetectedExtensionPaths>({
+    configPath: "~/.mayflower/extensions.json",
+    configExists: false,
+    items: [],
+  });
+  const skills = ref<SkillSummary[]>([]);
+  const mcpServers = ref<McpServerSummary[]>([]);
+  const mcpProbeResults = reactive<Record<string, McpProbeResult>>({});
+  const loadingExtensions = ref<boolean>(false);
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
@@ -583,6 +614,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       shareGroupContextByChat: { ...shareGroupContextByChat },
       multiBotDispatchMode: multiBotDispatchMode.value,
       dmGroupFolded: dmGroupFolded.value,
+      projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
+      topicModelOverrides: JSON.parse(JSON.stringify(topicModelOverrides)),
       bots: snapshotBots,
       group: group.value,
       projects: projects.value,
@@ -646,6 +679,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
+    if (loaded.projectModelOverrides) {
+      for (const [projId, map] of Object.entries(loaded.projectModelOverrides)) {
+        if (map && typeof map === "object") {
+          projectModelOverrides[projId] = { ...map };
+        }
+      }
+    }
+    if (loaded.topicModelOverrides) {
+      for (const [cid, map] of Object.entries(loaded.topicModelOverrides)) {
+        if (map && typeof map === "object") {
+          topicModelOverrides[cid] = { ...map };
+        }
+      }
+    }
     applyThemeToDom();
     void syncUiZoom();
     if (typeof window !== "undefined") {
@@ -741,7 +788,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
-    void getAppVersionNative("0.4.5").then((ver) => {
+    void refreshExtensions(activeProject.value?.workDir);
+    void getAppVersionNative("0.5.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -982,6 +1030,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await loadChatHistory(req.chatId);
     await saveState();
     void syncRequirementContext(req.id);
+    const proj = projects.value.find((p) => p.id === req.projectId);
+    void refreshExtensions(proj?.workDir);
   }
 
   async function selectProjectHome(scope: string): Promise<void> {
@@ -1381,7 +1431,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function runApiTurn(
     bot: BotConfig,
     chatId: string,
-    opts?: { latestImages?: ApiImageInput[] },
+    opts?: { latestImages?: ApiImageInput[]; activeSkillNames?: string[] },
   ): Promise<void> {
     if (!bot.api) return;
     const key = `${bot.id}:${chatId}`;
@@ -1411,8 +1461,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const projectWorkDir = proj?.workDir?.trim() || undefined;
       const projectBackground =
         isChatProjectBackgroundEnabled(chatId) && proj?.background?.trim() ? proj.background.trim() : "";
+
+      const enabledSkills = skills.value.filter((s) => s.enabled);
+      const activeSkillNames = Array.from(new Set(opts?.activeSkillNames ?? []));
+      const activeSkillsLoaded: Array<{ name: string; content: string }> = [];
+      for (const sName of activeSkillNames) {
+        try {
+          const loaded = await readSkillNative(sName, projectWorkDir);
+          if (loaded.content.trim()) {
+            activeSkillsLoaded.push({ name: loaded.name, content: loaded.content });
+          }
+        } catch {
+          // Skip unavailable skill cleanly without blocking chat
+        }
+      }
+      const skillSystemSection = buildSkillSystemSection({
+        autoIndexSkills: extensionsConfig.value.autoInjectSkillIndex ? enabledSkills : [],
+        activeSkills: activeSkillsLoaded,
+      });
+      const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+
       const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId, {
-        systemPrompt: chatPrompt || undefined,
+        systemPrompt: combinedSystemPrompt || undefined,
         projectBackground: projectBackground || undefined,
         latestImages: opts?.latestImages,
         shareGroupContext: isGroupContextShared(chatId),
@@ -1441,8 +1511,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.updatedAt = Date.now();
         flushedOnce = true;
       };
+      const resolvedModel = resolveBotModelForChat(bot, chatId, proj?.id);
+      const effectiveProfile: ApiProfile = resolvedModel
+        ? { ...bot.api, model: resolvedModel.model }
+        : bot.api;
+      const shouldEnableMcp =
+        !isDirect(bot.api.provider) &&
+        extensionsConfig.value.enableApiMcpTools &&
+        mcpServers.value.some((s) => s.enabled && !s.configError);
       const result = await requestApiChat(
-        bot.api,
+        effectiveProfile,
         turns,
         requestId,
         (chunk) => {
@@ -1464,6 +1542,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             }
             return;
           }
+          if (chunk.statusText) {
+            const prog = progressByKey[key];
+            if (prog) {
+              prog.text = chunk.statusText;
+              prog.updatedAt = Date.now();
+            }
+          }
           if (chunk.reasoningDelta) pendingReasoning += chunk.reasoningDelta;
           if (chunk.delta) pendingDelta += chunk.delta;
           if (!flushedOnce) {
@@ -1473,6 +1558,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           }
         },
         projectWorkDir,
+        shouldEnableMcp,
       );
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -1491,7 +1577,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         reasoning: result.reasoning || undefined,
         usage: result.usage || undefined,
         durationMs: result.durationMs,
-        modelName: displayBotModelLabel(bot.api),
+        modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api),
         createdAt: new Date().toISOString(),
       });
       notifyIfInactive(chatId, bot.name, result.content);
@@ -1541,6 +1627,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       onConfirmed?: () => void;
       explicitTargetBotIds?: string[];
       stagedProjectFiles?: ProjectFileEntry[];
+      activeSkillNames?: string[];
       dispatchMode?: MultiBotDispatchMode;
     },
   ): Promise<boolean> {
@@ -1762,6 +1849,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           rawText,
           stagedFiles,
           stagedProjectFiles: incomingProjectFiles,
+          activeSkillNames: opts?.activeSkillNames,
           forceLockOverride,
           explicitTargetBotIds: opts?.explicitTargetBotIds,
           dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
@@ -1914,6 +2002,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (bot.api) {
           await runApiTurn(bot, target.chatId, {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
+            activeSkillNames: opts?.activeSkillNames,
           });
           return;
         }
@@ -1970,6 +2059,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         if (bot.api) {
           void runApiTurn(bot, target.chatId, {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
+            activeSkillNames: opts?.activeSkillNames,
           });
           return;
         }
@@ -2395,6 +2485,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         confirmedExternal: true,
         explicitTargetBotIds: pending.explicitTargetBotIds,
         stagedProjectFiles: pending.stagedProjectFiles,
+        activeSkillNames: pending.activeSkillNames,
         dispatchMode: pending.dispatchMode,
       },
     );
@@ -2606,6 +2697,92 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     void runApiTurn(bot, cid);
   }
 
+  function resolveBotModelForChat(
+    bot: BotConfig,
+    chatId?: string,
+    projectId?: string,
+  ): ResolvedBotModel | null {
+    if (!bot.api) return null;
+    const req = chatId ? requirements.value.find((r) => r.chatId === chatId) : undefined;
+    const resolvedProjectId = projectId ?? req?.projectId;
+    return resolveEffectiveBotModel(
+      { id: bot.id, api: bot.api },
+      {
+        chatId,
+        projectId: resolvedProjectId,
+        topicOverrides: topicModelOverrides,
+        projectOverrides: projectModelOverrides,
+      },
+    );
+  }
+
+  async function setProjectBotModel(
+    projectId: string,
+    botId: string,
+    model: string | null,
+  ): Promise<void> {
+    if (!projectId || !botId) return;
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot?.api) return;
+    if (model === null) {
+      if (projectModelOverrides[projectId]) {
+        delete projectModelOverrides[projectId][botId];
+        if (Object.keys(projectModelOverrides[projectId]).length === 0) {
+          delete projectModelOverrides[projectId];
+        }
+      }
+    } else {
+      const clean = isDirect(bot.api.provider) && isDirectModelDefault(model) ? "" : model.trim();
+      if (!isDirect(bot.api.provider) && !clean) return;
+      if (!projectModelOverrides[projectId]) {
+        projectModelOverrides[projectId] = {};
+      }
+      projectModelOverrides[projectId][botId] = clean;
+    }
+    await saveState();
+  }
+
+  async function setTopicBotModel(
+    chatId: string,
+    botId: string,
+    model: string | null,
+  ): Promise<void> {
+    if (!chatId || !botId) return;
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot?.api) return;
+    if (model === null) {
+      if (topicModelOverrides[chatId]) {
+        delete topicModelOverrides[chatId][botId];
+        if (Object.keys(topicModelOverrides[chatId]).length === 0) {
+          delete topicModelOverrides[chatId];
+        }
+      }
+    } else {
+      const clean = isDirect(bot.api.provider) && isDirectModelDefault(model) ? "" : model.trim();
+      if (!isDirect(bot.api.provider) && !clean) return;
+      if (!topicModelOverrides[chatId]) {
+        topicModelOverrides[chatId] = {};
+      }
+      topicModelOverrides[chatId][botId] = clean;
+    }
+    await saveState();
+  }
+
+  async function updateBotCachedModels(botId: string, cachedModels: string[]): Promise<void> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0 || !bots.value[idx].api) return;
+    const prev = bots.value[idx].api!;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      api: { ...prev, cachedModels: [...cachedModels] },
+    };
+    await saveState();
+  }
+
+  function requestOpenTopicModelPicker(): void {
+    modelPickerTriggerSeq.value += 1;
+  }
+
   async function updateBotModel(botId: string, model: string, cachedModels?: string[]): Promise<void> {
     const idx = bots.value.findIndex((b) => b.id === botId);
     if (idx < 0 || !bots.value[idx].api) return;
@@ -2635,6 +2812,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       void deleteApiSecret(targetBot.tokenSecretId).catch(() => {});
     }
     externalSendAckBotIds.value = externalSendAckBotIds.value.filter((id) => id !== botId);
+    for (const map of Object.values(projectModelOverrides)) {
+      delete map[botId];
+    }
+    for (const map of Object.values(topicModelOverrides)) {
+      delete map[botId];
+    }
     const conn = connections.get(botId);
     if (conn) {
       conn.disconnect(true);
@@ -2858,6 +3041,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete messagesByChat[req.chatId];
     delete unreadByChat[req.chatId];
     delete cancelPhaseByChat[req.chatId];
+    delete topicModelOverrides[req.chatId];
     for (const [k, prog] of Object.entries(progressByKey)) {
       if (prog.chatId === req.chatId) {
         delete progressByKey[k];
@@ -2902,6 +3086,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       delete messagesByChat[req.chatId];
       delete unreadByChat[req.chatId];
       delete cancelPhaseByChat[req.chatId];
+      delete topicModelOverrides[req.chatId];
       for (const [k, prog] of Object.entries(progressByKey)) {
         if (prog.chatId === req.chatId) {
           delete progressByKey[k];
@@ -2909,6 +3094,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       await deletePersistedMessagesForChat(req.chatId);
     }
+    delete projectModelOverrides[projectId];
 
     if (
       activeTarget.value?.kind === "requirement" &&
@@ -3025,6 +3211,80 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       showToast("无法打开该文件：对应 Bot 未连接。");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "打开文件失败");
+    }
+  }
+
+  async function refreshExtensions(workDir?: string): Promise<void> {
+    loadingExtensions.value = true;
+    try {
+      const targetWorkDir = workDir ?? activeProject.value?.workDir;
+      const [cfg, detected, skillList, mcpList] = await Promise.all([
+        getExtensionsConfigNative(),
+        detectCommonExtensionPathsNative(),
+        listSkillsNative(targetWorkDir),
+        listMcpServersNative().catch(() => [] as McpServerSummary[]),
+      ]);
+      extensionsConfig.value = cfg;
+      detectedExtensionPaths.value = detected;
+      skills.value = skillList;
+      mcpServers.value = mcpList;
+    } catch {
+      // Keep previous extension snapshot on transient errors
+    } finally {
+      loadingExtensions.value = false;
+    }
+  }
+
+  async function saveExtensionsConfig(next: ExtensionsConfig): Promise<void> {
+    const saved = await saveExtensionsConfigNative(next);
+    extensionsConfig.value = saved;
+    await refreshExtensions(activeProject.value?.workDir);
+  }
+
+  async function toggleSkillEnabled(name: string): Promise<void> {
+    const key = name.trim().toLowerCase();
+    if (!key) return;
+    const disabled = new Set(extensionsConfig.value.disabledSkills.map((s) => s.toLowerCase()));
+    if (disabled.has(key)) {
+      disabled.delete(key);
+    } else {
+      disabled.add(key);
+    }
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      disabledSkills: Array.from(disabled),
+    });
+  }
+
+  async function toggleMcpServerEnabled(name: string): Promise<void> {
+    const clean = name.trim();
+    if (!clean) return;
+    const disabled = new Set(extensionsConfig.value.disabledMcpServers);
+    if (disabled.has(clean)) {
+      disabled.delete(clean);
+    } else {
+      disabled.add(clean);
+    }
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      disabledMcpServers: Array.from(disabled),
+    });
+  }
+
+  async function probeMcpServer(name: string): Promise<McpProbeResult> {
+    const res = await probeMcpServerNative(name);
+    mcpProbeResults[name] = res;
+    return res;
+  }
+
+  async function openExtensionPath(
+    targetKind: "extensions_config" | "mcp_config" | "skills_dir",
+    pathOverride?: string,
+  ): Promise<void> {
+    try {
+      await openExtensionPathNative(targetKind, pathOverride);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 4500);
     }
   }
 
@@ -3185,7 +3445,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     shareGroupContextByChat,
     multiBotDispatchMode,
     dmGroupFolded,
+    projectModelOverrides,
+    topicModelOverrides,
+    modelPickerTriggerSeq,
     composerPrefillText,
+    extensionsConfig,
+    detectedExtensionPaths,
+    skills,
+    mcpServers,
+    mcpProbeResults,
+    loadingExtensions,
     pendingExternalSend,
     pendingButtonKeys,
     bootstrap,
@@ -3232,6 +3501,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     cancelActiveExecution,
     syncRequirementContext,
     saveBot,
+    resolveBotModelForChat,
+    setProjectBotModel,
+    setTopicBotModel,
+    updateBotCachedModels,
+    requestOpenTopicModelPicker,
     updateBotModel,
     deleteBot,
     syncDiscoveredLocalBots,
@@ -3255,6 +3529,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteRequirement,
     getAttachmentPreviewUrl,
     openAttachmentOrProjectFile,
+    refreshExtensions,
+    saveExtensionsConfig,
+    toggleSkillEnabled,
+    toggleMcpServerEnabled,
+    probeMcpServer,
+    openExtensionPath,
     checkAppUpdate,
     openAppUpdateModal,
     closeAppUpdateModal,

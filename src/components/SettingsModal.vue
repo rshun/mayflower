@@ -1,13 +1,51 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ColorPalette, ThemeMode } from "@/types/workbench";
 import { THEME_PALETTES } from "@/utils/icons";
+import { pickJsonFileNative, pickLocalDirectory } from "@/utils/nativeBridge";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
+const activeTab = ref<"general" | "skills" | "mcp">("general");
+const newSkillsDirInput = ref("");
+const skillSearch = ref("");
+const mcpPathInput = ref("");
+const probingServer = reactive<Record<string, boolean>>({});
+const expandedMcpTools = reactive<Record<string, boolean>>({});
+
+const filteredSkills = computed(() => {
+  const q = skillSearch.value.trim().toLowerCase();
+  if (!q) return store.skills;
+  return store.skills.filter(
+    (s) =>
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q) ||
+      s.sourceDir.toLowerCase().includes(q),
+  );
+});
+
+const detectedSkillDirs = computed(() =>
+  store.detectedExtensionPaths.items.filter((i) => i.kind === "skills_dir"),
+);
+
+const detectedMcpFiles = computed(() =>
+  store.detectedExtensionPaths.items.filter((i) => i.kind === "mcp_file"),
+);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      mcpPathInput.value = store.extensionsConfig.mcpConfigPath;
+      void store.refreshExtensions(store.activeProject?.workDir).then(() => {
+        mcpPathInput.value = store.extensionsConfig.mcpConfigPath;
+      });
+    }
+  },
+);
 
 async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
@@ -17,6 +55,88 @@ async function switchTheme(mode: ThemeMode): Promise<void> {
 async function selectPalette(id: ColorPalette): Promise<void> {
   if (store.colorPalette === id) return;
   await store.setColorPalette(id);
+}
+
+async function addSkillsDir(rawDir?: string): Promise<void> {
+  const dir = (rawDir ?? newSkillsDirInput.value).trim();
+  if (!dir) return;
+  const existing = store.extensionsConfig.skillsDirs;
+  if (existing.some((d) => d.trim().toLowerCase() === dir.toLowerCase())) {
+    store.showToast("该 Skills 目录已在列表中");
+    return;
+  }
+  await store.saveExtensionsConfig({
+    ...store.extensionsConfig,
+    skillsDirs: [...existing, dir],
+  });
+  if (!rawDir) newSkillsDirInput.value = "";
+  store.showToast(`已添加 Skills 目录：${dir}`);
+}
+
+async function browseAndAddSkillsDir(): Promise<void> {
+  const picked = await pickLocalDirectory();
+  if (picked) {
+    await addSkillsDir(picked);
+  } else {
+    store.showToast("当前环境不支持目录选择器，请手动填写路径");
+  }
+}
+
+async function removeSkillsDir(dir: string): Promise<void> {
+  await store.saveExtensionsConfig({
+    ...store.extensionsConfig,
+    skillsDirs: store.extensionsConfig.skillsDirs.filter((d) => d !== dir),
+  });
+}
+
+async function toggleExtFlag(
+  field: "autoInjectSkillIndex" | "includeProjectSkills" | "enableApiMcpTools",
+): Promise<void> {
+  await store.saveExtensionsConfig({
+    ...store.extensionsConfig,
+    [field]: !store.extensionsConfig[field],
+  });
+}
+
+async function applyMcpPath(rawPath?: string): Promise<void> {
+  const nextPath = (rawPath ?? mcpPathInput.value).trim();
+  if (!nextPath) {
+    store.showToast("MCP 配置文件路径不能为空");
+    return;
+  }
+  mcpPathInput.value = nextPath;
+  await store.saveExtensionsConfig({
+    ...store.extensionsConfig,
+    mcpConfigPath: nextPath,
+  });
+  store.showToast(`已更新 MCP 配置指针：${nextPath}`);
+}
+
+async function browseMcpConfigFile(): Promise<void> {
+  const picked = await pickJsonFileNative();
+  if (picked) {
+    await applyMcpPath(picked);
+  } else {
+    store.showToast("当前环境不支持文件选择器，请手动填写路径");
+  }
+}
+
+async function handleProbeMcp(serverName: string): Promise<void> {
+  if (probingServer[serverName]) return;
+  probingServer[serverName] = true;
+  try {
+    const res = await store.probeMcpServer(serverName);
+    if (res.ok) {
+      expandedMcpTools[serverName] = true;
+      store.showToast(`✅ ${serverName} 可用：发现 ${res.tools.length} 个工具 (${res.latencyMs}ms)`);
+    } else {
+      store.showToast(`❌ ${serverName} 探测失败：${res.error || "连接异常"}`, 4500);
+    }
+  } catch (err) {
+    store.showToast(err instanceof Error ? err.message : String(err), 4500);
+  } finally {
+    probingServer[serverName] = false;
+  }
 }
 
 function handleKeydown(ev: KeyboardEvent): void {
@@ -38,11 +158,38 @@ onBeforeUnmount(() => {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-settings-modal">
       <div class="mf-modal-header">
-        <h3>⚙️ 工作台设置</h3>
+        <h3>⚙️ 工作台设置与扩展</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-modal-body mf-settings-body">
+      <div class="mf-settings-tabs" role="tablist" aria-label="设置分类">
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: activeTab === 'general' }"
+          @click="activeTab = 'general'"
+        >
+          ⚙️ 常规
+        </button>
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: activeTab === 'skills' }"
+          @click="activeTab = 'skills'"
+        >
+          🧩 Skills ({{ store.skills.filter((s) => s.enabled).length }})
+        </button>
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: activeTab === 'mcp' }"
+          @click="activeTab = 'mcp'"
+        >
+          🔌 MCP ({{ store.mcpServers.filter((s) => s.enabled && !s.configError).length }})
+        </button>
+      </div>
+
+      <div v-if="activeTab === 'general'" class="mf-modal-body mf-settings-body">
         <!-- 1. Light / Dark / System -->
         <section class="mf-settings-section">
           <div class="mf-settings-row">
@@ -191,6 +338,293 @@ onBeforeUnmount(() => {
                 }}
               </button>
             </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Tab 2: Skills -->
+      <div v-else-if="activeTab === 'skills'" class="mf-modal-body mf-settings-body">
+        <section class="mf-settings-section">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">扩展指针配置</div>
+              <div class="mf-muted">
+                配置文件：<code>{{ store.detectedExtensionPaths.configPath }}</code>
+              </div>
+            </div>
+            <div class="mf-settings-actions-inline">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @click="store.openExtensionPath('extensions_config')"
+              >
+                📂 打开配置
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :disabled="store.loadingExtensions"
+                @click="store.refreshExtensions(store.activeProject?.workDir)"
+              >
+                {{ store.loadingExtensions ? "扫描中…" : "↻ 重新扫描" }}
+              </button>
+            </div>
+          </div>
+
+          <div class="mf-ext-toggles">
+            <label class="mf-checkbox-line">
+              <input
+                type="checkbox"
+                :checked="store.extensionsConfig.autoInjectSkillIndex"
+                @change="toggleExtFlag('autoInjectSkillIndex')"
+              />
+              <span>自动在对话系统提示中注入已启用 Skill 索引（名称与简介，按需在输入框挂载全文）</span>
+            </label>
+            <label class="mf-checkbox-line">
+              <input
+                type="checkbox"
+                :checked="store.extensionsConfig.includeProjectSkills"
+                @change="toggleExtFlag('includeProjectSkills')"
+              />
+              <span>自动扫描当前项目目录下的 <code>.agents/skills</code> / <code>.agent/skills</code> / <code>.claude/skills</code></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">通用 Skills 目录列表（支持 ~ 与符号链接）</div>
+          <div class="mf-ext-dir-list">
+            <div v-for="dir in store.extensionsConfig.skillsDirs" :key="dir" class="mf-ext-dir-row">
+              <code class="mf-ext-dir-path">{{ dir }}</code>
+              <div class="mf-settings-actions-inline">
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  @click="store.openExtensionPath('skills_dir', dir)"
+                >
+                  打开
+                </button>
+                <button type="button" class="mf-mini-btn danger" @click="removeSkillsDir(dir)">
+                  移除
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="mf-inline-row" style="margin-top: 8px">
+            <input
+              v-model="newSkillsDirInput"
+              type="text"
+              class="mf-input"
+              placeholder="输入目录路径，例如 ~/.gemini/config/skills 或 D:\shared\skills"
+              @keydown.enter.prevent="addSkillsDir()"
+            />
+            <button type="button" class="mf-mini-btn" @click="browseAndAddSkillsDir">选择目录</button>
+            <button type="button" class="mf-mini-btn primary" @click="addSkillsDir()">添加</button>
+          </div>
+
+          <div v-if="detectedSkillDirs.length > 0" class="mf-ext-presets">
+            <span class="mf-muted">常用目录：</span>
+            <button
+              v-for="item in detectedSkillDirs"
+              :key="item.path"
+              type="button"
+              class="mf-mini-btn"
+              :title="`${item.resolvedPath} (${item.exists ? '已存在' : '暂未创建'})`"
+              @click="addSkillsDir(item.path)"
+            >
+              + {{ item.label }} ({{ item.exists ? "✓" : "未建" }})
+            </button>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-label-row">
+            <div class="mf-settings-section-title">已发现 Skills ({{ store.skills.length }})</div>
+            <input
+              v-model="skillSearch"
+              type="text"
+              class="mf-input mf-ext-search-input"
+              placeholder="过滤 Skill…"
+            />
+          </div>
+          <div v-if="filteredSkills.length > 0" class="mf-ext-cards-list">
+            <div v-for="sk in filteredSkills" :key="`${sk.scope}:${sk.name}`" class="mf-ext-card">
+              <div class="mf-ext-card-main">
+                <div class="mf-ext-card-title">
+                  <strong>{{ sk.name }}</strong>
+                  <span class="mf-ext-scope-badge" :class="sk.scope">
+                    {{ sk.scope === "project" ? "项目" : "全局" }}
+                  </span>
+                </div>
+                <div class="mf-muted">{{ sk.description }}</div>
+                <div class="mf-ext-card-sub">来源：<code>{{ sk.sourceDir }}</code></div>
+              </div>
+              <button
+                type="button"
+                class="mf-btn"
+                :class="{ primary: sk.enabled }"
+                @click="store.toggleSkillEnabled(sk.name)"
+              >
+                {{ sk.enabled ? "已启用" : "已停用" }}
+              </button>
+            </div>
+          </div>
+          <div v-else class="mf-muted">
+            暂未发现匹配的 Skill（每个 Skill 目录下需包含 <code>SKILL.md</code>）。
+          </div>
+        </section>
+      </div>
+
+      <!-- Tab 3: MCP -->
+      <div v-else class="mf-modal-body mf-settings-body">
+        <section class="mf-settings-section">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">MCP 配置文件指针 (<code>mcp_config.json</code>)</div>
+              <div class="mf-muted">兼容 Gemini / Antigravity 标准 <code>mcpServers</code>（Stdio 与 Streamable HTTP）</div>
+            </div>
+            <div class="mf-settings-actions-inline">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @click="store.openExtensionPath('mcp_config')"
+              >
+                📝 打开编辑
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :disabled="store.loadingExtensions"
+                @click="store.refreshExtensions(store.activeProject?.workDir)"
+              >
+                {{ store.loadingExtensions ? "刷新中…" : "↻ 刷新" }}
+              </button>
+            </div>
+          </div>
+
+          <div class="mf-inline-row" style="margin-top: 8px">
+            <input
+              v-model="mcpPathInput"
+              type="text"
+              class="mf-input"
+              placeholder="~/.mayflower/mcp_config.json 或 ~/.gemini/config/mcp_config.json"
+              @keydown.enter.prevent="applyMcpPath()"
+            />
+            <button type="button" class="mf-mini-btn" @click="browseMcpConfigFile">选择文件</button>
+            <button type="button" class="mf-mini-btn primary" @click="applyMcpPath()">应用路径</button>
+          </div>
+
+          <div v-if="detectedMcpFiles.length > 0" class="mf-ext-presets">
+            <span class="mf-muted">一键指向：</span>
+            <button
+              v-for="item in detectedMcpFiles"
+              :key="item.path"
+              type="button"
+              class="mf-mini-btn"
+              :title="`${item.resolvedPath} (${item.exists ? '已存在' : '暂不存在'})`"
+              @click="applyMcpPath(item.path)"
+            >
+              {{ item.label }} ({{ item.exists ? "✓" : "未建" }})
+            </button>
+          </div>
+
+          <div class="mf-ext-toggles" style="margin-top: 8px">
+            <label class="mf-checkbox-line">
+              <input
+                type="checkbox"
+                :checked="store.extensionsConfig.enableApiMcpTools"
+                @change="toggleExtFlag('enableApiMcpTools')"
+              />
+              <span>允许 HTTP API Bot 自动调用已启用的 MCP 工具（直连 CLI 默认沿用各自本机全局 MCP 配置）</span>
+            </label>
+          </div>
+          <div class="mf-muted" style="margin-top: 4px">
+            安全说明：配置文件中的 <code>env</code> 与 <code>headers</code> 明文仅在 Rust 后端本地执行时使用，界面只显示变量名，绝不上传前端或记录到日志。
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">已配置的 MCP 服务 ({{ store.mcpServers.length }})</div>
+          <div v-if="store.mcpServers.length > 0" class="mf-ext-cards-list">
+            <div v-for="srv in store.mcpServers" :key="srv.name" class="mf-ext-card mf-mcp-card">
+              <div class="mf-mcp-card-top">
+                <div class="mf-ext-card-main">
+                  <div class="mf-ext-card-title">
+                    <strong>{{ srv.name }}</strong>
+                    <span class="mf-ext-scope-badge">{{ srv.transport === "http" ? "Streamable HTTP" : "Stdio" }}</span>
+                    <span v-if="srv.configDisabled" class="mf-ext-scope-badge warn">配置已禁用</span>
+                  </div>
+                  <div v-if="srv.commandPreview" class="mf-ext-card-sub">
+                    命令：<code>{{ srv.commandPreview }}</code>
+                  </div>
+                  <div v-if="srv.urlPreview" class="mf-ext-card-sub">
+                    地址：<code>{{ srv.urlPreview }}</code>
+                  </div>
+                  <div v-if="srv.envKeyNames.length > 0" class="mf-ext-card-sub">
+                    环境变量键：<code>{{ srv.envKeyNames.join(", ") }}</code>
+                  </div>
+                  <div v-if="srv.headerKeyNames.length > 0" class="mf-ext-card-sub">
+                    请求头键：<code>{{ srv.headerKeyNames.join(", ") }}</code>
+                  </div>
+                  <div v-if="srv.configError" class="mf-model-popover-err">{{ srv.configError }}</div>
+                </div>
+                <div class="mf-settings-actions-inline">
+                  <button
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="probingServer[srv.name] || Boolean(srv.configError)"
+                    @click="handleProbeMcp(srv.name)"
+                  >
+                    {{ probingServer[srv.name] ? "探测中…" : "🔍 探测工具" }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-btn"
+                    :class="{ primary: srv.enabled }"
+                    :disabled="srv.configDisabled"
+                    @click="store.toggleMcpServerEnabled(srv.name)"
+                  >
+                    {{ srv.enabled ? "已启用" : "已停用" }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="store.mcpProbeResults[srv.name]" class="mf-mcp-probe-box">
+                <div class="mf-mcp-probe-head">
+                  <span v-if="store.mcpProbeResults[srv.name].ok" class="mf-mcp-probe-ok">
+                    ✓ 连接正常 · {{ store.mcpProbeResults[srv.name].tools.length }} 个工具 · {{ store.mcpProbeResults[srv.name].latencyMs }}ms
+                  </span>
+                  <span v-else class="mf-model-popover-err">
+                    ✕ 探测失败：{{ store.mcpProbeResults[srv.name].error }}
+                  </span>
+                  <button
+                    v-if="store.mcpProbeResults[srv.name].tools.length > 0"
+                    type="button"
+                    class="mf-mini-btn"
+                    @click="expandedMcpTools[srv.name] = !expandedMcpTools[srv.name]"
+                  >
+                    {{ expandedMcpTools[srv.name] ? "收起工具" : "查看工具" }}
+                  </button>
+                </div>
+                <div
+                  v-if="expandedMcpTools[srv.name] && store.mcpProbeResults[srv.name].tools.length > 0"
+                  class="mf-mcp-tools-list"
+                >
+                  <div
+                    v-for="tool in store.mcpProbeResults[srv.name].tools"
+                    :key="tool.name"
+                    class="mf-mcp-tool-item"
+                  >
+                    <code>{{ tool.name }}</code>
+                    <span v-if="tool.description" class="mf-muted"> — {{ tool.description }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-else class="mf-muted">
+            当前配置文件中暂无 MCP 服务。点击右上角「📝 打开编辑」即可添加 <code>mcpServers</code>，或一键指向本机 Gemini 的 <code>mcp_config.json</code>。
           </div>
         </section>
       </div>

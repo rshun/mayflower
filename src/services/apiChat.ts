@@ -261,6 +261,54 @@ export function displayBotModelLabel(profile: ApiProfile): string {
   return profile.model.trim() || "未指定模型";
 }
 
+export type ModelOverrideSource = "topic" | "project" | "bot";
+
+export interface ResolvedBotModel {
+  model: string;
+  displayLabel: string;
+  source: ModelOverrideSource;
+}
+
+export function resolveEffectiveBotModel(
+  bot: { id: string; api: ApiProfile },
+  ctx?: {
+    chatId?: string;
+    projectId?: string;
+    topicOverrides?: Record<string, Record<string, string>>;
+    projectOverrides?: Record<string, Record<string, string>>;
+  },
+): ResolvedBotModel {
+  const chatMap = ctx?.chatId ? ctx.topicOverrides?.[ctx.chatId] : undefined;
+  if (chatMap && Object.prototype.hasOwnProperty.call(chatMap, bot.id)) {
+    const raw = chatMap[bot.id] ?? "";
+    const model = isDirect(bot.api.provider) && isDirectModelDefault(raw) ? "" : raw.trim();
+    return {
+      model,
+      displayLabel: displayBotModelLabel({ ...bot.api, model }),
+      source: "topic",
+    };
+  }
+
+  const projMap = ctx?.projectId ? ctx.projectOverrides?.[ctx.projectId] : undefined;
+  if (projMap && Object.prototype.hasOwnProperty.call(projMap, bot.id)) {
+    const raw = projMap[bot.id] ?? "";
+    const model = isDirect(bot.api.provider) && isDirectModelDefault(raw) ? "" : raw.trim();
+    return {
+      model,
+      displayLabel: displayBotModelLabel({ ...bot.api, model }),
+      source: "project",
+    };
+  }
+
+  const fallbackModel =
+    isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model) ? "" : bot.api.model.trim();
+  return {
+    model: fallbackModel,
+    displayLabel: displayBotModelLabel({ ...bot.api, model: fallbackModel }),
+    source: "bot",
+  };
+}
+
 export function apiProfileError(
   profile: ApiProfile,
   opts?: { hasSavedSecret?: boolean; pendingSecret?: string },
@@ -330,6 +378,37 @@ export function formatUsageSummary(
     }
   }
   return parts.join(" · ");
+}
+
+export function buildSkillSystemSection(opts: {
+  autoIndexSkills?: ReadonlyArray<{ name: string; description: string }>;
+  activeSkills?: ReadonlyArray<{ name: string; content: string }>;
+}): string {
+  const sections: string[] = [];
+  const active = (opts.activeSkills ?? []).filter((s) => s.name.trim() && s.content.trim());
+  const activeSet = new Set(active.map((s) => s.name.trim().toLowerCase()));
+
+  if (active.length > 0) {
+    const blocks = active.map(
+      (s) => `### Skill: ${s.name.trim()}\n${s.content.trim()}`,
+    );
+    sections.push(`本轮已显式激活以下 Skill 指南，请优先遵循：\n\n${blocks.join("\n\n")}`);
+  }
+
+  const indexRows = (opts.autoIndexSkills ?? []).filter(
+    (s) => s.name.trim() && !activeSet.has(s.name.trim().toLowerCase()),
+  );
+  if (indexRows.length > 0) {
+    const lines = indexRows.slice(0, 60).map((s) => {
+      const desc = s.description.trim().replace(/\s+/g, " ").slice(0, 140);
+      return `- \`${s.name.trim()}\`: ${desc || "自定义技能"}`;
+    });
+    sections.push(
+      `当前环境已装配的可用 Skills 目录索引（用户可通过输入框 Skill 选择器按需激活全文）：\n${lines.join("\n")}`,
+    );
+  }
+
+  return sections.join("\n\n");
 }
 
 export interface ApiTurnPayload {
@@ -525,4 +604,100 @@ export function filterChatMessagesByBots(
     }
     return false;
   });
+}
+
+export const GROUP_BOT_FALLBACK_COLORS = [
+  "#3b82f6",
+  "#10a37f",
+  "#8b5cf6",
+  "#f59e0b",
+  "#ec4899",
+  "#06b6d4",
+  "#ef4444",
+  "#84cc16",
+] as const;
+
+export interface ResolvedBotTintColor {
+  hex: string;
+  rgb: string;
+}
+
+export function parseHexRgb(hex?: string): string | null {
+  const raw = (hex ?? "").trim();
+  const short = raw.match(/^#([0-9a-f]{3})$/i);
+  if (short) {
+    const [r, g, b] = short[1].split("").map((ch) => Number.parseInt(ch + ch, 16));
+    return `${r}, ${g}, ${b}`;
+  }
+  const full = raw.match(/^#([0-9a-f]{6})$/i);
+  if (!full) return null;
+  const r = Number.parseInt(full[1].slice(0, 2), 16);
+  const g = Number.parseInt(full[1].slice(2, 4), 16);
+  const b = Number.parseInt(full[1].slice(4, 6), 16);
+  return `${r}, ${g}, ${b}`;
+}
+
+export function resolveGroupBotColors(
+  bots: ReadonlyArray<{ id: string; color?: string }>,
+): Record<string, ResolvedBotTintColor> {
+  const result: Record<string, ResolvedBotTintColor> = {};
+  const usedHex = new Set<string>();
+  let fallbackIdx = 0;
+
+  for (const bot of bots) {
+    if (!bot?.id) continue;
+    const rawHex = (bot.color ?? "").trim().toLowerCase();
+    const parsedRgb = parseHexRgb(rawHex);
+    if (parsedRgb && !usedHex.has(rawHex)) {
+      usedHex.add(rawHex);
+      result[bot.id] = { hex: rawHex, rgb: parsedRgb };
+      continue;
+    }
+
+    let pickedHex = "";
+    for (let step = 0; step < GROUP_BOT_FALLBACK_COLORS.length; step += 1) {
+      const cand =
+        GROUP_BOT_FALLBACK_COLORS[(fallbackIdx + step) % GROUP_BOT_FALLBACK_COLORS.length];
+      if (!usedHex.has(cand)) {
+        pickedHex = cand;
+        fallbackIdx = (fallbackIdx + step + 1) % GROUP_BOT_FALLBACK_COLORS.length;
+        break;
+      }
+    }
+    if (!pickedHex) {
+      pickedHex = GROUP_BOT_FALLBACK_COLORS[fallbackIdx % GROUP_BOT_FALLBACK_COLORS.length];
+      fallbackIdx += 1;
+    }
+    usedHex.add(pickedHex);
+    result[bot.id] = {
+      hex: pickedHex,
+      rgb: parseHexRgb(pickedHex) ?? "59, 130, 246",
+    };
+  }
+  return result;
+}
+
+export function resolveMessageBotColor(
+  botId: string | undefined,
+  colorMap: Record<string, ResolvedBotTintColor>,
+  senderColor?: string,
+): ResolvedBotTintColor {
+  if (botId && colorMap[botId]) {
+    return colorMap[botId];
+  }
+  const cleanSender = (senderColor ?? "").trim().toLowerCase();
+  const senderRgb = parseHexRgb(cleanSender);
+  if (senderRgb) {
+    return { hex: cleanSender, rgb: senderRgb };
+  }
+  let hash = 0;
+  const key = botId || "bot";
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  const fallbackHex = GROUP_BOT_FALLBACK_COLORS[hash % GROUP_BOT_FALLBACK_COLORS.length];
+  return {
+    hex: fallbackHex,
+    rgb: parseHexRgb(fallbackHex) ?? "59, 130, 246",
+  };
 }

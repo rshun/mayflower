@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ProjectItem } from "@/types/workbench";
+import type { BotConfig, ProjectItem } from "@/types/workbench";
 import {
   displayBotModeLabel,
   displayBotModelLabel,
   isDirect,
   isDirectModelDefault,
   validateDirectModel,
+  type ModelOverrideSource,
 } from "@/services/apiChat";
 import { listApiModels } from "@/utils/nativeBridge";
 
@@ -21,14 +22,49 @@ const emit = defineEmits<{
 const store = useWorkbenchStore();
 const modelPickerOpen = ref(false);
 const modelPickerWrapRef = ref<HTMLElement | null>(null);
+const groupModelPickerOpen = ref(false);
+const groupModelPickerWrapRef = ref<HTMLElement | null>(null);
 const aiFilterOpen = ref(false);
 const aiFilterWrapRef = ref<HTMLElement | null>(null);
 const customModelInput = ref("");
 const refreshingModels = ref(false);
 const modelPickerError = ref<string | null>(null);
+const groupCustomInputs = reactive<Record<string, string>>({});
+const groupRefreshing = reactive<Record<string, boolean>>({});
+const groupPickerErrors = reactive<Record<string, string>>({});
 
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
+const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
+const activeResolvedModel = computed(() => {
+  const bot = activeApiBot.value;
+  if (!bot?.api) return null;
+  if (store.activeTarget?.kind === "requirement") {
+    return store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
+  }
+  return {
+    model: isDirect(bot.api.provider) && isDirectModelDefault(bot.api.model) ? "" : bot.api.model.trim(),
+    displayLabel: displayBotModelLabel(bot.api),
+    source: "bot" as ModelOverrideSource,
+  };
+});
+const groupApiBots = computed(() =>
+  !store.isPrivate && store.activeTarget?.kind === "requirement"
+    ? store.groupBots.filter((b): b is BotConfig & { api: NonNullable<BotConfig["api"]> } => Boolean(b.api))
+    : [],
+);
+const groupTopicOverrideCount = computed(() => {
+  const cid = store.activeChatId;
+  const map = cid ? store.topicModelOverrides[cid] : undefined;
+  if (!map) return 0;
+  return groupApiBots.value.filter((b) => Object.prototype.hasOwnProperty.call(map, b.id)).length;
+});
+
+function sourceLabel(src: ModelOverrideSource): string {
+  if (src === "topic") return "话题";
+  if (src === "project") return "项目";
+  return "默认";
+}
 
 const filterableBots = computed(() => {
   const counts = new Map<string, number>();
@@ -90,26 +126,68 @@ watch(
   () => store.activeChatId,
   () => {
     modelPickerOpen.value = false;
+    groupModelPickerOpen.value = false;
     aiFilterOpen.value = false;
   },
 );
 
+watch(
+  () => store.modelPickerTriggerSeq,
+  () => {
+    if (!store.activeTarget || store.activeTarget.kind !== "requirement") return;
+    if (store.isPrivate && activeApiBot.value?.api) {
+      modelPickerOpen.value = true;
+      groupModelPickerOpen.value = false;
+      aiFilterOpen.value = false;
+      modelPickerError.value = null;
+      const resolved = activeResolvedModel.value;
+      customModelInput.value = resolved?.model ?? "";
+    } else if (!store.isPrivate && groupApiBots.value.length > 0) {
+      openGroupModelPicker(true);
+    }
+  },
+);
+
+function syncGroupCustomInputs(): void {
+  for (const bot of groupApiBots.value) {
+    const resolved = store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
+    groupCustomInputs[bot.id] = resolved?.model ?? "";
+    delete groupPickerErrors[bot.id];
+  }
+}
+
+function openGroupModelPicker(forceOpen = false): void {
+  const next = forceOpen ? true : !groupModelPickerOpen.value;
+  groupModelPickerOpen.value = next;
+  modelPickerOpen.value = false;
+  aiFilterOpen.value = false;
+  if (next) {
+    syncGroupCustomInputs();
+  }
+}
+
 function toggleModelPicker(): void {
   modelPickerOpen.value = !modelPickerOpen.value;
+  groupModelPickerOpen.value = false;
   aiFilterOpen.value = false;
   modelPickerError.value = null;
   if (modelPickerOpen.value && activeApiBot.value?.api) {
     const api = activeApiBot.value.api;
-    customModelInput.value = isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : api.model;
+    if (isTopicView.value && activeResolvedModel.value) {
+      customModelInput.value = activeResolvedModel.value.model;
+    } else {
+      customModelInput.value = isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : api.model;
+    }
   }
 }
 
 function toggleAiFilterMenu(): void {
   aiFilterOpen.value = !aiFilterOpen.value;
   modelPickerOpen.value = false;
+  groupModelPickerOpen.value = false;
 }
 
-async function applyModelChoice(nextModel: string): Promise<void> {
+async function applyModelChoice(nextModel: string, asBotGlobal = false): Promise<void> {
   const bot = activeApiBot.value;
   if (!bot?.api) return;
   if (isDirect(bot.api.provider)) {
@@ -122,12 +200,28 @@ async function applyModelChoice(nextModel: string): Promise<void> {
     modelPickerError.value = "请输入模型 ID";
     return;
   }
-  await store.updateBotModel(bot.id, nextModel);
+  if (isTopicView.value && store.activeChatId && !asBotGlobal) {
+    await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
+    store.showToast(
+      `已设置当前话题 ${bot.name} 模型：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+    );
+  } else {
+    await store.updateBotModel(bot.id, nextModel);
+    store.showToast(
+      `已切换 ${bot.name} 全局默认模型为：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+    );
+  }
   modelPickerOpen.value = false;
   modelPickerError.value = null;
-  store.showToast(
-    `已切换 ${bot.name} 模型为：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
-  );
+}
+
+async function clearActiveTopicModelOverride(): Promise<void> {
+  const bot = activeApiBot.value;
+  if (!bot || !store.activeChatId) return;
+  await store.setTopicBotModel(store.activeChatId, bot.id, null);
+  modelPickerOpen.value = false;
+  modelPickerError.value = null;
+  store.showToast(`已恢复 ${bot.name} 跟随项目/Bot 默认模型`);
 }
 
 async function refreshActiveBotModels(): Promise<void> {
@@ -137,7 +231,7 @@ async function refreshActiveBotModels(): Promise<void> {
   modelPickerError.value = null;
   try {
     const models = await listApiModels(bot.api);
-    await store.updateBotModel(bot.id, bot.api.model, models);
+    await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
       modelPickerError.value = isDirect(bot.api.provider)
         ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
@@ -150,11 +244,65 @@ async function refreshActiveBotModels(): Promise<void> {
   }
 }
 
+async function applyGroupTopicBotModel(bot: BotConfig, nextModel: string | null): Promise<void> {
+  if (!bot.api || !store.activeChatId) return;
+  if (nextModel === null) {
+    await store.setTopicBotModel(store.activeChatId, bot.id, null);
+    const resolved = store.resolveBotModelForChat(bot, store.activeChatId, store.activeProject?.id);
+    groupCustomInputs[bot.id] = resolved?.model ?? "";
+    delete groupPickerErrors[bot.id];
+    store.showToast(`已恢复 ${bot.name} 跟随项目/Bot 默认`);
+    return;
+  }
+  if (isDirect(bot.api.provider)) {
+    const err = validateDirectModel(nextModel);
+    if (err) {
+      groupPickerErrors[bot.id] = err;
+      return;
+    }
+  } else if (!nextModel.trim()) {
+    groupPickerErrors[bot.id] = "请输入模型 ID";
+    return;
+  }
+  await store.setTopicBotModel(store.activeChatId, bot.id, nextModel);
+  groupCustomInputs[bot.id] =
+    isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "" : nextModel.trim();
+  delete groupPickerErrors[bot.id];
+  store.showToast(
+    `已设置本话题 ${bot.name} 模型：${isDirect(bot.api.provider) && isDirectModelDefault(nextModel) ? "CLI 默认模型" : nextModel.trim()}`,
+  );
+}
+
+async function refreshGroupBotModels(bot: BotConfig): Promise<void> {
+  if (!bot.api || groupRefreshing[bot.id]) return;
+  groupRefreshing[bot.id] = true;
+  delete groupPickerErrors[bot.id];
+  try {
+    const models = await listApiModels(bot.api);
+    await store.updateBotCachedModels(bot.id, models);
+    if (models.length === 0) {
+      groupPickerErrors[bot.id] = isDirect(bot.api.provider)
+        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+        : "未返回模型列表，请手动输入";
+    }
+  } catch (err) {
+    groupPickerErrors[bot.id] = err instanceof Error ? err.message : String(err);
+  } finally {
+    groupRefreshing[bot.id] = false;
+  }
+}
+
 function handleOutsideClick(ev: MouseEvent): void {
   if (modelPickerOpen.value) {
     const el = modelPickerWrapRef.value;
     if (el && ev.target instanceof Node && !el.contains(ev.target)) {
       modelPickerOpen.value = false;
+    }
+  }
+  if (groupModelPickerOpen.value) {
+    const el = groupModelPickerWrapRef.value;
+    if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+      groupModelPickerOpen.value = false;
     }
   }
   if (aiFilterOpen.value) {
@@ -277,23 +425,42 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              title="点击切换当前 Bot 使用的模型"
+              title="点击切换当前私聊话题使用的模型（支持话题覆盖 / 跟随项目）"
               @click="toggleModelPicker"
             >
-              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} ▾
+              {{ displayBotModeLabel(store.activeBot.api) }} ·
+              {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }}
+              <span
+                v-if="activeResolvedModel && activeResolvedModel.source !== 'bot'"
+                class="mf-model-source-badge"
+              >
+                {{ sourceLabel(activeResolvedModel.source) }}
+              </span>
+              ▾
             </button>
             <div v-if="modelPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
-                <span>切换模型</span>
-                <button
-                  v-if="store.activeBot.api.provider !== 'codex'"
-                  type="button"
-                  class="mf-mini-btn"
-                  :disabled="refreshingModels"
-                  @click="refreshActiveBotModels"
-                >
-                  {{ refreshingModels ? "刷新中…" : "↻ 刷新列表" }}
-                </button>
+                <span>话题模型（{{ sourceLabel(activeResolvedModel?.source ?? "bot") }}）</span>
+                <div style="display: flex; gap: 4px">
+                  <button
+                    v-if="activeResolvedModel?.source === 'topic'"
+                    type="button"
+                    class="mf-mini-btn"
+                    title="清除本话题覆盖，恢复继承项目或 Bot 默认"
+                    @click="clearActiveTopicModelOverride"
+                  >
+                    ↩ 恢复继承
+                  </button>
+                  <button
+                    v-if="store.activeBot.api.provider !== 'codex'"
+                    type="button"
+                    class="mf-mini-btn"
+                    :disabled="refreshingModels"
+                    @click="refreshActiveBotModels"
+                  >
+                    {{ refreshingModels ? "刷新中…" : "↻ 刷新" }}
+                  </button>
+                </div>
               </div>
               <div class="mf-model-popover-custom">
                 <input
@@ -303,7 +470,15 @@ onBeforeUnmount(() => {
                   @keydown.enter.prevent="applyModelChoice(customModelInput)"
                 />
                 <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
-                  应用
+                  应用本话题
+                </button>
+                <button
+                  type="button"
+                  class="mf-mini-btn"
+                  title="同时更新为该 Bot 的全局默认模型"
+                  @click="applyModelChoice(customModelInput, true)"
+                >
+                  设默认
                 </button>
               </div>
               <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
@@ -312,7 +487,7 @@ onBeforeUnmount(() => {
                   v-if="isDirect(store.activeBot.api.provider)"
                   type="button"
                   class="mf-model-option"
-                  :class="{ active: isDirectModelDefault(store.activeBot.api.model) }"
+                  :class="{ active: activeResolvedModel?.model === '' }"
                   @click="applyModelChoice('')"
                 >
                   CLI 默认模型
@@ -322,7 +497,7 @@ onBeforeUnmount(() => {
                   :key="m"
                   type="button"
                   class="mf-model-option"
-                  :class="{ active: store.activeBot.api.model === m }"
+                  :class="{ active: activeResolvedModel?.model === m }"
                   @click="applyModelChoice(m)"
                 >
                   {{ m }}
@@ -330,9 +505,110 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <div v-else-if="!store.isPrivate && groupApiBots.length > 0" ref="groupModelPickerWrapRef" class="mf-model-picker-wrap">
+            <button
+              type="button"
+              class="mf-pill-subtle clickable"
+              :class="{ active: groupTopicOverrideCount > 0 }"
+              title="按话题分别为群内各 Bot 选择模型（优先于项目及 Bot 默认）"
+              @click="openGroupModelPicker()"
+            >
+              🧠 话题模型{{ groupTopicOverrideCount > 0 ? ` · ${groupTopicOverrideCount} 覆盖` : "" }} ▾
+            </button>
+            <div v-if="groupModelPickerOpen" class="mf-model-popover mf-group-model-popover">
+              <div class="mf-model-popover-head">
+                <span>群聊话题模型设置（优先级：话题 &gt; 项目 &gt; Bot 默认）</span>
+              </div>
+              <div class="mf-group-model-list">
+                <div v-for="gb in groupApiBots" :key="gb.id" class="mf-group-model-item">
+                  <div class="mf-group-model-item-head">
+                    <span class="mf-group-model-bot-name">
+                      <BotAvatar :bot-id="gb.id" />
+                      <span>{{ gb.name }}</span>
+                      <span class="mf-model-source-badge">
+                        {{ sourceLabel(store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.source ?? "bot") }}
+                      </span>
+                    </span>
+                    <div class="mf-group-model-item-actions">
+                      <button
+                        v-if="store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.source === 'topic'"
+                        type="button"
+                        class="mf-mini-btn"
+                        title="恢复跟随项目或 Bot 默认"
+                        @click="applyGroupTopicBotModel(gb, null)"
+                      >
+                        ↩ 继承
+                      </button>
+                      <button
+                        v-if="gb.api.provider !== 'codex'"
+                        type="button"
+                        class="mf-mini-btn"
+                        :disabled="groupRefreshing[gb.id]"
+                        @click="refreshGroupBotModels(gb)"
+                      >
+                        {{ groupRefreshing[gb.id] ? "…" : "↻" }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="mf-group-model-item-controls">
+                    <select
+                      :value="
+                        isDirect(gb.api.provider) &&
+                        isDirectModelDefault(
+                          store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model,
+                        )
+                          ? ''
+                          : (gb.api.cachedModels ?? []).includes(
+                                store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model || '',
+                              )
+                            ? store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.model
+                            : '__custom__'
+                      "
+                      class="mf-input"
+                      @change="
+                        (ev) => {
+                          const v = (ev.target as HTMLSelectElement).value;
+                          if (v !== '__custom__') void applyGroupTopicBotModel(gb, v);
+                        }
+                      "
+                    >
+                      <option v-if="isDirect(gb.api.provider)" value="">CLI 默认模型</option>
+                      <option v-for="m in gb.api.cachedModels ?? []" :key="m" :value="m">{{ m }}</option>
+                      <option value="__custom__">
+                        自定义（{{
+                          store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.displayLabel
+                        }}）
+                      </option>
+                    </select>
+                    <input
+                      v-model="groupCustomInputs[gb.id]"
+                      type="text"
+                      class="mf-input"
+                      :placeholder="isDirect(gb.api.provider) ? '留空用 CLI 默认' : '输入模型 ID'"
+                      @keydown.enter.prevent="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
+                    />
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      @click="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
+                    >
+                      应用
+                    </button>
+                  </div>
+                  <div v-if="groupPickerErrors[gb.id]" class="mf-model-popover-err">
+                    {{ groupPickerErrors[gb.id] }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
-          <span>{{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话</span>
+          <span>
+            {{ displayBotModeLabel(store.activeBot.api) }} ·
+            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话
+          </span>
         </div>
       </template>
 
