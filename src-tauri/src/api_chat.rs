@@ -1,5 +1,6 @@
 #[path = "direct.rs"]
 mod direct;
+use crate::usage_ledger::{self, LedgerRecord, NormalizedUsage};
 use crate::{extensions, mcp_client, secrets, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,6 +31,8 @@ pub struct ApiProfile {
     secret_id: Option<String>,
     #[serde(default)]
     base_url: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -45,8 +48,32 @@ pub struct ApiImageInput {
 #[serde(rename_all = "camelCase")]
 pub struct ApiChatUsage {
     pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+}
+
+pub(super) fn normalized_to_api_usage(u: &NormalizedUsage) -> ApiChatUsage {
+    let total_tokens = u.total_tokens_provider.or_else(|| {
+        u.input_tokens.zip(u.output_tokens).map(|(i, o)| {
+            i.saturating_add(u.cached_input_tokens.unwrap_or(0))
+                .saturating_add(u.cache_write_tokens.unwrap_or(0))
+                .saturating_add(o)
+        })
+    });
+    ApiChatUsage {
+        input_tokens: u.input_tokens,
+        cached_input_tokens: u.cached_input_tokens,
+        cache_write_tokens: u.cache_write_tokens,
+        output_tokens: u.output_tokens,
+        reasoning_tokens: u.reasoning_tokens,
+        total_tokens,
+    }
 }
 
 #[derive(Clone, Serialize, Debug, PartialEq, Eq)]
@@ -385,29 +412,17 @@ fn check_http_status(raw: &[u8]) -> Result<&str, String> {
     Ok(body)
 }
 
-fn extract_usage(val: &Value) -> Option<ApiChatUsage> {
+fn extract_usage(val: &Value, provider: &str) -> Option<NormalizedUsage> {
     let u = val.get("usage").filter(|u| u.is_object())?;
-    let input_tokens = u
-        .get("prompt_tokens")
-        .or_else(|| u.get("input_tokens"))
-        .and_then(|v| v.as_u64());
-    let output_tokens = u
-        .get("completion_tokens")
-        .or_else(|| u.get("output_tokens"))
-        .and_then(|v| v.as_u64());
-    let total_tokens = u.get("total_tokens").and_then(|v| v.as_u64()).or_else(|| {
-        input_tokens
-            .zip(output_tokens)
-            .map(|(i, o)| i.saturating_add(o))
-    });
-    if input_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() {
-        return None;
+    let is_anthropic_shape = provider.eq_ignore_ascii_case("anthropic")
+        || (u.get("prompt_tokens").is_none()
+            && (u.get("cache_read_input_tokens").is_some()
+                || u.get("cache_creation_input_tokens").is_some()));
+    if is_anthropic_shape {
+        usage_ledger::normalize_anthropic_usage(u)
+    } else {
+        usage_ledger::normalize_openai_usage(u)
     }
-    Some(ApiChatUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-    })
 }
 
 fn redact(text: &str, key: &str) -> String {
@@ -435,7 +450,7 @@ fn parse_non_stream_json(body: &str, key: &str, duration_ms: u64) -> Result<ApiC
     Ok(ApiChatResult {
         content: redact(answer, key),
         reasoning,
-        usage: extract_usage(&data),
+        usage: extract_usage(&data, "compatible").as_ref().map(normalized_to_api_usage),
         duration_ms,
     })
 }
@@ -450,35 +465,24 @@ struct AccumulatedToolCall {
 struct RoundOutcome {
     content: String,
     reasoning: Option<String>,
-    usage: Option<ApiChatUsage>,
+    usage: Option<NormalizedUsage>,
     tool_calls: Vec<AccumulatedToolCall>,
 }
 
-fn merge_usage(acc: Option<ApiChatUsage>, next: Option<ApiChatUsage>) -> Option<ApiChatUsage> {
-    match (acc, next) {
-        (None, n) => n,
-        (a, None) => a,
-        (Some(a), Some(b)) => Some(ApiChatUsage {
-            input_tokens: match (a.input_tokens, b.input_tokens) {
-                (Some(x), Some(y)) => Some(x.saturating_add(y)),
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            },
-            output_tokens: match (a.output_tokens, b.output_tokens) {
-                (Some(x), Some(y)) => Some(x.saturating_add(y)),
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            },
-            total_tokens: match (a.total_tokens, b.total_tokens) {
-                (Some(x), Some(y)) => Some(x.saturating_add(y)),
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            },
-        }),
-    }
+struct RoundError {
+    message: String,
+    retry_without_stream_options: bool,
+    retry_without_tools: bool,
 }
 
-fn parse_non_stream_round(body: &str, key: &str) -> Result<RoundOutcome, String> {
+fn merge_usage(
+    acc: Option<NormalizedUsage>,
+    next: Option<NormalizedUsage>,
+) -> Option<NormalizedUsage> {
+    usage_ledger::merge_normalized_usage(acc, next)
+}
+
+fn parse_non_stream_round(body: &str, key: &str, provider: &str) -> Result<RoundOutcome, String> {
     let data: Value = serde_json::from_str(body).map_err(|_| "不是有效的 JSON 响应")?;
     let msg = &data["choices"][0]["message"];
     let mut tool_calls = Vec::new();
@@ -526,7 +530,7 @@ fn parse_non_stream_round(body: &str, key: &str) -> Result<RoundOutcome, String>
     Ok(RoundOutcome {
         content: answer,
         reasoning,
-        usage: extract_usage(&data),
+        usage: extract_usage(&data, provider),
         tool_calls,
     })
 }
@@ -640,7 +644,7 @@ fn complete(
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     if direct::supported(&profile.provider) {
-        return direct::run(&profile, &messages, id, work_dir, app);
+        return direct::run(&profile, &messages, id, Some(data_dir), work_dir, app);
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
     let url = endpoint(&base)?;
@@ -657,7 +661,17 @@ fn complete(
     } else {
         None
     };
-    send_with_mcp(profile, messages, id, url, key, mcp_hub, app)
+    send_with_mcp(
+        profile,
+        messages,
+        id,
+        url,
+        key,
+        mcp_hub,
+        Some(data_dir),
+        &base,
+        app,
+    )
 }
 
 #[allow(dead_code)]
@@ -669,7 +683,18 @@ fn send(
     key: String,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
-    send_with_mcp(profile, messages, id, url, key, None, app)
+    let base_hint = url.clone();
+    send_with_mcp(profile, messages, id, url, key, None, None, &base_hint, app)
+}
+
+impl RoundError {
+    fn simple(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retry_without_stream_options: false,
+            retry_without_tools: false,
+        }
+    }
 }
 
 fn execute_chat_round(
@@ -677,17 +702,18 @@ fn execute_chat_round(
     working_messages: &[Value],
     has_images: bool,
     tools: Option<&[Value]>,
+    include_stream_options: bool,
     id: &str,
     url: &str,
     key: &str,
     app: Option<&AppHandle>,
-) -> Result<RoundOutcome, (String, bool)> {
+) -> Result<RoundOutcome, RoundError> {
     let mut payload = json!({
         "model": profile.model,
         "stream": true,
         "messages": working_messages
     });
-    if profile.provider == "deepseek" {
+    if include_stream_options {
         payload["stream_options"] = json!({ "include_usage": true });
     }
     if let Some(t) = tools.filter(|arr| !arr.is_empty()) {
@@ -700,22 +726,25 @@ fn execute_chat_round(
         512 * 1024
     };
     if body.len() > max_body {
-        return Err(("对话或附件过长，请新建上下文或精简内容".into(), false));
+        return Err(RoundError::simple(
+            "对话或附件过长，请新建上下文或精简内容",
+        ));
     }
     // Neither the key nor the prompt goes into process arguments, files or logs.
     let config = format!(
         "header = \"Authorization: Bearer {key}\"\ndata-binary = {}\n",
         json!(body)
     );
-    let cmd = curl_command(url, &profile.key_env, true).map_err(|e| (e, false))?;
+    let cmd = curl_command(url, &profile.key_env, true).map_err(RoundError::simple)?;
 
     let req_id_emit = id.to_owned();
     let key_clone = key.to_owned();
+    let provider_name = profile.provider.clone();
     let mut saw_sse = false;
     let mut stream_err = false;
     let mut content_acc = String::new();
     let mut reasoning_acc = String::new();
-    let mut usage_acc: Option<ApiChatUsage> = None;
+    let mut usage_acc: Option<NormalizedUsage> = None;
     let mut tool_calls_map: BTreeMap<u64, AccumulatedToolCall> = BTreeMap::new();
 
     let raw = exchange_streaming(
@@ -744,7 +773,7 @@ fn execute_chat_round(
                 stream_err = true;
                 return;
             }
-            if let Some(u) = extract_usage(&val) {
+            if let Some(u) = extract_usage(&val, &provider_name) {
                 usage_acc = Some(u);
             }
             let delta_obj = &val["choices"][0]["delta"];
@@ -782,16 +811,23 @@ fn execute_chat_round(
             emit_chunk(app, &req_id_emit, delta, r_delta);
         },
     )
-    .map_err(|e| (e, false))?;
+    .map_err(RoundError::simple)?;
 
-    let raw_str = std::str::from_utf8(&raw).map_err(|_| ("响应编码无效".into(), false))?;
+    let raw_str = std::str::from_utf8(&raw).map_err(|_| RoundError::simple("响应编码无效"))?;
     let (resp_body, code) = raw_str
         .rsplit_once(STATUS_MARKER)
-        .ok_or_else(|| ("API 未返回有效响应".into(), false))?;
+        .ok_or_else(|| RoundError::simple("API 未返回有效响应"))?;
     let trimmed_code = code.trim();
     if let Err(err) = http_code_error(trimmed_code) {
-        let can_retry_without_tools = tools.is_some() && matches!(trimmed_code, "400" | "422");
-        return Err((err, can_retry_without_tools));
+        let is_400_422 = matches!(trimmed_code, "400" | "422");
+        let retry_without_stream_options =
+            include_stream_options && !saw_sse && is_400_422 && profile.provider == "compatible";
+        let retry_without_tools = tools.is_some() && is_400_422;
+        return Err(RoundError {
+            message: err,
+            retry_without_stream_options,
+            retry_without_tools,
+        });
     }
 
     if saw_sse {
@@ -811,12 +847,11 @@ fn execute_chat_round(
             })
             .collect();
         if stream_err && content_acc.trim().is_empty() && tool_calls.is_empty() {
-            return Err(("API 流式响应返回错误，请检查模型和额度".into(), false));
+            return Err(RoundError::simple("API 流式响应返回错误，请检查模型和额度"));
         }
         if content_acc.trim().is_empty() && tool_calls.is_empty() {
-            return Err((
-                "接口未返回文字，请检查模型是否支持 Chat Completions".into(),
-                false,
+            return Err(RoundError::simple(
+                "接口未返回文字，请检查模型是否支持 Chat Completions",
             ));
         }
         return Ok(RoundOutcome {
@@ -831,9 +866,34 @@ fn execute_chat_round(
         });
     }
 
-    parse_non_stream_round(resp_body, key).map_err(|e| (e, false))
+    parse_non_stream_round(resp_body, key, &profile.provider).map_err(RoundError::simple)
 }
 
+fn record_api_round_ledger(
+    data_dir: Option<&Path>,
+    id: &str,
+    round: usize,
+    profile: &ApiProfile,
+    resolved_base_url: &str,
+    usage: Option<&NormalizedUsage>,
+) {
+    let Some(dir) = data_dir else {
+        return;
+    };
+    let record = LedgerRecord::new(
+        format!("api:{id}:r{round}"),
+        usage_ledger::now_utc_rfc3339(),
+        usage_ledger::resolve_api_channel(profile.channel.as_deref(), Some(resolved_base_url))
+            .to_owned(),
+        usage_ledger::sanitize_single_line(&profile.provider, "unknown"),
+        usage_ledger::sanitize_model_name(Some(&profile.model)),
+        usage,
+        1,
+    );
+    let _ = usage_ledger::append_record(dir, &record);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn send_with_mcp(
     profile: ApiProfile,
     messages: Vec<Turn>,
@@ -841,13 +901,16 @@ fn send_with_mcp(
     url: String,
     key: String,
     mut mcp_hub: Option<mcp_client::ActiveMcpHub>,
+    data_dir: Option<&Path>,
+    resolved_base_url: &str,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
     let started = Instant::now();
     let (mut working_messages, has_images) = build_api_messages_json(&messages)?;
     let mut total_reasoning = String::new();
-    let mut total_usage: Option<ApiChatUsage> = None;
+    let mut total_usage: Option<NormalizedUsage> = None;
     let mut use_tools = mcp_hub.as_ref().is_some_and(|h| !h.is_empty());
+    let mut include_stream_options = matches!(profile.provider.as_str(), "deepseek" | "compatible");
     const MAX_TOOL_ROUNDS: usize = 6;
 
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -861,14 +924,38 @@ fn send_with_mcp(
             &working_messages,
             has_images,
             tools_slice,
+            include_stream_options,
             &id,
             &url,
             &key,
             app,
         ) {
             Ok(out) => out,
-            Err((err, can_retry)) => {
-                if can_retry && round == 0 {
+            Err(err) if round == 0 => {
+                let mut current_err = err;
+                let mut retried_outcome: Option<RoundOutcome> = None;
+
+                if current_err.retry_without_stream_options {
+                    include_stream_options = false;
+                    match execute_chat_round(
+                        &profile,
+                        &working_messages,
+                        has_images,
+                        tools_slice,
+                        false,
+                        &id,
+                        &url,
+                        &key,
+                        app,
+                    ) {
+                        Ok(out) => retried_outcome = Some(out),
+                        Err(next_err) => current_err = next_err,
+                    }
+                }
+
+                if let Some(out) = retried_outcome {
+                    out
+                } else if current_err.retry_without_tools {
                     use_tools = false;
                     emit_status(app, &id, "当前模型不支持工具调用，已自动切换为纯对话模式…");
                     execute_chat_round(
@@ -876,17 +963,28 @@ fn send_with_mcp(
                         &working_messages,
                         has_images,
                         None,
+                        include_stream_options,
                         &id,
                         &url,
                         &key,
                         app,
                     )
-                    .map_err(|(e, _)| e)?
+                    .map_err(|e| e.message)?
                 } else {
-                    return Err(err);
+                    return Err(current_err.message);
                 }
             }
+            Err(err) => return Err(err.message),
         };
+
+        record_api_round_ledger(
+            data_dir,
+            &id,
+            round,
+            &profile,
+            resolved_base_url,
+            outcome.usage.as_ref(),
+        );
 
         total_usage = merge_usage(total_usage, outcome.usage);
         if let Some(ref r) = outcome.reasoning {
@@ -909,7 +1007,7 @@ fn send_with_mcp(
                 } else {
                     Some(total_reasoning)
                 },
-                usage: total_usage,
+                usage: total_usage.as_ref().map(normalized_to_api_usage),
                 duration_ms: started.elapsed().as_millis() as u64,
             });
         }
@@ -1269,6 +1367,7 @@ mod tests {
             auth_mode: None,
             secret_id: None,
             base_url: None,
+            channel: None,
         };
         let turns = vec![
             Turn {
@@ -1297,7 +1396,10 @@ mod tests {
             res.usage,
             Some(ApiChatUsage {
                 input_tokens: Some(10),
+                cached_input_tokens: None,
+                cache_write_tokens: None,
                 output_tokens: Some(5),
+                reasoning_tokens: None,
                 total_tokens: Some(15),
             })
         );
@@ -1309,6 +1411,7 @@ mod tests {
             auth_mode: None,
             secret_id: None,
             base_url: None,
+            channel: None,
         };
         let res2 = send(
             profile2,
@@ -1434,6 +1537,7 @@ mod tests {
             auth_mode: Some("stored".into()),
             secret_id: Some("sec_compat_1".into()),
             base_url: Some("https://api.example.com/v1".into()),
+            channel: None,
         };
         let (base, key) = resolve_base_and_key(&profile, Some(&dir), true).unwrap();
         assert_eq!(base, "https://api.example.com/v1");
@@ -1662,7 +1766,13 @@ mod tests {
             auth_mode: None,
             secret_id: None,
             base_url: None,
+            channel: None,
         };
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "mayflower_api_mcp_ledger_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
         let res = send_with_mcp(
             profile,
             vec![Turn {
@@ -1671,15 +1781,154 @@ mod tests {
                 images: vec![],
             }],
             "test_mcp_loop".into(),
-            llm_url,
+            llm_url.clone(),
             "example_key".into(),
             Some(hub),
+            Some(&ledger_dir),
+            &llm_url,
             None,
         )
         .unwrap();
         assert_eq!(res.content, "结果是 42");
         assert_eq!(res.usage.as_ref().and_then(|u| u.total_tokens), Some(39));
+        let ledger_raw =
+            std::fs::read_to_string(ledger_dir.join(usage_ledger::LEDGER_FILE_NAME)).unwrap();
+        let ledger_lines: Vec<LedgerRecord> = ledger_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ledger_lines.len(), 2);
+        assert_eq!(ledger_lines[0].event_id, "api:test_mcp_loop:r0");
+        assert_eq!(ledger_lines[1].event_id, "api:test_mcp_loop:r1");
+        assert_eq!(ledger_lines[0].channel, "direct_api");
+        assert_eq!(ledger_lines[0].provider, "compatible");
+        assert_eq!(ledger_lines[0].model, "demo");
+        assert_eq!(ledger_lines[0].requests, 1);
+        assert_eq!(ledger_lines[0].input_tokens, Some(10));
+        assert_eq!(ledger_lines[1].input_tokens, Some(20));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
         mcp_thread.join().unwrap();
         llm_thread.join().unwrap();
+    }
+
+    #[test]
+    fn compatible_stream_options_retries_without_on_400_and_records_cache_reasoning() {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = endpoint(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            // Attempt 1: includes stream_options -> reject with 400
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&s1);
+            let mut h1 = String::new();
+            while !h1.ends_with("\r\n\r\n") {
+                assert!(r1.read_line(&mut h1).unwrap() > 0);
+            }
+            let sz1 = h1
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut b1 = vec![0; sz1];
+            r1.read_exact(&mut b1).unwrap();
+            let d1: Value = serde_json::from_slice(&b1).unwrap();
+            assert_eq!(d1["stream_options"]["include_usage"], true);
+            let err_body = r#"{"error":{"message":"unsupported stream_options"}}"#;
+            write!(
+                s1,
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            )
+            .unwrap();
+
+            // Attempt 2: retries without stream_options -> returns SSE with cached + reasoning
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&s2);
+            let mut h2 = String::new();
+            while !h2.ends_with("\r\n\r\n") {
+                assert!(r2.read_line(&mut h2).unwrap() > 0);
+            }
+            let sz2 = h2
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut b2 = vec![0; sz2];
+            r2.read_exact(&mut b2).unwrap();
+            let d2: Value = serde_json::from_slice(&b2).unwrap();
+            assert!(d2.get("stream_options").is_none());
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"成功\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"total_tokens\":1200,\"prompt_tokens_details\":{\"cached_tokens\":600},\"completion_tokens_details\":{\"reasoning_tokens\":80}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+            .unwrap();
+        });
+
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "mayflower_stream_opts_retry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
+        let profile = ApiProfile {
+            provider: "compatible".into(),
+            key_env: String::new(),
+            model: "demo-compat".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: Some("http://127.0.0.1:4000/v1".into()),
+            channel: None,
+        };
+        let res = send_with_mcp(
+            profile,
+            vec![Turn {
+                role: "user".into(),
+                content: "hi".into(),
+                images: vec![],
+            }],
+            "test_stream_opts_fallback".into(),
+            url,
+            "example_key".into(),
+            None,
+            Some(&ledger_dir),
+            "http://127.0.0.1:4000/v1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.content, "成功");
+        let usage = res.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(400));
+        assert_eq!(usage.cached_input_tokens, Some(600));
+        assert_eq!(usage.output_tokens, Some(200));
+        assert_eq!(usage.reasoning_tokens, Some(80));
+        assert_eq!(usage.total_tokens, Some(1200));
+
+        let ledger_raw =
+            std::fs::read_to_string(ledger_dir.join(usage_ledger::LEDGER_FILE_NAME)).unwrap();
+        let lines: Vec<LedgerRecord> = ledger_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].event_id, "api:test_stream_opts_fallback:r0");
+        assert_eq!(lines[0].channel, "litellm");
+        assert_eq!(lines[0].input_tokens, Some(400));
+        assert_eq!(lines[0].cached_input_tokens, Some(600));
+        assert_eq!(lines[0].output_tokens, Some(200));
+        assert_eq!(lines[0].reasoning_tokens, Some(80));
+        assert_eq!(lines[0].total_tokens_provider, Some(1200));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
+        server.join().unwrap();
     }
 }
