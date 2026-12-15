@@ -1710,10 +1710,11 @@ mod tests {
             ),
             (Some("最终答案".into()), None)
         );
-        let codex_jsonl = br#"{"type":"thread.started","thread_id":"t1","model":"gpt-5-codex"}
+        let codex_jsonl = r#"{"type":"thread.started","thread_id":"t1","model":"gpt-5-codex"}
 {"type":"item.completed","item":{"id":"i1","type":"reasoning","text":"思考过程"}}
 {"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"已完成分析"}}
-{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":1400,"output_tokens":300,"reasoning_output_tokens":120}}"#;
+{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":1400,"output_tokens":300,"reasoning_output_tokens":120}}"#
+            .as_bytes();
         let codex_comp = match parse_direct_outcome("codex", codex_jsonl, b"", 100).unwrap() {
             DirectParseOutcome::Completed(c) => c,
             _ => panic!("expected Completed"),
@@ -1757,9 +1758,10 @@ mod tests {
         );
 
         // 2) opencode step_finish tokens + modelID
-        let oc_jsonl = br#"{"type":"step_start","part":{"type":"step-start","modelID":"anthropic/claude-sonnet-4"}}
+        let oc_jsonl = r#"{"type":"step_start","part":{"type":"step-start","modelID":"anthropic/claude-sonnet-4"}}
 {"type":"text","part":{"text":"第一段"}}
-{"type":"step_finish","part":{"type":"step-finish","modelID":"anthropic/claude-sonnet-4","tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":800,"write":100},"total":2150}}}"#;
+{"type":"step_finish","part":{"type":"step-finish","modelID":"anthropic/claude-sonnet-4","tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":800,"write":100},"total":2150}}}"#
+            .as_bytes();
         let oc_comp = match parse_direct_outcome("opencode", oc_jsonl, b"", 80).unwrap() {
             DirectParseOutcome::Completed(c) => c,
             _ => panic!("expected Completed"),
