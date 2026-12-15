@@ -49,6 +49,7 @@ import type {
   DiscoveredLocalBot,
   ExtensionsConfig,
   InlineButton,
+  LedgerChannel,
   McpProbeResult,
   McpServerSummary,
   MultiBotDispatchMode,
@@ -103,6 +104,7 @@ import {
   readLocalBotLog,
   readProjectFileNative,
   readSkillNative,
+  recordBotUsageNative,
   releaseProjectWriteLock,
   saveExtensionsConfigNative,
   saveWorkbenchState,
@@ -123,6 +125,55 @@ import {
 function isPlaceholderToken(token: string): boolean {
   const t = (token || "").trim();
   return !t || /^your_[a-z0-9_]+_here$/i.test(t);
+}
+
+function normalizeLedgerBotEngine(raw?: string): "opencode" | "grok" | "antigravity" | null {
+  const norm = (raw || "").trim().toLowerCase();
+  if (norm === "opencode") return "opencode";
+  if (norm === "grok") return "grok";
+  if (norm === "antigravity" || norm === "agy") return "antigravity";
+  return null;
+}
+
+function resolveLedgerChannel(raw: unknown): LedgerChannel {
+  if (
+    raw === "direct_api" ||
+    raw === "subscription" ||
+    raw === "litellm" ||
+    raw === "unknown"
+  ) {
+    return raw;
+  }
+  return "subscription";
+}
+
+function maybeRecordBotUsage(
+  botId: string,
+  bot: BotConfig | undefined,
+  rt: BotRuntimeState,
+  ev: DesktopEventEnvelope,
+  msg: ChatMessage,
+): void {
+  if (msg.senderType !== "bot" || !(ev.seq_id > 0)) return;
+  const provider = normalizeLedgerBotEngine(bot?.engine || rt.engine);
+  if (!provider) return;
+  const p = ev.payload || {};
+  const rawModel = typeof p.model === "string" ? p.model.trim() : "";
+  const model = rawModel && rawModel !== "CLI 默认模型" ? rawModel : "unknown";
+  const rawUsage = p.usage;
+  const usage =
+    rawUsage && typeof rawUsage === "object" && !Array.isArray(rawUsage)
+      ? (rawUsage as Record<string, unknown>)
+      : null;
+  void recordBotUsageNative({
+    eventId: `bot:${botId}:seq:${ev.seq_id}`,
+    endedAt: ev.created_at || new Date().toISOString(),
+    channel: resolveLedgerChannel(p.channel),
+    provider,
+    model,
+    usage,
+    requests: 1,
+  }).catch(() => {});
 }
 
 /**
@@ -315,7 +366,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.5.0");
+  const appVersion = ref<string>("0.5.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -789,7 +840,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
-    void getAppVersionNative("0.5.0").then((ver) => {
+    void getAppVersionNative("0.5.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1250,6 +1301,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         };
         attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
+        maybeRecordBotUsage(botId, bot, rt, ev, msg);
         await maybeReleaseProjectLock(chatId);
         notifyIfInactive(chatId, senderName, msg.text);
         void maybeAutoHealStaleSession(botId, chatId, msg);
@@ -1303,6 +1355,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         };
         attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
+        maybeRecordBotUsage(botId, bot, rt, ev, msg);
         await maybeReleaseProjectLock(chatId);
         notifyIfInactive(chatId, senderName, msg.text);
         void maybeAutoHealStaleSession(botId, chatId, msg);

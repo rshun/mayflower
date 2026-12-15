@@ -6,6 +6,7 @@ mod project_files;
 mod secrets;
 mod storage;
 mod updater;
+mod usage_ledger;
 
 use chrono::Utc;
 use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
@@ -449,7 +450,8 @@ pub fn run() {
             extensions::read_skill,
             extensions::list_mcp_servers,
             extensions::probe_mcp_server,
-            extensions::open_extension_path
+            extensions::open_extension_path,
+            usage_ledger::record_bot_usage
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

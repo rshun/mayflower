@@ -1,4 +1,7 @@
-use super::{emit_chunk, emit_status_reset, ApiChatResult, ApiChatUsage, ApiProfile, Turn};
+use super::{
+    emit_chunk, emit_status_reset, normalized_to_api_usage, ApiChatResult, ApiProfile, Turn,
+};
+use crate::usage_ledger::{self, LedgerRecord, NormalizedUsage};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -407,9 +410,13 @@ fn opencode_major(bin: &std::path::Path, cwd: &std::path::Path, id: &str) -> Res
 fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> Result<(), String> {
     match provider {
         "codex" => {
+            // `codex exec --ephemeral` does not write rollout JSONL files under `~/.codex/sessions`,
+            // so AetherMeter's CodexAdapter does not collect these direct runs. We enable `--json`
+            // and record usage into Mayflower's usage_ledger.jsonl without double-counting.
             cmd.args([
                 "exec",
                 "--ephemeral",
+                "--json",
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
@@ -483,32 +490,80 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
     Ok(())
 }
 
-fn parse_usage_obj(data: &Value) -> Option<ApiChatUsage> {
+fn parse_usage_obj(data: &Value) -> Option<NormalizedUsage> {
     let u = data.get("usage").filter(|u| u.is_object())?;
-    let input_tokens = u.get("input_tokens").and_then(|v| v.as_u64());
-    let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64());
-    let total_tokens = u.get("total_tokens").and_then(|v| v.as_u64()).or_else(|| {
-        input_tokens
-            .zip(output_tokens)
-            .map(|(i, o)| i.saturating_add(o))
-    });
-    if input_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() {
+    let has_anthropic_cache =
+        u.get("cache_read_input_tokens").is_some() || u.get("cache_creation_input_tokens").is_some();
+    let inclusive_total = matches!(
+        (
+            u.get("input_tokens").and_then(|v| v.as_u64()),
+            u.get("output_tokens").and_then(|v| v.as_u64()),
+            u.get("total_tokens").and_then(|v| v.as_u64()),
+            u.get("cache_read_input_tokens").and_then(|v| v.as_u64()),
+        ),
+        (Some(i), Some(o), Some(t), Some(c)) if c > 0 && i >= c && i.saturating_add(o) == t
+    );
+    if u.get("prompt_tokens").is_none() && has_anthropic_cache && !inclusive_total {
+        usage_ledger::normalize_anthropic_usage(u)
+    } else {
+        usage_ledger::normalize_openai_usage(u)
+    }
+}
+
+fn extract_model_field(val: &Value) -> Option<String> {
+    if !val.is_object() {
         return None;
     }
-    Some(ApiChatUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens,
-    })
+    for key in ["model", "modelID", "model_id", "modelId"] {
+        if let Some(raw) = val.get(key).and_then(|v| v.as_str()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && trimmed != "CLI 默认模型"
+                && !trimmed.chars().any(|c| c.is_control())
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_direct_ledger_model(observed: Option<&str>, configured: Option<&str>) -> String {
+    if let Some(m) = observed.map(str::trim).filter(|s| !s.is_empty()) {
+        return usage_ledger::sanitize_model_name(Some(m));
+    }
+    if let Some(m) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return usage_ledger::sanitize_model_name(Some(m));
+    }
+    "unknown".to_owned()
 }
 
 fn stream_line_delta(provider: &str, line: &str) -> (Option<String>, Option<String>) {
     if provider == "codex" {
-        return if line.is_empty() {
-            (None, None)
-        } else {
-            (Some(line.to_owned()), None)
-        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+            if event.is_object() {
+                if event["type"].as_str() == Some("item.completed") {
+                    let item = &event["item"];
+                    let item_type = item["type"].as_str().unwrap_or("");
+                    let text = item["text"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if item_type == "agent_message" {
+                        return (text, None);
+                    }
+                    if item_type == "reasoning" {
+                        return (None, text);
+                    }
+                }
+                return (None, None);
+            }
+        }
+        return (Some(line.to_owned()), None);
     }
     let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
         return (None, None);
@@ -557,8 +612,15 @@ fn stream_line_delta(provider: &str, line: &str) -> (Option<String>, Option<Stri
 }
 
 #[derive(Debug)]
+struct DirectCompletion {
+    result: ApiChatResult,
+    ledger_usage: Option<NormalizedUsage>,
+    observed_model: Option<String>,
+}
+
+#[derive(Debug)]
 enum DirectParseOutcome {
-    Completed(ApiChatResult),
+    Completed(DirectCompletion),
     HeadlessBlocked { blocked_tools: Vec<String> },
 }
 
@@ -648,10 +710,64 @@ fn parse_direct_outcome(
     let mut result = String::new();
     let mut streamed_text = String::new();
     let mut reasoning = String::new();
-    let mut usage: Option<ApiChatUsage> = None;
+    let mut ledger_usage: Option<NormalizedUsage> = None;
+    let mut observed_model: Option<String> = None;
 
     if provider == "codex" {
-        result = raw.trim().to_owned();
+        let mut saw_json = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if !event.is_object() {
+                continue;
+            }
+            saw_json = true;
+            observed_model = extract_model_field(&event)
+                .or_else(|| event.get("thread").and_then(extract_model_field))
+                .or(observed_model);
+            match event["type"].as_str().unwrap_or("") {
+                "error" | "turn.failed" => {
+                    return Err("Codex CLI 返回错误，请检查本机登录和模型权限".into());
+                }
+                "item.completed" => {
+                    let item = &event["item"];
+                    match item["type"].as_str().unwrap_or("") {
+                        "agent_message" => {
+                            if let Some(t) = item["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                if !result.is_empty() {
+                                    result.push_str("\n\n");
+                                }
+                                result.push_str(t);
+                            }
+                        }
+                        "reasoning" => {
+                            if let Some(t) = item["text"].as_str().filter(|s| !s.trim().is_empty())
+                            {
+                                if !reasoning.is_empty() {
+                                    reasoning.push_str("\n\n");
+                                }
+                                reasoning.push_str(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "turn.completed" => {
+                    ledger_usage =
+                        usage_ledger::merge_normalized_usage(ledger_usage, parse_usage_obj(&event));
+                }
+                _ => {}
+            }
+        }
+        if !saw_json {
+            result = raw.trim().to_owned();
+        }
     } else if provider == "grok" {
         let mut saw_json = false;
         let mut stop_reason: Option<String> = None;
@@ -669,6 +785,7 @@ fn parse_direct_outcome(
                 continue;
             };
             saw_json = true;
+            observed_model = extract_model_field(&event).or(observed_model);
             match event["type"].as_str().unwrap_or("") {
                 "error" => return Err("Grok CLI 返回错误，请检查本机登录和模型权限".into()),
                 "text" => {
@@ -707,11 +824,11 @@ fn parse_direct_outcome(
                     }
                 }
                 "usage" => {
-                    usage = parse_usage_obj(&event).or(usage);
+                    ledger_usage = parse_usage_obj(&event).or(ledger_usage);
                 }
                 "end" => {
                     stop_reason = event["stopReason"].as_str().map(str::to_owned);
-                    usage = parse_usage_obj(&event).or(usage);
+                    ledger_usage = parse_usage_obj(&event).or(ledger_usage);
                 }
                 _ => {}
             }
@@ -743,6 +860,10 @@ fn parse_direct_outcome(
                 return Err("CLI 返回错误，请检查本机登录和模型权限".into());
             }
             if provider == "antigravity" {
+                observed_model = extract_model_field(&event)
+                    .or_else(|| event.get("init").and_then(extract_model_field))
+                    .or_else(|| event.get("step_update").and_then(extract_model_field))
+                    .or(observed_model);
                 if event["event"] == "step_update" {
                     let step = &event["step_update"];
                     let step_type = step["step_type"].as_str().unwrap_or("");
@@ -767,11 +888,12 @@ fn parse_direct_outcome(
                     {
                         return Err("Antigravity 请求未完成，请检查登录和权限".into());
                     }
+                    observed_model = extract_model_field(data).or(observed_model);
                     result = data["response"].as_str().unwrap_or_default().trim().into();
                     if result.is_empty() && !streamed_text.trim().is_empty() {
                         result = streamed_text.trim().into();
                     }
-                    usage = parse_usage_obj(data).or(usage);
+                    ledger_usage = parse_usage_obj(data).or(ledger_usage);
                     if let Some(items) = data
                         .get("denied_actions")
                         .or_else(|| event.get("denied_actions"))
@@ -790,14 +912,44 @@ fn parse_direct_outcome(
                 }
             }
             if provider == "opencode" {
-                if event["type"] == "text" {
+                observed_model = event
+                    .get("part")
+                    .and_then(extract_model_field)
+                    .or_else(|| extract_model_field(&event))
+                    .or(observed_model);
+                let ev_type = event["type"].as_str().unwrap_or("");
+                let part_type = event["part"]["type"].as_str().unwrap_or("");
+                if ev_type == "text" {
                     if let Some(t) = event["part"]["text"].as_str() {
                         result.push_str(t);
                     }
-                } else if event["type"] == "reasoning" {
+                } else if ev_type == "reasoning" {
                     if let Some(t) = event["part"]["text"].as_str() {
                         reasoning.push_str(t);
                     }
+                } else if ev_type == "step_finish"
+                    || ev_type == "step-finish"
+                    || part_type == "step_finish"
+                    || part_type == "step-finish"
+                {
+                    if let Some(tokens_val) = event
+                        .get("part")
+                        .and_then(|p| p.get("tokens"))
+                        .or_else(|| event.get("tokens"))
+                    {
+                        ledger_usage = usage_ledger::merge_normalized_usage(
+                            ledger_usage,
+                            usage_ledger::normalize_opencode_tokens(tokens_val),
+                        );
+                    } else if event.get("usage").is_some() {
+                        ledger_usage = usage_ledger::merge_normalized_usage(
+                            ledger_usage,
+                            parse_usage_obj(&event),
+                        );
+                    }
+                } else if event.get("usage").is_some() {
+                    ledger_usage =
+                        usage_ledger::merge_normalized_usage(ledger_usage, parse_usage_obj(&event));
                 }
             }
         }
@@ -817,15 +969,20 @@ fn parse_direct_outcome(
         }
         return Err("CLI 未返回文字，请检查登录、默认模型和权限".into());
     }
-    Ok(DirectParseOutcome::Completed(ApiChatResult {
-        content: result.trim().to_owned(),
-        reasoning: if reasoning.trim().is_empty() {
-            None
-        } else {
-            Some(reasoning)
+    let usage = ledger_usage.as_ref().map(normalized_to_api_usage);
+    Ok(DirectParseOutcome::Completed(DirectCompletion {
+        result: ApiChatResult {
+            content: result.trim().to_owned(),
+            reasoning: if reasoning.trim().is_empty() {
+                None
+            } else {
+                Some(reasoning)
+            },
+            usage,
+            duration_ms,
         },
-        usage,
-        duration_ms,
+        ledger_usage,
+        observed_model,
     }))
 }
 
@@ -836,7 +993,7 @@ fn parse_direct_result(
     duration_ms: u64,
 ) -> Result<ApiChatResult, String> {
     match parse_direct_outcome(provider, bytes, &[], duration_ms)? {
-        DirectParseOutcome::Completed(res) => Ok(res),
+        DirectParseOutcome::Completed(comp) => Ok(comp.result),
         DirectParseOutcome::HeadlessBlocked { blocked_tools } => Err(format!(
             "CLI 请求被无交互权限策略拦截（{}）",
             blocked_tools.join("、")
@@ -1010,10 +1167,34 @@ fn execute_direct_attempt(
     )
 }
 
+fn record_direct_completion(
+    data_dir: Option<&Path>,
+    provider: &str,
+    id: &str,
+    configured_model: Option<&str>,
+    completion: &DirectCompletion,
+) {
+    let Some(dir) = data_dir else {
+        return;
+    };
+    let model = resolve_direct_ledger_model(completion.observed_model.as_deref(), configured_model);
+    let record = LedgerRecord::new(
+        format!("direct:{provider}:{id}"),
+        usage_ledger::now_utc_rfc3339(),
+        "subscription".to_owned(),
+        usage_ledger::sanitize_single_line(provider, "unknown"),
+        model,
+        completion.ledger_usage.as_ref(),
+        1,
+    );
+    let _ = usage_ledger::append_record(dir, &record);
+}
+
 pub(super) fn run(
     profile: &ApiProfile,
     messages: &[Turn],
     id: String,
+    data_dir: Option<&Path>,
     work_dir: Option<&str>,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
@@ -1045,7 +1226,10 @@ pub(super) fn run(
         app,
         started,
     )? {
-        DirectParseOutcome::Completed(res) => Ok(res),
+        DirectParseOutcome::Completed(completion) => {
+            record_direct_completion(data_dir, provider, &id, model.as_deref(), &completion);
+            Ok(completion.result)
+        }
         DirectParseOutcome::HeadlessBlocked { blocked_tools } => {
             let blocked_label = blocked_tools.join("、");
             emit_status_reset(
@@ -1071,12 +1255,19 @@ pub(super) fn run(
                 app,
                 started,
             )? {
-                DirectParseOutcome::Completed(mut res) => {
-                    res.duration_ms = started.elapsed().as_millis() as u64;
-                    res.content.push_str(&format!(
+                DirectParseOutcome::Completed(mut completion) => {
+                    completion.result.duration_ms = started.elapsed().as_millis() as u64;
+                    completion.result.content.push_str(&format!(
                         "\n\n> ℹ️ 无交互只读模式说明：本机 CLI 无法在后台弹窗审批工具（{blocked_label}），已自动切换纯只读分析模式完成结论。"
                     ));
-                    Ok(res)
+                    record_direct_completion(
+                        data_dir,
+                        provider,
+                        &id,
+                        model.as_deref(),
+                        &completion,
+                    );
+                    Ok(completion.result)
                 }
                 DirectParseOutcome::HeadlessBlocked {
                     blocked_tools: retry_blocked,
@@ -1117,6 +1308,10 @@ mod tests {
                 }));
                 assert!(args.contains(&"read-only") || args.contains(&"plan"));
                 assert!(args.contains(&"demo-model"));
+                if name == "codex" {
+                    assert!(args.contains(&"--json"));
+                    assert!(args.contains(&"--ephemeral"));
+                }
                 if name == "antigravity" {
                     assert_eq!(args.contains(&"--disable-slash-commands"), fallback);
                 }
@@ -1386,7 +1581,7 @@ mod tests {
 {"event":"result","result":{"status":"SUCCESS","response":""}}"#
             .as_bytes();
         match parse_direct_outcome("antigravity", agy_stream_fallback, b"", 25).unwrap() {
-            DirectParseOutcome::Completed(res) => assert_eq!(res.content, "最终结论"),
+            DirectParseOutcome::Completed(comp) => assert_eq!(comp.result.content, "最终结论"),
             DirectParseOutcome::HeadlessBlocked { .. } => panic!("expected Completed"),
         }
 
@@ -1405,10 +1600,13 @@ mod tests {
 {"type":"end","stopReason":"end_turn","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}"#
             .as_bytes();
         match parse_direct_outcome("grok", grok_ok, b"", 40).unwrap() {
-            DirectParseOutcome::Completed(res) => {
-                assert_eq!(res.content, "独立判断：可行。");
-                assert_eq!(res.reasoning.as_deref(), Some("核对中"));
-                assert_eq!(res.usage.and_then(|u| u.total_tokens), Some(120));
+            DirectParseOutcome::Completed(comp) => {
+                assert_eq!(comp.result.content, "独立判断：可行。");
+                assert_eq!(comp.result.reasoning.as_deref(), Some("核对中"));
+                assert_eq!(
+                    comp.result.usage.as_ref().and_then(|u| u.total_tokens),
+                    Some(120)
+                );
             }
             DirectParseOutcome::HeadlessBlocked { .. } => panic!("expected Completed"),
         }
@@ -1493,5 +1691,149 @@ mod tests {
         assert_eq!(find_opencode_windows_npm(&c5, "arm64"), Some(hoisted_x64));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_codex_json_and_opencode_step_finish_and_writes_ledger() {
+        // 1) codex --json stream & turn.completed with cached_input_tokens and reasoning_output_tokens
+        assert_eq!(
+            stream_line_delta(
+                "codex",
+                r#"{"type":"item.completed","item":{"id":"i1","type":"reasoning","text":"思考中"}}"#
+            ),
+            (None, Some("思考中".into()))
+        );
+        assert_eq!(
+            stream_line_delta(
+                "codex",
+                r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"最终答案"}}"#
+            ),
+            (Some("最终答案".into()), None)
+        );
+        let codex_jsonl = r#"{"type":"thread.started","thread_id":"t1","model":"gpt-5-codex"}
+{"type":"item.completed","item":{"id":"i1","type":"reasoning","text":"思考过程"}}
+{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"已完成分析"}}
+{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":1400,"output_tokens":300,"reasoning_output_tokens":120}}"#
+            .as_bytes();
+        let codex_comp = match parse_direct_outcome("codex", codex_jsonl, b"", 100).unwrap() {
+            DirectParseOutcome::Completed(c) => c,
+            _ => panic!("expected Completed"),
+        };
+        assert_eq!(codex_comp.result.content, "已完成分析");
+        assert_eq!(codex_comp.result.reasoning.as_deref(), Some("思考过程"));
+        assert_eq!(codex_comp.observed_model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(
+            codex_comp.ledger_usage,
+            Some(NormalizedUsage {
+                input_tokens: Some(600),
+                cached_input_tokens: Some(1400),
+                cache_write_tokens: None,
+                output_tokens: Some(300),
+                reasoning_tokens: Some(120),
+                total_tokens_provider: None,
+            })
+        );
+
+        // codex --json without usage still writes requests: 1 with null tokens
+        let codex_no_usage = br#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}
+{"type":"turn.completed"}"#;
+        let codex_no_usage_comp =
+            match parse_direct_outcome("codex", codex_no_usage, b"", 50).unwrap() {
+                DirectParseOutcome::Completed(c) => c,
+                _ => panic!("expected Completed"),
+            };
+        assert_eq!(codex_no_usage_comp.ledger_usage, None);
+
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "mayflower_direct_ledger_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
+        record_direct_completion(
+            Some(&ledger_dir),
+            "codex",
+            "req_codex_1",
+            None,
+            &codex_no_usage_comp,
+        );
+
+        // 2) opencode step_finish tokens + modelID
+        let oc_jsonl = r#"{"type":"step_start","part":{"type":"step-start","modelID":"anthropic/claude-sonnet-4"}}
+{"type":"text","part":{"text":"第一段"}}
+{"type":"step_finish","part":{"type":"step-finish","modelID":"anthropic/claude-sonnet-4","tokens":{"input":1000,"output":200,"reasoning":50,"cache":{"read":800,"write":100},"total":2150}}}"#
+            .as_bytes();
+        let oc_comp = match parse_direct_outcome("opencode", oc_jsonl, b"", 80).unwrap() {
+            DirectParseOutcome::Completed(c) => c,
+            _ => panic!("expected Completed"),
+        };
+        assert_eq!(oc_comp.result.content, "第一段");
+        assert_eq!(
+            oc_comp.observed_model.as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(
+            oc_comp.ledger_usage,
+            Some(NormalizedUsage {
+                input_tokens: Some(1000),
+                cached_input_tokens: Some(800),
+                cache_write_tokens: Some(100),
+                output_tokens: Some(250),
+                reasoning_tokens: Some(50),
+                total_tokens_provider: Some(2150),
+            })
+        );
+        record_direct_completion(Some(&ledger_dir), "opencode", "req_oc_1", None, &oc_comp);
+
+        // 3) antigravity / grok extended usage + "CLI 默认模型" -> "unknown"
+        let agy_jsonl = br#"{"event":"init","init":{"model":"gemini-4-neon-high"}}
+{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"prompt_tokens":900,"completion_tokens":150,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":400},"completion_tokens_details":{"reasoning_tokens":60}}}}"#;
+        let agy_comp = match parse_direct_outcome("antigravity", agy_jsonl, b"", 35).unwrap() {
+            DirectParseOutcome::Completed(c) => c,
+            _ => panic!("expected Completed"),
+        };
+        assert_eq!(
+            agy_comp.observed_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            agy_comp.ledger_usage.as_ref().and_then(|u| u.input_tokens),
+            Some(500)
+        );
+        assert_eq!(
+            agy_comp
+                .ledger_usage
+                .as_ref()
+                .and_then(|u| u.cached_input_tokens),
+            Some(400)
+        );
+        assert_eq!(
+            agy_comp
+                .ledger_usage
+                .as_ref()
+                .and_then(|u| u.reasoning_tokens),
+            Some(60)
+        );
+        assert_eq!(
+            resolve_direct_ledger_model(None, Some("CLI 默认模型")),
+            "unknown"
+        );
+
+        let ledger_raw =
+            std::fs::read_to_string(ledger_dir.join(usage_ledger::LEDGER_FILE_NAME)).unwrap();
+        let records: Vec<LedgerRecord> = ledger_raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].event_id, "direct:codex:req_codex_1");
+        assert_eq!(records[0].channel, "subscription");
+        assert_eq!(records[0].model, "unknown");
+        assert_eq!(records[0].requests, 1);
+        assert_eq!(records[0].input_tokens, None);
+        assert_eq!(records[1].event_id, "direct:opencode:req_oc_1");
+        assert_eq!(records[1].model, "anthropic/claude-sonnet-4");
+        assert_eq!(records[1].cached_input_tokens, Some(800));
+        assert_eq!(records[1].cache_write_tokens, Some(100));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 }

@@ -37,9 +37,24 @@ export interface ApiImageInput {
 }
 
 export interface ApiChatUsage {
-  inputTokens?: number;
-  outputTokens?: number;
-  totalTokens?: number;
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  outputTokens?: number | null;
+  reasoningTokens?: number | null;
+  totalTokens?: number | null;
+}
+
+export type LedgerChannel = "direct_api" | "subscription" | "litellm" | "unknown";
+
+export interface BotUsageRecordInput {
+  eventId: string;
+  endedAt?: string;
+  channel?: LedgerChannel;
+  provider: string;
+  model?: string;
+  usage?: Record<string, unknown> | null;
+  requests?: number;
 }
 
 export interface ApiChatResult {
