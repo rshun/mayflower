@@ -222,11 +222,13 @@ export interface ProjectItem {
   name: string;
   icon?: string;
   workDir: string;
+  repoHint?: string;
   background: string;
   writeDirs: string[];
   archived: boolean;
   createdAt: string;
   updatedAt: string;
+  deletedAt?: string | null;
 }
 
 export interface RequirementItem {
@@ -239,6 +241,7 @@ export interface RequirementItem {
   chatId: string; // Unique isolated ChatID: grp:<groupId>:proj:<projectId>:req:<reqId>
   createdAt: string;
   updatedAt: string;
+  deletedAt?: string | null;
 }
 
 export interface ProjectFileRef {
@@ -273,10 +276,12 @@ export interface ReplyQuote {
 
 export interface ChatMessage {
   apiRecipients?: string[];
+  apiRecipientHandles?: string[];
   kind?: "message" | "context_divider";
   id: string;
   chatId: string;
   botId?: string;
+  botHandle?: string;
   seqId?: number;
   senderType: "user" | "bot" | "system";
   senderName: string;
@@ -291,7 +296,17 @@ export interface ChatMessage {
   buttons?: InlineButton[][];
   attachments?: AttachmentMeta[];
   reactions?: Array<{ emoji: string; botId: string }>;
+  excludeFromContext?: boolean;
+  summary?: string;
+  summaryMode?: "meeting_report" | "compact";
+  useAsContextAnchor?: boolean;
+  compactedCount?: number;
+  compactedByBotId?: string;
+  compactedAt?: string;
+  pinned?: boolean;
   createdAt: string;
+  updatedAt?: string;
+  deletedAt?: string | null;
 }
 
 export interface ActiveProgress {
@@ -360,10 +375,18 @@ export interface PersistedWorkbenchState {
   activeTarget: ActiveChatTarget | null;
 }
 
+export interface ProjectExportTopicSettings {
+  systemPrompt?: string;
+  includeProjectBg?: boolean;
+  shareGroupContext?: boolean;
+  modelOverrides?: Record<string, string>;
+}
+
 export interface ProjectExportTopicEntry {
   topic: RequirementItem;
   messageCount: number;
   messages: ChatMessage[];
+  settings?: ProjectExportTopicSettings;
 }
 
 export interface ProjectExportBundle {
@@ -373,6 +396,28 @@ export interface ProjectExportBundle {
   topicCount: number;
   totalMessages: number;
   topics: ProjectExportTopicEntry[];
+}
+
+export interface ProjectExportSettings {
+  projectModelOverrides?: Record<string, string>;
+}
+
+export interface ProjectExportBundleV2 {
+  schema: "mayflower.project_export.v2";
+  exportedAt: string;
+  project: ProjectItem;
+  settings: ProjectExportSettings;
+  topicCount: number;
+  totalMessages: number;
+  topics: ProjectExportTopicEntry[];
+}
+
+export interface TopicExportBundle {
+  schema: "mayflower.topic_export.v1";
+  exportedAt: string;
+  topic: RequirementItem;
+  messageCount: number;
+  messages: ChatMessage[];
 }
 
 export interface DesktopEventEnvelope {
@@ -394,9 +439,18 @@ export interface BotMetaResponse {
   latest_seq: number;
 }
 
+export interface McpSourceEntry {
+  id: string;
+  label: string;
+  path: string;
+  format: "auto" | "json" | "toml";
+  enabled: boolean;
+}
+
 export interface ExtensionsConfig {
   skillsDirs: string[];
   mcpConfigPath: string;
+  mcpSources?: McpSourceEntry[];
   disabledSkills: string[];
   disabledMcpServers: string[];
   autoInjectSkillIndex: boolean;
@@ -410,6 +464,8 @@ export interface DetectedExtensionPathItem {
   resolvedPath: string;
   exists: boolean;
   kind: "skills_dir" | "mcp_file";
+  sourceId?: string | null;
+  format?: "auto" | "json" | "toml" | null;
 }
 
 export interface DetectedExtensionPaths {
@@ -436,6 +492,10 @@ export interface SkillContent {
 }
 
 export interface McpServerSummary {
+  key: string;
+  sourceId: string;
+  sourceLabel: string;
+  sourcePath: string;
   name: string;
   transport: "stdio" | "http";
   commandPreview?: string | null;
@@ -445,6 +505,8 @@ export interface McpServerSummary {
   enabled: boolean;
   configDisabled: boolean;
   configError?: string | null;
+  conflict: boolean;
+  effectiveToolPrefix: string;
 }
 
 export interface McpToolInfo {
@@ -455,6 +517,7 @@ export interface McpToolInfo {
 
 export interface McpProbeResult {
   ok: boolean;
+  serverKey?: string;
   serverName: string;
   transport: string;
   tools: McpToolInfo[];

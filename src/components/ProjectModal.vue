@@ -264,6 +264,9 @@ async function handleSave(): Promise<void> {
                 />
                 <button type="button" class="mf-btn" @click="browseWorkDir">选择目录</button>
               </div>
+              <div v-if="!workDir.trim() && editingProject?.repoHint" class="mf-muted">
+                原导出仓库名：<code>{{ editingProject.repoHint }}</code>，请选择本机对应目录以启用 <code>@文件</code> 与写锁。
+              </div>
             </div>
 
             <div class="mf-field">

@@ -116,6 +116,15 @@ export function defaultExtensionsConfig(): ExtensionsConfig {
   return {
     skillsDirs: ["~/.gemini/config/skills", "~/.agents/skills", "~/.mayflower/skills"],
     mcpConfigPath: "~/.mayflower/mcp_config.json",
+    mcpSources: [
+      {
+        id: "mayflower",
+        label: "Mayflower 默认",
+        path: "~/.mayflower/mcp_config.json",
+        format: "json",
+        enabled: true,
+      },
+    ],
     disabledSkills: [],
     disabledMcpServers: [],
     autoInjectSkillIndex: true,
@@ -183,16 +192,20 @@ export async function openExtensionPathNative(
   });
 }
 
-export async function pickJsonFileNative(): Promise<string | null> {
+export async function pickMcpConfigFileNative(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
     directory: false,
     multiple: false,
-    title: "选择 MCP 配置文件 (JSON)",
-    filters: [{ name: "JSON 配置文件", extensions: ["json"] }],
+    title: "选择 MCP 配置文件 (JSON / TOML)",
+    filters: [{ name: "MCP 配置文件 (JSON / TOML)", extensions: ["json", "toml"] }],
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickJsonFileNative(): Promise<string | null> {
+  return pickMcpConfigFileNative();
 }
 
 export async function listProjectFilesNative(
@@ -443,11 +456,12 @@ export async function pickLocalDirectory(): Promise<string | null> {
 export async function exportJsonDocument(
   defaultFileName: string,
   jsonContent: string,
+  title = "导出工作项目为 JSON",
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
-      title: "导出工作项目为 JSON",
+      title,
       defaultPath: defaultFileName,
       filters: [{ name: "JSON 文件", extensions: ["json"] }],
     });
@@ -470,6 +484,59 @@ export async function exportJsonDocument(
   document.body.removeChild(anchor);
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
   return defaultFileName;
+}
+
+export async function pickAndReadJsonDocument(
+  title = "选择 Mayflower JSON 导入包",
+): Promise<{ path: string; content: string } | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: "Mayflower JSON 包", extensions: ["json"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    const content = await tauriInvoke<string>("read_json_file", { filePath: selected });
+    return { path: selected, content };
+  }
+
+  if (typeof document === "undefined") return null;
+  return new Promise<{ path: string; content: string } | null>((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.style.display = "none";
+    let settled = false;
+    const cleanup = () => {
+      input.remove();
+    };
+    input.addEventListener("change", () => {
+      if (settled) return;
+      settled = true;
+      const file = input.files?.[0];
+      cleanup();
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      file
+        .text()
+        .then((content) => resolve({ path: file.name, content: content.replace(/^\uFEFF/, "") }))
+        .catch((err) => reject(err));
+    });
+    input.addEventListener("cancel", () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
 }
 
 export async function openProjectFileNative(workDir: string, relPath: string): Promise<void> {
@@ -593,7 +660,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.6.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.6.1"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -605,7 +672,7 @@ export async function getAppVersionNative(fallback = "0.6.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.6.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.6.1"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

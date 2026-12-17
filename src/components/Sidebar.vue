@@ -14,7 +14,7 @@ const emit = defineEmits<{
   (e: "open-bot-ops", botId: string): void;
   (e: "open-group-modal"): void;
   (e: "open-project-modal", project?: ProjectItem): void;
-  (e: "open-import-projects"): void;
+  (e: "open-import-projects", tab?: "scan" | "bundle"): void;
   (e: "open-settings"): void;
   (e: "open-preset-modal", target: PresetModalTarget): void;
 }>();
@@ -133,13 +133,18 @@ const groupTotalUnread = computed(() => {
   );
 });
 
-async function openInScope(scope: string, action: "new" | "import", project?: ProjectItem) {
+async function openInScope(
+  scope: string,
+  action: "new" | "import",
+  project?: ProjectItem,
+  importTab: "scan" | "bundle" = "scan",
+) {
   if (store.projectScope !== scope) {
     if (scope.startsWith("dm:")) await store.selectDM(scope.slice(3));
     else await store.selectProjectHome(scope);
   }
   if (store.projectScope !== scope) return;
-  if (action === "import") emit("open-import-projects");
+  if (action === "import") emit("open-import-projects", importTab);
   else emit("open-project-modal", project);
 }
 
@@ -217,6 +222,18 @@ async function handleExportProject(proj: ProjectItem): Promise<void> {
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
   await store.exportProjectToJson(proj.id);
+}
+
+async function handleImportTopicToProject(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  confirmingDeleteProjId.value = null;
+  await store.importTopicFromJson(proj.id);
+}
+
+async function handleBindProjectDir(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  confirmingDeleteProjId.value = null;
+  await store.bindProjectWorkDir(proj.id);
 }
 
 async function confirmDeleteProject(projectId: string): Promise<void> {
@@ -485,10 +502,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </span>
         <div class="mf-header-actions" @click.stop>
           <button
+            v-if="bot"
             type="button"
             class="mf-mini-btn"
-            title="读取并导入本机现有 AI 项目（Claude / Codex / 代码目录）"
-            @click.stop="openInScope(scope, 'import')"
+            title="扫描本机 AI 项目或导入项目包 (.json)"
+            @click.stop="openInScope(scope, 'import', undefined, 'scan')"
           >
             📥 导入
           </button>
@@ -504,6 +522,24 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
 
       <div v-if="bot || !store.groupFolded" class="mf-tree">
+        <div v-if="!bot" class="mf-project-import-bar">
+          <button
+            type="button"
+            class="mf-mini-btn"
+            title="扫描本机 Claude / Codex / 代码目录并导入项目"
+            @click="openInScope(scope, 'import', undefined, 'scan')"
+          >
+            🔍 扫描本机项目
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            title="从跨平台导出的 .json 项目包创建项目"
+            @click="openInScope(scope, 'import', undefined, 'bundle')"
+          >
+            📦 导入项目包
+          </button>
+        </div>
         <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
@@ -530,6 +566,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span class="mf-project-name" :class="{ archived: proj.archived }">
               {{ proj.name }}
             </span>
+            <button
+              v-if="!proj.workDir && proj.repoHint"
+              type="button"
+              class="mf-row-action mf-bind-dir-btn"
+              :title="`绑定本机目录（原仓库：${proj.repoHint}）`"
+              @click.stop="handleBindProjectDir(proj)"
+            >
+              📍
+            </button>
             <span
               v-if="store.projectLocks[proj.id]"
               class="mf-lock-dot"
@@ -581,10 +626,27 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <button
               type="button"
               class="mf-proj-menu-item"
+              @click="handleImportTopicToProject(proj)"
+            >
+              <span>📥</span>
+              <span>导入话题</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
               @click="handleExportProject(proj)"
             >
               <span>📤</span>
-              <span>导出到 JSON</span>
+              <span>导出项目 JSON</span>
+            </button>
+            <button
+              v-if="!proj.workDir"
+              type="button"
+              class="mf-proj-menu-item"
+              @click="handleBindProjectDir(proj)"
+            >
+              <span>📍</span>
+              <span>绑定本机目录</span>
             </button>
             <button
               type="button"
@@ -765,6 +827,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
                   </span>
                   <button
                     type="button"
+                    class="mf-row-action mf-req-export-btn"
+                    title="导出该话题 JSON"
+                    @click.stop="store.exportTopicToJson(req.id)"
+                  >
+                    📤
+                  </button>
+                  <button
+                    type="button"
                     class="mf-row-action mf-req-del-btn"
                     title="删除该话题"
                     @click.stop="confirmingDeleteReqId = req.id"
@@ -896,11 +966,31 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
+              void store.exportTopicToJson(contextMenu.req.id);
+              closeContextMenu();
+            "
+          >
+            <span>📤 导出话题 JSON</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.importTopicFromJson(contextMenu.req.projectId);
+              closeContextMenu();
+            "
+          >
+            <span>📥 导入话题到此项目</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
               void store.exportProjectToJson(contextMenu.req.projectId);
               closeContextMenu();
             "
           >
-            <span>📤 导出 JSON</span>
+            <span>📦 导出所属项目 JSON</span>
           </button>
           <button
             v-if="!contextMenu.isPrivate"
@@ -962,11 +1052,31 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
+              emit('open-import-projects', 'bundle');
+              closeContextMenu();
+            "
+          >
+            <span>📦 导入项目包 (.json)</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-import-projects', 'scan');
+              closeContextMenu();
+            "
+          >
+            <span>🔍 扫描本机 AI 项目</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
               void store.exportGroupProjectsToJson();
               closeContextMenu();
             "
           >
-            <span>📤 导出 JSON</span>
+            <span>📤 导出项目 JSON</span>
           </button>
           <button
             type="button"

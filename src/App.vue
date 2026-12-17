@@ -30,7 +30,13 @@ const groupModalOpen = ref(false);
 const projectModalOpen = ref(false);
 const editingProject = ref<ProjectItem | null>(null);
 const importModalOpen = ref(false);
+const importModalTab = ref<"scan" | "bundle">("scan");
 const quickSwitchOpen = ref(false);
+
+function openImportProjects(tab?: "scan" | "bundle"): void {
+  importModalTab.value = tab || "scan";
+  importModalOpen.value = true;
+}
 const settingsModalOpen = ref(false);
 const presetModalTarget = ref<PresetModalTarget | null>(null);
 
@@ -90,7 +96,7 @@ onBeforeUnmount(() => {
       @open-bot-ops="openBotOps"
       @open-group-modal="groupModalOpen = true"
       @open-project-modal="openProjectModal"
-      @open-import-projects="importModalOpen = true"
+      @open-import-projects="openImportProjects"
       @open-settings="settingsModalOpen = true"
       @open-preset-modal="(t) => (presetModalTarget = t)"
     />
@@ -107,7 +113,7 @@ onBeforeUnmount(() => {
           <MessageList
             @open-bot-modal="openBotModal()"
             @open-project-modal="openProjectModal()"
-            @open-import-projects="importModalOpen = true"
+            @open-import-projects="openImportProjects()"
           />
           <Composer />
         </div>
@@ -138,7 +144,11 @@ onBeforeUnmount(() => {
       :editing-project="editingProject"
       @close="projectModalOpen = false"
     />
-    <ImportProjectsModal :open="importModalOpen" @close="importModalOpen = false" />
+    <ImportProjectsModal
+      :open="importModalOpen"
+      :initial-tab="importModalTab"
+      @close="importModalOpen = false"
+    />
     <LightboxModal />
     <AppUpdateModal />
     <ExternalSendConfirmModal />

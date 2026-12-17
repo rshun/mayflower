@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useWorkbenchStore } from "@/stores/workbench";
+import {
+  dedupeProjectName,
+  extractRepoHint,
+  parseTransferBundle,
+  type ParsedProjectImport,
+} from "@/services/transfer";
 import type { DiscoveredAiProject } from "@/types/workbench";
-import { isTauriRuntime, pickLocalDirectory } from "@/utils/nativeBridge";
+import { isTauriRuntime, pickAndReadJsonDocument, pickLocalDirectory } from "@/utils/nativeBridge";
 
-const props = defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean; initialTab?: "scan" | "bundle" }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
 
+const modalTab = ref<"scan" | "bundle">("scan");
 const loading = ref(false);
 const importing = ref(false);
 const filterQuery = ref("");
@@ -16,6 +23,16 @@ const extraScanDir = ref("");
 const allowWrite = ref(true);
 const discovered = ref<DiscoveredAiProject[]>([]);
 const selectedPaths = ref<Set<string>>(new Set());
+
+// Project JSON bundle import state
+const bundleFilePath = ref("");
+const bundleError = ref("");
+const parsedBundle = ref<ParsedProjectImport | null>(null);
+const nameMode = ref<"auto_rename" | "custom">("auto_rename");
+const customProjectName = ref("");
+const bundleWorkDir = ref("");
+const bundleAllowWrite = ref(true);
+const matchingRepoDir = ref(false);
 
 function normalizeDir(dir: string): string {
   return dir.trim().replace(/[\\/]+$/, "").toLowerCase();
@@ -50,6 +67,32 @@ const selectableFilteredItems = computed(() =>
 );
 
 const selectedCount = computed(() => selectedPaths.value.size);
+
+const existingProjectNames = computed(() => store.scopedProjects.map((p) => p.name));
+
+const hasBundleNameConflict = computed(() => {
+  if (!parsedBundle.value) return false;
+  const target = parsedBundle.value.project.name.trim().toLowerCase();
+  return existingProjectNames.value.some((n) => n.trim().toLowerCase() === target);
+});
+
+const autoRenamedProjectName = computed(() => {
+  if (!parsedBundle.value) return "";
+  return dedupeProjectName(parsedBundle.value.project.name, existingProjectNames.value);
+});
+
+const resolvedBundleProjectName = computed(() => {
+  if (!parsedBundle.value) return "";
+  if (hasBundleNameConflict.value && nameMode.value === "auto_rename") {
+    return autoRenamedProjectName.value;
+  }
+  return customProjectName.value.trim() || autoRenamedProjectName.value;
+});
+
+const bundleTotalMessages = computed(() => {
+  if (!parsedBundle.value) return 0;
+  return parsedBundle.value.topics.reduce((sum, t) => sum + t.messages.length, 0);
+});
 
 async function runScan(customDir?: string): Promise<void> {
   loading.value = true;
@@ -103,8 +146,85 @@ function clearSelection(): void {
   selectedPaths.value = new Set();
 }
 
+async function pickBundleFile(): Promise<void> {
+  bundleError.value = "";
+  try {
+    const picked = await pickAndReadJsonDocument("选择 Mayflower 项目导出包 (.json)");
+    if (!picked) return;
+    bundleFilePath.value = picked.path;
+    const parsed = parseTransferBundle(picked.content);
+    if (parsed.kind !== "project") {
+      parsedBundle.value = null;
+      bundleError.value =
+        "所选文件是单个「话题导出包 (mayflower.topic_export.v1)」，请在侧边栏目标项目菜单（⋯ → 📥 导入话题）中导入。";
+      return;
+    }
+    parsedBundle.value = parsed;
+    const conflict = store.scopedProjects.some(
+      (p) => p.name.trim().toLowerCase() === parsed.project.name.trim().toLowerCase(),
+    );
+    nameMode.value = conflict ? "auto_rename" : "custom";
+    customProjectName.value = conflict
+      ? dedupeProjectName(parsed.project.name, existingProjectNames.value)
+      : parsed.project.name;
+    bundleWorkDir.value = "";
+    bundleAllowWrite.value = true;
+  } catch (err) {
+    parsedBundle.value = null;
+    bundleError.value = err instanceof Error ? err.message : "读取或解析项目导出包失败";
+  }
+}
+
+async function pickBundleWorkDir(): Promise<void> {
+  const dir = await pickLocalDirectory();
+  if (dir) {
+    bundleWorkDir.value = dir;
+  }
+}
+
+async function autoMatchRepoDir(): Promise<void> {
+  const hint = parsedBundle.value?.project.repoHint?.trim().toLowerCase();
+  if (!hint || matchingRepoDir.value) return;
+  matchingRepoDir.value = true;
+  try {
+    const list =
+      discovered.value.length > 0
+        ? discovered.value
+        : await store.scanLocalAiProjects(extraScanDir.value || undefined);
+    if (discovered.value.length === 0) {
+      discovered.value = list;
+    }
+    const matched = list.find((item) => extractRepoHint(item.work_dir).toLowerCase() === hint);
+    if (matched) {
+      bundleWorkDir.value = matched.work_dir;
+      store.showToast(`✅ 已匹配本机目录：${matched.work_dir}`);
+    } else {
+      store.showToast(`未自动找到名为「${parsedBundle.value?.project.repoHint}」的本机目录，请手动选择或先留空导入`);
+    }
+  } finally {
+    matchingRepoDir.value = false;
+  }
+}
+
 async function handleImport(): Promise<void> {
-  if (importing.value || selectedPaths.value.size === 0) return;
+  if (importing.value) return;
+  if (modalTab.value === "bundle") {
+    if (!parsedBundle.value) return;
+    importing.value = true;
+    try {
+      await store.importProjectBundle(parsedBundle.value, {
+        scope: store.projectScope,
+        projectName: resolvedBundleProjectName.value,
+        workDir: bundleWorkDir.value,
+        allowWrite: bundleAllowWrite.value,
+      });
+      emit("close");
+    } finally {
+      importing.value = false;
+    }
+    return;
+  }
+  if (selectedPaths.value.size === 0) return;
   importing.value = true;
   try {
     const chosen = discovered.value.filter((item) =>
@@ -117,13 +237,29 @@ async function handleImport(): Promise<void> {
   }
 }
 
+function switchTab(tab: "scan" | "bundle"): void {
+  modalTab.value = tab;
+  if (tab === "scan" && discovered.value.length === 0 && !loading.value) {
+    void runScan();
+  }
+}
+
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
+      modalTab.value = props.initialTab || "scan";
       filterQuery.value = "";
       selectedPaths.value = new Set();
-      void runScan();
+      bundleFilePath.value = "";
+      bundleError.value = "";
+      parsedBundle.value = null;
+      customProjectName.value = "";
+      bundleWorkDir.value = "";
+      bundleAllowWrite.value = true;
+      if (modalTab.value === "scan") {
+        void runScan();
+      }
     }
   },
   { immediate: true },
@@ -135,15 +271,34 @@ watch(
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div>
-          <h3>📥 导入本机 AI 项目到{{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
+          <h3>📥 导入工作项目到{{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
           <div class="mf-ops-subtitle">
-            自动识别 Claude Code（~/.claude/projects）、Codex（~/.codex）及指定代码目录下的现有项目
+            支持扫描本机 Claude / Codex / 代码目录，或导入跨平台项目包（.json）
           </div>
         </div>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-modal-body">
+      <div class="mf-settings-tabs" role="tablist" aria-label="导入方式">
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: modalTab === 'scan' }"
+          @click="switchTab('scan')"
+        >
+          🔍 扫描本机 AI 项目
+        </button>
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: modalTab === 'bundle' }"
+          @click="switchTab('bundle')"
+        >
+          📦 导入项目包 (.json)
+        </button>
+      </div>
+
+      <div v-if="modalTab === 'scan'" class="mf-modal-body">
         <div class="mf-import-toolbar">
           <input
             v-model="filterQuery"
@@ -234,16 +389,112 @@ watch(
         </label>
       </div>
 
+      <div v-else class="mf-modal-body">
+        <div class="mf-import-toolbar">
+          <button type="button" class="mf-btn primary" @click="pickBundleFile">
+            📂 选择项目导出包 (.json)…
+          </button>
+          <span v-if="bundleFilePath" class="mf-ops-meta-path" style="flex: 1">
+            已选文件：<code>{{ bundleFilePath }}</code>
+          </span>
+        </div>
+
+        <div v-if="bundleError" class="mf-model-popover-err">{{ bundleError }}</div>
+
+        <div v-if="parsedBundle" class="mf-bundle-preview">
+          <div class="mf-ext-card mf-mcp-card">
+            <div class="mf-ext-card-title">
+              <span>{{ parsedBundle.project.icon || "📁" }}</span>
+              <strong>{{ parsedBundle.project.name }}</strong>
+              <span class="mf-ext-scope-badge">
+                {{ parsedBundle.schema === "mayflower.project_export.v2" ? "v2 完整包" : "v1 兼容包" }}
+              </span>
+              <span v-if="parsedBundle.project.repoHint" class="mf-ext-scope-badge project">
+                仓库提示：{{ parsedBundle.project.repoHint }}
+              </span>
+            </div>
+            <div class="mf-ext-card-sub">
+              包含 {{ parsedBundle.topics.length }} 个话题 · {{ bundleTotalMessages }} 条消息
+              <span v-if="parsedBundle.settings.projectModelOverrides">
+                · 含 {{ Object.keys(parsedBundle.settings.projectModelOverrides).length }} 项项目模型覆盖
+              </span>
+            </div>
+          </div>
+
+          <div v-if="hasBundleNameConflict" class="mf-field">
+            <label>当前作用域已存在同名项目「{{ parsedBundle.project.name }}」，请选择导入名称策略：</label>
+            <div class="mf-import-toolbar">
+              <label class="mf-checkbox-line">
+                <input v-model="nameMode" type="radio" value="auto_rename" />
+                <span>保留两者（自动重命名为「{{ autoRenamedProjectName }}」）</span>
+              </label>
+              <label class="mf-checkbox-line">
+                <input v-model="nameMode" type="radio" value="custom" />
+                <span>新建独立项目（自定义名称）</span>
+              </label>
+            </div>
+          </div>
+
+          <div v-if="!hasBundleNameConflict || nameMode === 'custom'" class="mf-field">
+            <label>导入后的项目名称</label>
+            <input v-model="customProjectName" type="text" class="mf-input" placeholder="输入项目名称" />
+          </div>
+
+          <div class="mf-field">
+            <div class="mf-label-row">
+              <label>绑定本机代码目录（可选；导入后也可随时在侧边栏点击 📍 绑定）</label>
+              <button
+                v-if="parsedBundle.project.repoHint"
+                type="button"
+                class="mf-mini-btn"
+                :disabled="matchingRepoDir"
+                @click="autoMatchRepoDir"
+              >
+                {{ matchingRepoDir ? "匹配中…" : `🔍 按「${parsedBundle.project.repoHint}」匹配` }}
+              </button>
+            </div>
+            <div class="mf-input-with-btn">
+              <input
+                v-model="bundleWorkDir"
+                type="text"
+                class="mf-input"
+                placeholder="可留空，或选择本机对应仓库目录以立即启用 @文件 与写锁"
+              />
+              <button type="button" class="mf-btn" @click="pickBundleWorkDir">选择目录</button>
+            </div>
+          </div>
+
+          <label v-if="bundleWorkDir.trim()" class="mf-checkbox-line">
+            <input v-model="bundleAllowWrite" type="checkbox" />
+            <span>同时将该本机目录加入“可写目录边界”</span>
+          </label>
+        </div>
+
+        <div v-else-if="!bundleError" class="mf-ops-hint-box">
+          支持跨平台导入从 Windows 或 macOS 导出的 <code>mayflower.project_export.v2</code> / <code>v1</code> 项目包：自动还原话题、消息与模型覆盖，按 Bot Handle 对齐归属，并避开原机绝对路径差异。
+        </div>
+      </div>
+
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" @click="emit('close')">取消</button>
         <button
+          v-if="modalTab === 'scan'"
           type="button"
           class="mf-btn primary"
           :disabled="importing || selectedCount === 0"
           @click="handleImport"
         >
           {{ importing ? "导入中…" : `导入所选项目 (${selectedCount})` }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="mf-btn primary"
+          :disabled="importing || !parsedBundle"
+          @click="handleImport"
+        >
+          {{ importing ? "导入中…" : "导入项目包" }}
         </button>
       </div>
     </div>

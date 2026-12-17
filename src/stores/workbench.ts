@@ -20,6 +20,19 @@ import {
   type ResolvedBotModel,
 } from "@/services/apiChat";
 import {
+  buildBotHandleLookup,
+  buildProjectExportV2,
+  buildTopicExportV1,
+  dedupeProjectName,
+  dedupeTitle,
+  extractRepoHint,
+  materializeImportedMessages,
+  parseTransferBundle,
+  remapModelOverridesToLocalBots,
+  serializeTransferBundle,
+  type ParsedProjectImport,
+} from "@/services/transfer";
+import {
   cancelApiChat,
   checkApiProfile,
   deleteApiSecret,
@@ -54,10 +67,9 @@ import type {
   LedgerChannel,
   McpProbeResult,
   McpServerSummary,
+  McpSourceEntry,
   MultiBotDispatchMode,
   PersistedWorkbenchState,
-  ProjectExportBundle,
-  ProjectExportTopicEntry,
   ProjectFileEntry,
   ProjectItem,
   ProjectWriteLock,
@@ -102,6 +114,8 @@ import {
   openExternalUrlNative,
   openProjectFileNative,
   persistMessage,
+  pickAndReadJsonDocument,
+  pickLocalDirectory,
   probeMcpServerNative,
   readLocalBotLog,
   readProjectFileNative,
@@ -117,6 +131,17 @@ import {
   startLocalBot,
 } from "@/utils/nativeBridge";
 import {
+  buildBotHandleLookup,
+  buildProjectExportV2,
+  buildTopicExportV1,
+  dedupeTitle,
+  extractRepoHint,
+  materializeImportedMessages,
+  parseTransferBundle,
+  remapModelOverridesToLocalBots,
+  serializeTransferBundle,
+  type ParsedProjectImport,
+} from "@/services/transfer";
   BotConnection,
   checkBotUpgrade,
   restartBot,
@@ -315,7 +340,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.6.0");
+  const appVersion = ref<string>("0.6.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -827,7 +852,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
-    void getAppVersionNative("0.6.0").then((ver) => {
+    void getAppVersionNative("0.6.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2963,11 +2988,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (input.id) {
       const idx = projects.value.findIndex((p) => p.id === input.id);
       if (idx < 0) throw new Error("Project not found");
+      const nextWorkDir = input.workDir.trim();
+      const nextHint = extractRepoHint(nextWorkDir) || projects.value[idx].repoHint;
       saved = {
         ...projects.value[idx],
         name: input.name.trim(),
         icon: (input.icon ?? projects.value[idx].icon ?? "📁").trim() || "📁",
-        workDir: input.workDir.trim(),
+        workDir: nextWorkDir,
+        ...(nextHint ? { repoHint: nextHint } : {}),
         background: input.background.trim(),
         writeDirs: input.writeDirs.map((d) => d.trim()).filter(Boolean),
         archived: input.archived ?? projects.value[idx].archived,
@@ -2975,12 +3003,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       };
       projects.value[idx] = saved;
     } else {
+      const nextWorkDir = input.workDir.trim();
+      const nextHint = extractRepoHint(nextWorkDir);
       saved = {
         id: createId("proj"),
         groupId: projectScope.value,
         name: input.name.trim(),
         icon: (input.icon || "📁").trim() || "📁",
-        workDir: input.workDir.trim(),
+        workDir: nextWorkDir,
+        ...(nextHint ? { repoHint: nextHint } : {}),
         background: input.background.trim(),
         writeDirs: input.writeDirs.map((d) => d.trim()).filter(Boolean),
         archived: false,
@@ -3033,57 +3064,312 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
+  function makeExportFileName(prefix: string, label: string): string {
+    const safeSlug =
+      label
+        .trim()
+        .replace(/[<>:"/\\|?*\x00-\x1F]+/g, "-")
+        .replace(/\s+/g, "-")
+        .slice(0, 48) || "item";
+    const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    return `${prefix}-${safeSlug}-${dateTag}.json`;
+  }
+
+  async function loadSanitizedTopicMessages(chatId: string): Promise<ChatMessage[]> {
+    const persisted = await loadMessagesForChat(chatId, 2000);
+    return persisted.length > 0 ? persisted : messagesByChat[chatId] || [];
+  }
+
   async function exportProjectToJson(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
     try {
       const projReqs = requirements.value.filter((r) => r.projectId === projectId);
-      const topicEntries: ProjectExportTopicEntry[] = [];
-      let totalMessages = 0;
-
+      const loadedMessages: Record<string, ChatMessage[]> = {};
       for (const req of projReqs) {
-        const persisted = await loadMessagesForChat(req.chatId, 2000);
-        const rawList = persisted.length > 0 ? persisted : messagesByChat[req.chatId] || [];
-        // Strip any query string token from attachment URLs to keep exported JSON 100% credential-free
-        const sanitized = rawList.map((m) => ({
-          ...m,
-          attachments: m.attachments?.map((att) => ({
-            ...att,
-            url: att.url ? att.url.replace(/([?&])token=[^&]+(&?)/g, "$1").replace(/[?&]$/, "") : att.url,
-          })),
-        }));
-        totalMessages += sanitized.length;
-        topicEntries.push({
-          topic: { ...req, icon: req.icon || "💬" },
-          messageCount: sanitized.length,
-          messages: sanitized,
-        });
+        loadedMessages[req.chatId] = await loadSanitizedTopicMessages(req.chatId);
       }
+      const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
+      const bundle = buildProjectExportV2({
+        project: proj,
+        topics: projReqs,
+        messagesByChat: loadedMessages,
+        handleByBotId,
+        projectModelOverrides: projectModelOverrides[proj.id],
+        topicModelOverridesByChat: topicModelOverrides,
+        chatSystemPrompts,
+        includeProjectBgByChat,
+        shareGroupContextByChat,
+      });
 
-      const bundle: ProjectExportBundle = {
-        schema: "mayflower.project_export.v1",
-        exportedAt: new Date().toISOString(),
-        project: { ...proj, icon: proj.icon || "📁" },
-        topicCount: topicEntries.length,
-        totalMessages,
-        topics: topicEntries,
-      };
-
-      const safeSlug =
-        proj.name
-          .trim()
-          .replace(/[<>:"/\\|?*\x00-\x1F]+/g, "-")
-          .replace(/\s+/g, "-")
-          .slice(0, 48) || "project";
-      const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-      const defaultName = `mayflower-${safeSlug}-${dateTag}.json`;
-      const savedPath = await exportJsonDocument(defaultName, JSON.stringify(bundle, null, 2));
+      const defaultName = makeExportFileName("mayflower-project", proj.name);
+      const savedPath = await exportJsonDocument(
+        defaultName,
+        serializeTransferBundle(bundle),
+        "导出工作项目为 JSON (v2)",
+      );
       if (savedPath) {
         showToast(`✅ 已导出项目「${proj.name}」JSON：${savedPath}`, 4200);
       }
     } catch (err) {
       showToast(`❌ 导出失败：${err instanceof Error ? err.message : "写入 JSON 失败"}`);
     }
+  }
+
+  async function exportTopicToJson(requirementId: string): Promise<void> {
+    const req = requirements.value.find((r) => r.id === requirementId);
+    if (!req) return;
+    try {
+      const rawMessages = await loadSanitizedTopicMessages(req.chatId);
+      const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
+      const bundle = buildTopicExportV1({
+        topic: req,
+        messages: rawMessages,
+        handleByBotId,
+      });
+      const defaultName = makeExportFileName("mayflower-topic", req.title);
+      const savedPath = await exportJsonDocument(
+        defaultName,
+        serializeTransferBundle(bundle),
+        "导出话题为 JSON",
+      );
+      if (savedPath) {
+        showToast(`✅ 已导出话题「${req.title}」JSON：${savedPath}`, 4200);
+      }
+    } catch (err) {
+      showToast(`❌ 导出话题失败：${err instanceof Error ? err.message : "写入 JSON 失败"}`);
+    }
+  }
+
+  async function importTopicFromJson(targetProjectId: string, rawJson?: string): Promise<void> {
+    const proj = projects.value.find((p) => p.id === targetProjectId);
+    if (!proj) {
+      showToast("未找到目标工作项目");
+      return;
+    }
+    try {
+      let jsonText = rawJson;
+      if (jsonText === undefined) {
+        const picked = await pickAndReadJsonDocument("导入话题包 (.json)");
+        if (!picked) return;
+        jsonText = picked.content;
+      }
+      const parsed = parseTransferBundle(jsonText);
+      if (parsed.kind !== "topic") {
+        showToast("所选文件是项目导出包，请在侧边栏「📦 导入项目包」中导入", 4200);
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const existingTitles = requirements.value
+        .filter((r) => r.projectId === proj.id)
+        .map((r) => r.title);
+      const reqId = createId("req");
+      const chatId = requirementChatId(proj.groupId, proj.id, reqId);
+      const newReq: RequirementItem = {
+        id: reqId,
+        projectId: proj.id,
+        groupId: proj.groupId,
+        title: dedupeTitle(parsed.topic.title, existingTitles),
+        icon: parsed.topic.icon || "💬",
+        status: parsed.topic.status || "active",
+        chatId,
+        createdAt: parsed.topic.createdAt || now,
+        updatedAt: now,
+      };
+
+      const { messages: materialized, matchedHandles } = materializeImportedMessages({
+        messages: parsed.messages,
+        newChatId: chatId,
+        makeId: createId,
+        bots: bots.value,
+        runtime: botRuntime,
+      });
+
+      for (const msg of materialized) {
+        await persistMessage(msg);
+      }
+      messagesByChat[chatId] = materialized;
+      requirements.value.push(newReq);
+
+      if (proj.groupId === group.value.id) {
+        groupFolded.value = false;
+      }
+      await saveState();
+      await selectRequirement(newReq.id);
+
+      const handleNote =
+        matchedHandles.length > 0 ? `，已对齐 ${matchedHandles.length} 个 Bot 归属` : "";
+      showToast(
+        `✅ 已导入话题「${newReq.title}」（${materialized.length} 条消息${handleNote}）`,
+        4500,
+      );
+    } catch (err) {
+      showToast(`❌ 导入话题失败：${err instanceof Error ? err.message : "格式无效"}`, 4800);
+    }
+  }
+
+  async function importProjectBundle(
+    parsed: ParsedProjectImport,
+    opts?: {
+      scope?: string;
+      projectName?: string;
+      workDir?: string;
+      allowWrite?: boolean;
+    },
+  ): Promise<ProjectItem> {
+    const now = new Date().toISOString();
+    const targetScope = opts?.scope || projectScope.value;
+    const existingNames = projects.value
+      .filter((p) => p.groupId === targetScope)
+      .map((p) => p.name);
+    const chosenName = opts?.projectName?.trim()
+      ? opts.projectName.trim()
+      : dedupeProjectName(parsed.project.name, existingNames);
+
+    const cleanWorkDir = (opts?.workDir || "").trim();
+    const repoHint =
+      (parsed.project.repoHint || "").trim() || (cleanWorkDir ? extractRepoHint(cleanWorkDir) : "");
+
+    const projId = createId("proj");
+    const newProj: ProjectItem = {
+      id: projId,
+      groupId: targetScope,
+      name: chosenName,
+      icon: parsed.project.icon || "📁",
+      workDir: cleanWorkDir,
+      ...(repoHint ? { repoHint } : {}),
+      background: parsed.project.background || "",
+      writeDirs: cleanWorkDir && opts?.allowWrite ? [cleanWorkDir] : [],
+      archived: Boolean(parsed.project.archived),
+      createdAt: parsed.project.createdAt || now,
+      updatedAt: now,
+    };
+    projects.value.push(newProj);
+
+    const mappedProjModels = remapModelOverridesToLocalBots(
+      parsed.settings.projectModelOverrides,
+      bots.value,
+      botRuntime,
+    );
+    if (Object.keys(mappedProjModels).length > 0) {
+      projectModelOverrides[projId] = mappedProjModels;
+    }
+
+    const matchedHandleSet = new Set<string>();
+    const createdReqIds: string[] = [];
+    const seenTopicTitles: string[] = [];
+    let totalImportedMessages = 0;
+
+    for (const entry of parsed.topics) {
+      const reqId = createId("req");
+      const chatId = requirementChatId(targetScope, projId, reqId);
+      const title = dedupeTitle(entry.topic.title, seenTopicTitles);
+      seenTopicTitles.push(title);
+
+      const newReq: RequirementItem = {
+        id: reqId,
+        projectId: projId,
+        groupId: targetScope,
+        title,
+        icon: entry.topic.icon || "💬",
+        status: entry.topic.status || "active",
+        chatId,
+        createdAt: entry.topic.createdAt || now,
+        updatedAt: entry.topic.updatedAt || now,
+      };
+      requirements.value.push(newReq);
+      createdReqIds.push(reqId);
+
+      if (entry.settings?.systemPrompt?.trim()) {
+        chatSystemPrompts[chatId] = entry.settings.systemPrompt.trim();
+      }
+      if (typeof entry.settings?.includeProjectBg === "boolean") {
+        includeProjectBgByChat[chatId] = entry.settings.includeProjectBg;
+      }
+      if (typeof entry.settings?.shareGroupContext === "boolean") {
+        shareGroupContextByChat[chatId] = entry.settings.shareGroupContext;
+      }
+      const mappedTopicModels = remapModelOverridesToLocalBots(
+        entry.settings?.modelOverrides,
+        bots.value,
+        botRuntime,
+      );
+      if (Object.keys(mappedTopicModels).length > 0) {
+        topicModelOverrides[chatId] = mappedTopicModels;
+      }
+
+      const { messages: materialized, matchedHandles } = materializeImportedMessages({
+        messages: entry.messages,
+        newChatId: chatId,
+        makeId: createId,
+        bots: bots.value,
+        runtime: botRuntime,
+      });
+      for (const h of matchedHandles) matchedHandleSet.add(h);
+      for (const msg of materialized) {
+        await persistMessage(msg);
+      }
+      messagesByChat[chatId] = materialized;
+      totalImportedMessages += materialized.length;
+    }
+
+    if (targetScope === group.value.id) {
+      groupFolded.value = false;
+    }
+    await saveState();
+
+    if (createdReqIds.length > 0) {
+      await selectRequirement(createdReqIds[0]);
+    } else {
+      await selectProjectHome(targetScope);
+    }
+    if (cleanWorkDir) {
+      void refreshExtensions(cleanWorkDir);
+    }
+
+    const dirTip = cleanWorkDir
+      ? ""
+      : repoHint
+        ? `；可在侧边栏点击 📍 绑定本机目录（原仓库：${repoHint}）`
+        : "；可在侧边栏或项目设置中绑定本机目录";
+    const handleTip =
+      matchedHandleSet.size > 0 ? `，对齐 ${matchedHandleSet.size} 个 Bot` : "";
+    showToast(
+      `✅ 已导入项目「${newProj.name}」（${createdReqIds.length} 个话题 · ${totalImportedMessages} 条消息${handleTip}${dirTip}）`,
+      5200,
+    );
+    return newProj;
+  }
+
+  async function bindProjectWorkDir(
+    projectId: string,
+    explicitDir?: string,
+    addWritable = true,
+  ): Promise<string | null> {
+    const proj = projects.value.find((p) => p.id === projectId);
+    if (!proj) return null;
+    const picked = explicitDir?.trim() || (await pickLocalDirectory());
+    if (!picked) return null;
+
+    proj.workDir = picked;
+    const nextHint = extractRepoHint(picked);
+    if (nextHint) {
+      proj.repoHint = nextHint;
+    }
+    if (addWritable && !proj.writeDirs.some((d) => d.trim() === picked)) {
+      proj.writeDirs = [...proj.writeDirs, picked];
+    }
+    proj.updatedAt = new Date().toISOString();
+    await saveState();
+
+    const reqs = requirements.value.filter((r) => r.projectId === proj.id);
+    for (const r of reqs) {
+      void syncRequirementContext(r.id);
+    }
+    void refreshExtensions(picked);
+    showToast(`📍 已为「${proj.name}」绑定本机目录：${picked}`, 4200);
+    return picked;
   }
 
   // --- Requirement / Topic CRUD ---
@@ -3369,14 +3655,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
-  async function toggleMcpServerEnabled(name: string): Promise<void> {
-    const clean = name.trim();
+  async function toggleMcpServerEnabled(serverKeyOrName: string): Promise<void> {
+    const clean = serverKeyOrName.trim();
     if (!clean) return;
+    const srv =
+      mcpServers.value.find((s) => s.key === clean) ||
+      mcpServers.value.find((s) => s.name === clean);
+    const key = srv?.key || clean;
     const disabled = new Set(extensionsConfig.value.disabledMcpServers);
-    if (disabled.has(clean)) {
-      disabled.delete(clean);
+    if (srv && disabled.has(srv.name)) {
+      disabled.delete(srv.name);
+      for (const other of mcpServers.value) {
+        if (other.name === srv.name && other.key !== key) {
+          disabled.add(other.key);
+        }
+      }
+    } else if (disabled.has(key)) {
+      disabled.delete(key);
     } else {
-      disabled.add(clean);
+      disabled.add(key);
     }
     await saveExtensionsConfig({
       ...extensionsConfig.value,
@@ -3384,9 +3681,99 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
-  async function probeMcpServer(name: string): Promise<McpProbeResult> {
-    const res = await probeMcpServerNative(name);
-    mcpProbeResults[name] = res;
+  async function keepOnlyMcpServer(serverKey: string): Promise<void> {
+    const target = mcpServers.value.find((s) => s.key === serverKey);
+    if (!target) return;
+    const lowerName = target.name.toLowerCase();
+    const disabled = new Set(extensionsConfig.value.disabledMcpServers);
+    disabled.delete(target.key);
+    disabled.delete(target.name);
+    for (const srv of mcpServers.value) {
+      if (srv.key !== target.key && srv.name.toLowerCase() === lowerName) {
+        disabled.add(srv.key);
+      }
+    }
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      disabledMcpServers: Array.from(disabled),
+    });
+    showToast(`已仅保留来自「${target.sourceLabel}」的 ${target.name}`);
+  }
+
+  async function setMcpSourceAllEnabled(sourceId: string, enable: boolean): Promise<void> {
+    const items = mcpServers.value.filter(
+      (s) => s.sourceId === sourceId && !s.configDisabled && !s.configError,
+    );
+    if (items.length === 0) return;
+    const disabled = new Set(extensionsConfig.value.disabledMcpServers);
+    for (const item of items) {
+      if (disabled.has(item.name)) {
+        disabled.delete(item.name);
+        for (const other of mcpServers.value) {
+          if (other.name === item.name && other.sourceId !== sourceId) {
+            disabled.add(other.key);
+          }
+        }
+      }
+      if (enable) {
+        disabled.delete(item.key);
+      } else {
+        disabled.add(item.key);
+      }
+    }
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      disabledMcpServers: Array.from(disabled),
+    });
+  }
+
+  async function upsertMcpSource(entry: McpSourceEntry): Promise<void> {
+    const cleanPath = entry.path.trim();
+    if (!cleanPath) return;
+    const existing = extensionsConfig.value.mcpSources || [];
+    const idx = existing.findIndex(
+      (s) => s.path.trim().toLowerCase() === cleanPath.toLowerCase() || s.id === entry.id,
+    );
+    const nextSources =
+      idx >= 0
+        ? existing.map((s, i) => (i === idx ? { ...s, ...entry, path: cleanPath } : s))
+        : [...existing, { ...entry, path: cleanPath }];
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      mcpSources: nextSources,
+    });
+  }
+
+  async function toggleMcpSourceEnabled(sourceId: string): Promise<void> {
+    const existing = extensionsConfig.value.mcpSources || [];
+    const nextSources = existing.map((s) =>
+      s.id === sourceId ? { ...s, enabled: !s.enabled } : s,
+    );
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      mcpSources: nextSources,
+    });
+  }
+
+  async function removeMcpSource(sourceId: string): Promise<void> {
+    const existing = extensionsConfig.value.mcpSources || [];
+    const nextSources = existing.filter((s) => s.id !== sourceId);
+    const nextDisabled = extensionsConfig.value.disabledMcpServers.filter(
+      (k) => !k.startsWith(`${sourceId}::`),
+    );
+    await saveExtensionsConfig({
+      ...extensionsConfig.value,
+      mcpSources: nextSources,
+      disabledMcpServers: nextDisabled,
+    });
+  }
+
+  async function probeMcpServer(serverKeyOrName: string): Promise<McpProbeResult> {
+    const res = await probeMcpServerNative(serverKeyOrName);
+    mcpProbeResults[serverKeyOrName] = res;
+    if (res.serverKey) {
+      mcpProbeResults[res.serverKey] = res;
+    }
     return res;
   }
 
@@ -3640,6 +4027,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     updateProjectIcon,
     toggleProjectArchive,
     exportProjectToJson,
+    exportTopicToJson,
+    importTopicFromJson,
+    importProjectBundle,
+    bindProjectWorkDir,
     deleteProject,
     scanLocalAiProjects,
     importDiscoveredAiProjects,
@@ -3652,6 +4043,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     saveExtensionsConfig,
     toggleSkillEnabled,
     toggleMcpServerEnabled,
+    keepOnlyMcpServer,
+    setMcpSourceAllEnabled,
+    upsertMcpSource,
+    toggleMcpSourceEnabled,
+    removeMcpSource,
     probeMcpServer,
     openExtensionPath,
     checkAppUpdate,

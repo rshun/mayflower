@@ -1,0 +1,502 @@
+import type {
+  BotConfig,
+  BotRuntimeState,
+  ChatMessage,
+  ProjectExportBundle,
+  ProjectExportBundleV2,
+  ProjectExportSettings,
+  ProjectExportTopicEntry,
+  ProjectExportTopicSettings,
+  ProjectItem,
+  RequirementItem,
+  TopicExportBundle,
+} from "@/types/workbench";
+
+export interface BotHandleLookup {
+  handleByBotId: Record<string, string>;
+  botByHandle: Record<string, BotConfig>;
+  botById: Record<string, BotConfig>;
+}
+
+export interface ParsedTopicImport {
+  kind: "topic";
+  schema: "mayflower.topic_export.v1";
+  exportedAt: string;
+  topic: RequirementItem;
+  messages: ChatMessage[];
+}
+
+export interface ParsedProjectImport {
+  kind: "project";
+  schema: "mayflower.project_export.v1" | "mayflower.project_export.v2";
+  exportedAt: string;
+  project: ProjectItem;
+  settings: ProjectExportSettings;
+  topics: ProjectExportTopicEntry[];
+}
+
+export type ParsedTransferImport = ParsedTopicImport | ParsedProjectImport;
+
+export function normalizeHandle(raw?: string): string {
+  return (raw || "").trim().replace(/^@+/, "").toLowerCase();
+}
+
+export function extractRepoHint(workDir?: string): string {
+  const cleaned = (workDir || "").trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return "";
+  if (parts.length === 1 && /^[a-zA-Z]:$/.test(parts[0])) {
+    return "";
+  }
+  return parts[parts.length - 1] || "";
+}
+
+export function sanitizeAttachmentUrl(url?: string): string {
+  if (!url) return "";
+  return url.replace(/([?&])token=[^&]+(&?)/g, "$1").replace(/[?&]$/, "");
+}
+
+export function buildBotHandleLookup(
+  bots: BotConfig[],
+  runtime?: Record<string, BotRuntimeState>,
+): BotHandleLookup {
+  const handleByBotId: Record<string, string> = {};
+  const botByHandle: Record<string, BotConfig> = {};
+  const botById: Record<string, BotConfig> = {};
+
+  for (const bot of bots) {
+    botById[bot.id] = bot;
+    const rawHandle = bot.api?.handle || runtime?.[bot.id]?.botHandle || bot.managedId || "";
+    const handle = normalizeHandle(rawHandle);
+    if (handle) {
+      handleByBotId[bot.id] = handle;
+      if (!botByHandle[handle] || (!botByHandle[handle].enabled && bot.enabled)) {
+        botByHandle[handle] = bot;
+      }
+    }
+  }
+
+  return { handleByBotId, botByHandle, botById };
+}
+
+export function sanitizeMessageForExport(
+  msg: ChatMessage,
+  handleByBotId: Record<string, string>,
+): ChatMessage {
+  const { seqId: _dropSeqId, ...rest } = msg;
+  const resolvedBotHandle =
+    normalizeHandle(msg.botHandle) ||
+    (msg.botId ? normalizeHandle(handleByBotId[msg.botId]) : "");
+
+  const recipientHandles = Array.from(
+    new Set(
+      [
+        ...(msg.apiRecipientHandles || []).map((h) => normalizeHandle(h)),
+        ...(msg.apiRecipients || []).map((id) => normalizeHandle(handleByBotId[id])),
+      ].filter(Boolean),
+    ),
+  );
+
+  return {
+    ...rest,
+    ...(resolvedBotHandle ? { botHandle: resolvedBotHandle } : {}),
+    ...(recipientHandles.length > 0 ? { apiRecipientHandles: recipientHandles } : {}),
+    attachments: msg.attachments?.map((att) => ({
+      ...att,
+      url: sanitizeAttachmentUrl(att.url),
+    })),
+  };
+}
+
+function remapOverridesForExport(
+  rawOverrides: Record<string, string> | undefined,
+  handleByBotId: Record<string, string>,
+): Record<string, string> | undefined {
+  if (!rawOverrides) return undefined;
+  const out: Record<string, string> = {};
+  for (const [botId, model] of Object.entries(rawOverrides)) {
+    const cleanModel = (model || "").trim();
+    if (!cleanModel) continue;
+    const key = normalizeHandle(handleByBotId[botId]) || botId;
+    out[key] = cleanModel;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function buildTopicExportV1(params: {
+  topic: RequirementItem;
+  messages: ChatMessage[];
+  handleByBotId: Record<string, string>;
+  exportedAt?: string;
+}): TopicExportBundle {
+  const { topic, messages, handleByBotId, exportedAt } = params;
+  const sanitized = messages.map((m) => sanitizeMessageForExport(m, handleByBotId));
+  return {
+    schema: "mayflower.topic_export.v1",
+    exportedAt: exportedAt || new Date().toISOString(),
+    topic: {
+      id: topic.id,
+      projectId: topic.projectId,
+      groupId: topic.groupId,
+      title: topic.title,
+      icon: topic.icon || "💬",
+      status: topic.status,
+      chatId: topic.chatId,
+      createdAt: topic.createdAt,
+      updatedAt: topic.updatedAt,
+      ...(topic.deletedAt !== undefined ? { deletedAt: topic.deletedAt } : {}),
+    },
+    messageCount: sanitized.length,
+    messages: sanitized,
+  };
+}
+
+export function buildProjectExportV2(params: {
+  project: ProjectItem;
+  topics: RequirementItem[];
+  messagesByChat: Record<string, ChatMessage[]>;
+  handleByBotId: Record<string, string>;
+  projectModelOverrides?: Record<string, string>;
+  topicModelOverridesByChat?: Record<string, Record<string, string>>;
+  chatSystemPrompts?: Record<string, string>;
+  includeProjectBgByChat?: Record<string, boolean>;
+  shareGroupContextByChat?: Record<string, boolean>;
+  exportedAt?: string;
+}): ProjectExportBundleV2 {
+  const {
+    project,
+    topics,
+    messagesByChat,
+    handleByBotId,
+    projectModelOverrides,
+    topicModelOverridesByChat,
+    chatSystemPrompts,
+    includeProjectBgByChat,
+    shareGroupContextByChat,
+    exportedAt,
+  } = params;
+
+  const repoHint = (project.repoHint || "").trim() || extractRepoHint(project.workDir);
+  const sanitizedProject: ProjectItem = {
+    id: project.id,
+    groupId: project.groupId,
+    name: project.name,
+    icon: project.icon || "📁",
+    workDir: "",
+    ...(repoHint ? { repoHint } : {}),
+    background: project.background || "",
+    writeDirs: [],
+    archived: Boolean(project.archived),
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+    ...(project.deletedAt !== undefined ? { deletedAt: project.deletedAt } : {}),
+  };
+
+  let totalMessages = 0;
+  const topicEntries: ProjectExportTopicEntry[] = topics.map((req) => {
+    const rawList = messagesByChat[req.chatId] || [];
+    const sanitized = rawList.map((m) => sanitizeMessageForExport(m, handleByBotId));
+    totalMessages += sanitized.length;
+
+    const topicSettings: ProjectExportTopicSettings = {};
+    const sysPrompt = chatSystemPrompts?.[req.chatId]?.trim();
+    if (sysPrompt) topicSettings.systemPrompt = sysPrompt;
+    if (typeof includeProjectBgByChat?.[req.chatId] === "boolean") {
+      topicSettings.includeProjectBg = includeProjectBgByChat[req.chatId];
+    }
+    if (typeof shareGroupContextByChat?.[req.chatId] === "boolean") {
+      topicSettings.shareGroupContext = shareGroupContextByChat[req.chatId];
+    }
+    const remappedTopicModels = remapOverridesForExport(
+      topicModelOverridesByChat?.[req.chatId],
+      handleByBotId,
+    );
+    if (remappedTopicModels) {
+      topicSettings.modelOverrides = remappedTopicModels;
+    }
+
+    return {
+      topic: {
+        id: req.id,
+        projectId: req.projectId,
+        groupId: req.groupId,
+        title: req.title,
+        icon: req.icon || "💬",
+        status: req.status,
+        chatId: req.chatId,
+        createdAt: req.createdAt,
+        updatedAt: req.updatedAt,
+        ...(req.deletedAt !== undefined ? { deletedAt: req.deletedAt } : {}),
+      },
+      messageCount: sanitized.length,
+      messages: sanitized,
+      ...(Object.keys(topicSettings).length > 0 ? { settings: topicSettings } : {}),
+    };
+  });
+
+  const remappedProjectModels = remapOverridesForExport(projectModelOverrides, handleByBotId);
+
+  return {
+    schema: "mayflower.project_export.v2",
+    exportedAt: exportedAt || new Date().toISOString(),
+    project: sanitizedProject,
+    settings: {
+      ...(remappedProjectModels ? { projectModelOverrides: remappedProjectModels } : {}),
+    },
+    topicCount: topicEntries.length,
+    totalMessages,
+    topics: topicEntries,
+  };
+}
+
+export function serializeTransferBundle(
+  bundle: TopicExportBundle | ProjectExportBundle | ProjectExportBundleV2,
+): string {
+  return `${JSON.stringify(bundle, null, 2).replace(/\r\n/g, "\n")}\n`;
+}
+
+export function parseTransferBundle(rawJson: string): ParsedTransferImport {
+  const clean = (rawJson || "").replace(/^\uFEFF/, "").trim();
+  if (!clean) {
+    throw new Error("导入文件内容为空");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(clean);
+  } catch (err) {
+    throw new Error(`JSON 解析失败：${err instanceof Error ? err.message : "格式无效"}`);
+  }
+  if (!raw || typeof raw !== "object") {
+    throw new Error("导入包必须是 JSON 对象");
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const schema = typeof obj.schema === "string" ? obj.schema.trim() : "";
+
+  if (schema === "mayflower.topic_export.v1") {
+    const topicRaw = obj.topic as Partial<RequirementItem> | undefined;
+    if (!topicRaw || typeof topicRaw !== "object" || typeof topicRaw.title !== "string") {
+      throw new Error("话题导出包缺少有效的 topic 元信息");
+    }
+    if (!Array.isArray(obj.messages)) {
+      throw new Error("话题导出包缺少 messages 数组");
+    }
+    const now = new Date().toISOString();
+    return {
+      kind: "topic",
+      schema: "mayflower.topic_export.v1",
+      exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : now,
+      topic: {
+        id: typeof topicRaw.id === "string" ? topicRaw.id : "",
+        projectId: typeof topicRaw.projectId === "string" ? topicRaw.projectId : "",
+        groupId: typeof topicRaw.groupId === "string" ? topicRaw.groupId : "",
+        title: topicRaw.title.trim() || "导入话题",
+        icon: typeof topicRaw.icon === "string" && topicRaw.icon.trim() ? topicRaw.icon : "💬",
+        status:
+          topicRaw.status === "done" || topicRaw.status === "archived"
+            ? topicRaw.status
+            : "active",
+        chatId: typeof topicRaw.chatId === "string" ? topicRaw.chatId : "",
+        createdAt: typeof topicRaw.createdAt === "string" ? topicRaw.createdAt : now,
+        updatedAt: typeof topicRaw.updatedAt === "string" ? topicRaw.updatedAt : now,
+        ...(topicRaw.deletedAt !== undefined ? { deletedAt: topicRaw.deletedAt } : {}),
+      },
+      messages: obj.messages as ChatMessage[],
+    };
+  }
+
+  if (schema === "mayflower.project_export.v2" || schema === "mayflower.project_export.v1") {
+    const projRaw = obj.project as Partial<ProjectItem> | undefined;
+    if (!projRaw || typeof projRaw !== "object" || typeof projRaw.name !== "string") {
+      throw new Error("项目导出包缺少有效的 project 元信息");
+    }
+    if (!Array.isArray(obj.topics)) {
+      throw new Error("项目导出包缺少 topics 数组");
+    }
+    const now = new Date().toISOString();
+    const repoHint =
+      (typeof projRaw.repoHint === "string" ? projRaw.repoHint.trim() : "") ||
+      extractRepoHint(typeof projRaw.workDir === "string" ? projRaw.workDir : "");
+
+    const settingsRaw =
+      obj.settings && typeof obj.settings === "object"
+        ? (obj.settings as ProjectExportSettings)
+        : {};
+
+    const topics: ProjectExportTopicEntry[] = [];
+    for (const entry of obj.topics as Partial<ProjectExportTopicEntry>[]) {
+      if (!entry || typeof entry !== "object" || !entry.topic || !Array.isArray(entry.messages)) {
+        continue;
+      }
+      const t = entry.topic;
+      topics.push({
+        topic: {
+          id: typeof t.id === "string" ? t.id : "",
+          projectId: typeof t.projectId === "string" ? t.projectId : "",
+          groupId: typeof t.groupId === "string" ? t.groupId : "",
+          title: typeof t.title === "string" && t.title.trim() ? t.title.trim() : "导入话题",
+          icon: typeof t.icon === "string" && t.icon.trim() ? t.icon : "💬",
+          status: t.status === "done" || t.status === "archived" ? t.status : "active",
+          chatId: typeof t.chatId === "string" ? t.chatId : "",
+          createdAt: typeof t.createdAt === "string" ? t.createdAt : now,
+          updatedAt: typeof t.updatedAt === "string" ? t.updatedAt : now,
+          ...(t.deletedAt !== undefined ? { deletedAt: t.deletedAt } : {}),
+        },
+        messageCount: entry.messages.length,
+        messages: entry.messages,
+        ...(entry.settings ? { settings: entry.settings } : {}),
+      });
+    }
+
+    return {
+      kind: "project",
+      schema,
+      exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : now,
+      project: {
+        id: typeof projRaw.id === "string" ? projRaw.id : "",
+        groupId: typeof projRaw.groupId === "string" ? projRaw.groupId : "",
+        name: projRaw.name.trim() || "导入项目",
+        icon: typeof projRaw.icon === "string" && projRaw.icon.trim() ? projRaw.icon : "📁",
+        // Never blindly carry raw source machine paths across OS boundaries on import.
+        workDir: "",
+        ...(repoHint ? { repoHint } : {}),
+        background: typeof projRaw.background === "string" ? projRaw.background : "",
+        writeDirs: [],
+        archived: Boolean(projRaw.archived),
+        createdAt: typeof projRaw.createdAt === "string" ? projRaw.createdAt : now,
+        updatedAt: typeof projRaw.updatedAt === "string" ? projRaw.updatedAt : now,
+        ...(projRaw.deletedAt !== undefined ? { deletedAt: projRaw.deletedAt } : {}),
+      },
+      settings: {
+        ...(settingsRaw.projectModelOverrides
+          ? { projectModelOverrides: settingsRaw.projectModelOverrides }
+          : {}),
+      },
+      topics,
+    };
+  }
+
+  throw new Error(schema ? `不支持的导出包版本：${schema}` : "缺少 Mayflower 导出包 schema 标识");
+}
+
+function dedupeLabel(base: string, existing: string[], fallback: string): string {
+  const clean = base.trim() || fallback;
+  const used = new Set(existing.map((s) => s.trim().toLowerCase()));
+  if (!used.has(clean.toLowerCase())) {
+    return clean;
+  }
+  const firstCand = `${clean} (导入)`;
+  if (!used.has(firstCand.toLowerCase())) {
+    return firstCand;
+  }
+  let idx = 2;
+  while (used.has(`${clean} (导入 ${idx})`.toLowerCase())) {
+    idx += 1;
+  }
+  return `${clean} (导入 ${idx})`;
+}
+
+export function dedupeTitle(baseTitle: string, existingTitles: string[]): string {
+  return dedupeLabel(baseTitle, existingTitles, "导入话题");
+}
+
+export function dedupeProjectName(baseName: string, existingNames: string[]): string {
+  return dedupeLabel(baseName, existingNames, "导入项目");
+}
+
+export function materializeImportedMessages(params: {
+  messages: ChatMessage[];
+  newChatId: string;
+  makeId: (prefix: string) => string;
+  bots: BotConfig[];
+  runtime?: Record<string, BotRuntimeState>;
+}): { messages: ChatMessage[]; matchedHandles: string[] } {
+  const { messages, newChatId, makeId, bots, runtime } = params;
+  const { botByHandle, botById } = buildBotHandleLookup(bots, runtime);
+  const oldToNewId = new Map<string, string>();
+  const allocatedIds: string[] = [];
+
+  for (const msg of messages) {
+    const freshId = makeId("msg");
+    allocatedIds.push(freshId);
+    if (msg.id) {
+      oldToNewId.set(msg.id, freshId);
+    }
+  }
+
+  const matchedHandles = new Set<string>();
+  const materialized: ChatMessage[] = messages.map((raw, index) => {
+    const { seqId: _dropSeqId, ...rest } = raw;
+    const handle = normalizeHandle(raw.botHandle);
+    const matchedBot =
+      (handle ? botByHandle[handle] : undefined) ||
+      (raw.botId ? botById[raw.botId] : undefined);
+
+    if (matchedBot && handle) {
+      matchedHandles.add(handle);
+    }
+
+    const remappedRecipients = Array.from(
+      new Set(
+        [
+          ...(raw.apiRecipientHandles || []).map((h) => botByHandle[normalizeHandle(h)]?.id || ""),
+          ...(raw.apiRecipients || []).map((id) => botById[id]?.id || ""),
+        ].filter(Boolean),
+      ),
+    );
+
+    const nextReplyTo = raw.replyTo
+      ? {
+          ...raw.replyTo,
+          messageId: oldToNewId.get(raw.replyTo.messageId) || raw.replyTo.messageId,
+        }
+      : undefined;
+
+    return {
+      ...rest,
+      id: allocatedIds[index],
+      chatId: newChatId,
+      seqId: undefined,
+      ...(handle ? { botHandle: handle } : {}),
+      ...(matchedBot
+        ? {
+            botId: matchedBot.id,
+            senderAvatar: matchedBot.avatar || raw.senderAvatar,
+            senderColor: matchedBot.color || raw.senderColor,
+          }
+        : {}),
+      ...(remappedRecipients.length > 0 ? { apiRecipients: remappedRecipients } : {}),
+      ...(nextReplyTo ? { replyTo: nextReplyTo } : {}),
+      attachments: raw.attachments?.map((att) => ({
+        ...att,
+        url: sanitizeAttachmentUrl(att.url),
+        ...(matchedBot && att.botId ? { botId: matchedBot.id } : {}),
+      })),
+    };
+  });
+
+  return {
+    messages: materialized,
+    matchedHandles: Array.from(matchedHandles),
+  };
+}
+
+export function remapModelOverridesToLocalBots(
+  exportedOverrides: Record<string, string> | undefined,
+  bots: BotConfig[],
+  runtime?: Record<string, BotRuntimeState>,
+): Record<string, string> {
+  if (!exportedOverrides) return {};
+  const { botByHandle, botById } = buildBotHandleLookup(bots, runtime);
+  const out: Record<string, string> = {};
+  for (const [key, model] of Object.entries(exportedOverrides)) {
+    const cleanModel = (model || "").trim();
+    if (!cleanModel) continue;
+    const localBot = botByHandle[normalizeHandle(key)] || botById[key];
+    if (localBot) {
+      out[localBot.id] = cleanModel;
+    }
+  }
+  return out;
+}

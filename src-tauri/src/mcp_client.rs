@@ -27,6 +27,7 @@ pub struct McpToolInfo {
 #[serde(rename_all = "camelCase")]
 pub struct McpProbeResult {
     pub ok: bool,
+    pub server_key: String,
     pub server_name: String,
     pub transport: String,
     pub tools: Vec<McpToolInfo>,
@@ -711,6 +712,7 @@ pub(crate) fn probe_server(server: &RawMcpServer) -> McpProbeResult {
     match res {
         Ok(tools) => McpProbeResult {
             ok: true,
+            server_key: server.key.clone(),
             server_name: server.name.clone(),
             transport,
             tools,
@@ -719,6 +721,7 @@ pub(crate) fn probe_server(server: &RawMcpServer) -> McpProbeResult {
         },
         Err(err) => McpProbeResult {
             ok: false,
+            server_key: server.key.clone(),
             server_name: server.name.clone(),
             transport,
             tools: Vec::new(),
@@ -800,18 +803,22 @@ impl ActiveMcpHub {
                 if openai_tools.len() >= MAX_TOOLS_EXPOSED {
                     break;
                 }
-                let fn_name = build_openai_tool_name(&srv.name, &tool.name, &mut used_names);
-                tool_routes.insert(fn_name.clone(), (srv.name.clone(), tool.name.clone()));
+                let fn_name = build_openai_tool_name(
+                    &srv.effective_tool_prefix,
+                    &tool.name,
+                    &mut used_names,
+                );
+                tool_routes.insert(fn_name.clone(), (srv.key.clone(), tool.name.clone()));
                 openai_tools.push(json!({
                     "type": "function",
                     "function": {
                         "name": fn_name,
-                        "description": format!("[MCP {}] {}", srv.name, tool.description),
+                        "description": format!("[MCP {}] {}", srv.effective_tool_prefix, tool.description),
                         "parameters": tool.input_schema
                     }
                 }));
             }
-            sessions.insert(srv.name.clone(), session);
+            sessions.insert(srv.key.clone(), session);
         }
 
         Self {
@@ -1020,5 +1027,15 @@ mod tests {
             .unwrap();
         assert_eq!(call.text, "sum=15");
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn builds_distinct_tool_names_for_cross_source_name_conflicts() {
+        let mut used = HashSet::new();
+        let t1 = build_openai_tool_name("gemini__docs", "search", &mut used);
+        let t2 = build_openai_tool_name("codex__docs", "search", &mut used);
+        assert_eq!(t1, "mcp__gemini__docs__search");
+        assert_eq!(t2, "mcp__codex__docs__search");
+        assert_ne!(t1, t2);
     }
 }

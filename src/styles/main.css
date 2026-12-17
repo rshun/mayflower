@@ -842,6 +842,18 @@ select {
   text-decoration: line-through;
 }
 
+.mf-project-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 6px;
+}
+
+.mf-bind-dir-btn {
+  opacity: 0.85;
+  font-size: 12px;
+}
+
 .mf-lock-dot {
   font-size: 12px;
 }
@@ -1044,6 +1056,7 @@ select {
   outline: none;
 }
 
+.mf-req-export-btn,
 .mf-req-del-btn {
   opacity: 0;
   padding: 2px 5px;
@@ -1052,8 +1065,13 @@ select {
   transition: opacity 0.12s ease, color 0.12s ease;
 }
 
+.mf-req-row:hover .mf-req-export-btn,
 .mf-req-row:hover .mf-req-del-btn {
   opacity: 1;
+}
+
+.mf-req-export-btn:hover {
+  color: var(--accent-text);
 }
 
 .mf-req-del-btn:hover {
@@ -4904,9 +4922,61 @@ select {
   color: #4ade80;
 }
 
+.mf-bundle-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .mf-ext-scope-badge.warn {
   background: rgba(239, 68, 68, 0.14);
   color: var(--danger-text);
+}
+
+.mf-ext-scope-badge.conflict {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+[data-theme="dark"] .mf-ext-scope-badge.conflict {
+  color: #fbbf24;
+}
+
+.mf-mcp-source-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+
+.mf-mcp-source-group {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+}
+
+.mf-mcp-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mf-mcp-source-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mf-mcp-group-list {
+  max-height: none;
+  overflow-y: visible;
 }
 
 .mf-mcp-probe-box {
