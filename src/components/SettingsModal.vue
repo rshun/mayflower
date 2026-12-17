@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { useI18n } from "@/i18n";
+import { useI18n, type I18nKey } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   CloudSyncCandidate,
@@ -25,6 +25,15 @@ const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
 const { t } = useI18n();
+const PALETTE_I18N: Record<ColorPalette, { nameKey: I18nKey; descKey: I18nKey }> = {
+  ocean: { nameKey: "palette.ocean.name", descKey: "palette.ocean.desc" },
+  emerald: { nameKey: "palette.emerald.name", descKey: "palette.emerald.desc" },
+  amber: { nameKey: "palette.amber.name", descKey: "palette.amber.desc" },
+  rose: { nameKey: "palette.rose.name", descKey: "palette.rose.desc" },
+  violet: { nameKey: "palette.violet.name", descKey: "palette.violet.desc" },
+  graphite: { nameKey: "palette.graphite.name", descKey: "palette.graphite.desc" },
+};
+
 const activeTab = ref<"general" | "skills" | "mcp" | "usage" | "sync">("general");
 const newSkillsDirInput = ref("");
 const skillSearch = ref("");
@@ -71,7 +80,7 @@ async function handleDetectCloudDirs(): Promise<void> {
   try {
     syncCandidates.value = await detectCloudSyncDirsNative();
     if (syncCandidates.value.length === 0) {
-      syncActionNotice.value = "未自动发现 Dropbox / OneDrive 目录，请点击右侧手动选择文件夹";
+      syncActionNotice.value = t("sync.noticeNoDir");
     }
   } finally {
     detectingCloudDirs.value = false;
@@ -91,19 +100,19 @@ async function saveSyncFolderAndRoots(): Promise<void> {
     .map((s) => s.trim())
     .filter(Boolean);
   await store.configureSync({ syncDir: syncDirDraft.value.trim(), devRoots: roots });
-  syncActionNotice.value = "✅ 已保存同步目录与本机开发根目录配置";
+  syncActionNotice.value = t("sync.noticeSavedConfig");
 }
 
 async function handleSavePassphrase(): Promise<void> {
   const raw = syncPassphraseDraft.value;
   if (raw.length < 8) {
-    syncActionNotice.value = "⚠ 同步口令长度至少为 8 个字符";
+    syncActionNotice.value = t("sync.noticePassShort");
     return;
   }
   try {
     await store.setSyncPassphrase(raw);
     syncPassphraseDraft.value = "";
-    syncActionNotice.value = "✅ 已加密保存同步口令并启用端到端加密";
+    syncActionNotice.value = t("sync.noticePassSaved");
   } catch (err) {
     syncActionNotice.value = err instanceof Error ? err.message : String(err);
   }
@@ -112,7 +121,7 @@ async function handleSavePassphrase(): Promise<void> {
 async function handleClearPassphrase(): Promise<void> {
   try {
     await store.clearSyncPassphrase();
-    syncActionNotice.value = "已清除本机保存的同步加密口令";
+    syncActionNotice.value = t("sync.noticePassCleared");
   } catch (err) {
     syncActionNotice.value = err instanceof Error ? err.message : String(err);
   }
@@ -227,10 +236,10 @@ function formatCompactNum(n: number): string {
 }
 
 function channelDisplayName(ch: string): string {
-  if (ch === "direct_api") return "API 直连";
-  if (ch === "subscription") return "本机 CLI 订阅";
-  if (ch === "litellm") return "LiteLLM 代理";
-  return "其他";
+  if (ch === "direct_api") return t("settings.channelDirectApi");
+  if (ch === "subscription") return t("settings.channelSubscription");
+  if (ch === "litellm") return t("settings.channelLitellm");
+  return t("settings.channelOther");
 }
 
 function startEditModelPrice(model: string): void {
@@ -503,7 +512,7 @@ onBeforeUnmount(() => {
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-settings-tabs" role="tablist" aria-label="设置分类">
+      <div class="mf-settings-tabs" role="tablist" :aria-label="t('settings.title')">
         <button
           type="button"
           class="mf-settings-tab"
@@ -518,7 +527,7 @@ onBeforeUnmount(() => {
           :class="{ active: activeTab === 'skills' }"
           @click="activeTab = 'skills'"
         >
-          🧩 Skills ({{ store.skills.filter((s) => s.enabled).length }})
+          {{ t("settings.tabSkills", { count: store.skills.filter((s) => s.enabled).length }) }}
         </button>
         <button
           type="button"
@@ -526,7 +535,7 @@ onBeforeUnmount(() => {
           :class="{ active: activeTab === 'mcp' }"
           @click="activeTab = 'mcp'"
         >
-          🔌 MCP ({{ store.mcpServers.filter((s) => s.enabled && !s.configError).length }})
+          {{ t("settings.tabMcp", { count: store.mcpServers.filter((s) => s.enabled && !s.configError).length }) }}
         </button>
         <button
           type="button"
@@ -578,9 +587,9 @@ onBeforeUnmount(() => {
           <div class="mf-settings-row">
             <div>
               <div class="mf-settings-section-title">{{ t("settings.themeMode") }}</div>
-              <div class="mf-muted">切换明亮、柔和暗色或自动跟随系统</div>
+              <div class="mf-muted">{{ t("settings.themeModeDesc") }}</div>
             </div>
-            <div class="mf-theme-switch" role="group" aria-label="界面明暗外观设置">
+            <div class="mf-theme-switch" role="group" :aria-label="t('settings.themeMode')">
               <button
                 type="button"
                 :class="{ active: store.themeMode === 'light' }"
@@ -608,7 +617,7 @@ onBeforeUnmount(() => {
 
         <!-- 2. Theme Color Palette -->
         <section class="mf-settings-section">
-          <div class="mf-settings-section-title">主题配色</div>
+          <div class="mf-settings-section-title">{{ t("settings.palette") }}</div>
           <div class="mf-settings-palette-grid">
             <button
               v-for="pal in THEME_PALETTES"
@@ -620,8 +629,8 @@ onBeforeUnmount(() => {
             >
               <span class="mf-palette-swatch" :style="{ backgroundColor: pal.swatch }" />
               <div class="mf-settings-palette-info">
-                <div class="mf-palette-name">{{ pal.name }}</div>
-                <div class="mf-palette-desc">{{ pal.desc }}</div>
+                <div class="mf-palette-name">{{ t(PALETTE_I18N[pal.id].nameKey) }}</div>
+                <div class="mf-palette-desc">{{ t(PALETTE_I18N[pal.id].descKey) }}</div>
               </div>
             </button>
           </div>
@@ -631,14 +640,14 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">界面缩放比例（%）</div>
-              <div class="mf-muted">范围 85–150%，支持手工输入或 Ctrl++ / Ctrl+- / Ctrl+0</div>
+              <div class="mf-settings-section-title">{{ t("settings.zoom") }}</div>
+              <div class="mf-muted">{{ t("settings.zoomDesc") }}</div>
             </div>
-            <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="界面缩放设置">
-              <button type="button" title="缩小 (Ctrl+-)" @click="store.adjustUiZoom(-0.05)">
+            <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.zoom')">
+              <button type="button" title="Ctrl+-" @click="store.adjustUiZoom(-0.05)">
                 A-
               </button>
-              <label class="mf-zoom-input-wrap" title="输入 85–150 后按回车或失焦生效">
+              <label class="mf-zoom-input-wrap">
                 <input
                   v-model="zoomPercentDraft"
                   type="number"
@@ -646,44 +655,38 @@ onBeforeUnmount(() => {
                   max="150"
                   step="5"
                   class="mf-zoom-number-input"
-                  aria-label="界面缩放百分比"
+                  :aria-label="t('settings.zoom')"
                   @keydown.enter.prevent="commitZoomInput"
                   @blur="commitZoomInput"
                 />
                 <span class="mf-zoom-unit">%</span>
               </label>
-              <button type="button" title="放大 (Ctrl++)" @click="store.adjustUiZoom(0.05)">
+              <button type="button" title="Ctrl++" @click="store.adjustUiZoom(0.05)">
                 A+
               </button>
               <button
                 type="button"
                 :class="{ active: store.uiZoomMode === 'auto' }"
-                :title="
-                  store.uiZoomMode === 'auto'
-                    ? '当前为自动适配缩放，点击重新校准'
-                    : '点击恢复自动适配'
-                "
                 @click="store.resetUiZoomAuto()"
               >
-                自动
+                {{ t("settings.zoomAuto") }}
               </button>
             </div>
           </div>
 
           <div class="mf-settings-row mf-settings-row-sub">
             <div>
-              <div class="mf-settings-section-title">消息正文字号（px）</div>
-              <div class="mf-muted">范围 12–24px，作用于消息内容与输入框</div>
+              <div class="mf-settings-section-title">{{ t("settings.fontSize") }}</div>
+              <div class="mf-muted">{{ t("settings.fontSizeDesc") }}</div>
             </div>
-            <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="消息正文字号设置">
+            <div class="mf-theme-switch mf-zoom-control" role="group" :aria-label="t('settings.fontSize')">
               <button
                 type="button"
-                title="减小字号"
                 @click="store.setMessageFontSize(store.messageFontSize - 1)"
               >
                 -
               </button>
-              <label class="mf-zoom-input-wrap" title="输入 12–24 后按回车或失焦生效">
+              <label class="mf-zoom-input-wrap">
                 <input
                   v-model="fontSizeDraft"
                   type="number"
@@ -691,7 +694,7 @@ onBeforeUnmount(() => {
                   max="24"
                   step="1"
                   class="mf-zoom-number-input"
-                  aria-label="消息正文字号"
+                  :aria-label="t('settings.fontSize')"
                   @keydown.enter.prevent="commitFontSizeInput"
                   @blur="commitFontSizeInput"
                 />
@@ -699,7 +702,6 @@ onBeforeUnmount(() => {
               </label>
               <button
                 type="button"
-                title="增大字号"
                 @click="store.setMessageFontSize(store.messageFontSize + 1)"
               >
                 +
@@ -707,10 +709,9 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :class="{ active: store.messageFontSize === 14 }"
-                title="恢复默认 14px"
                 @click="store.setMessageFontSize(14)"
               >
-                默认
+                {{ t("settings.fontSizeDefault") }}
               </button>
             </div>
           </div>
@@ -720,8 +721,8 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">消息推送通知</div>
-              <div class="mf-muted">窗口处于后台或收到非当前会话新回复时推送系统通知</div>
+              <div class="mf-settings-section-title">{{ t("settings.notifications") }}</div>
+              <div class="mf-muted">{{ t("settings.notificationsDesc") }}</div>
             </div>
             <button
               type="button"
@@ -729,7 +730,7 @@ onBeforeUnmount(() => {
               :class="{ primary: store.desktopNotifications }"
               @click="store.toggleDesktopNotifications()"
             >
-              {{ store.desktopNotifications ? "🔔 已开启" : "🔕 已关闭" }}
+              {{ store.desktopNotifications ? t("settings.notificationsOn") : t("settings.notificationsOff") }}
             </button>
           </div>
         </section>
@@ -738,10 +739,13 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">应用版本与自动更新</div>
+              <div class="mf-settings-section-title">{{ t("settings.updatesTitle") }}</div>
               <div class="mf-muted">
-                当前版本 v{{ store.appVersion }} ·
-                {{ store.autoCheckUpdates ? "启动时及定期自动检查新版本" : "仅手动点击时检查 GitHub Releases" }}
+                {{
+                  store.autoCheckUpdates
+                    ? t("settings.updatesAutoDesc", { ver: store.appVersion })
+                    : t("settings.updatesManualDesc", { ver: store.appVersion })
+                }}
               </div>
             </div>
             <div class="mf-settings-actions-inline">
@@ -751,7 +755,7 @@ onBeforeUnmount(() => {
                 :class="{ primary: store.autoCheckUpdates }"
                 @click="store.toggleAutoCheckUpdates()"
               >
-                {{ store.autoCheckUpdates ? "自动查更新: 开" : "自动查更新: 关" }}
+                {{ store.autoCheckUpdates ? t("settings.autoUpdatesOn") : t("settings.autoUpdatesOff") }}
               </button>
               <button
                 v-if="store.appUpdateInfo?.update_available"
@@ -762,7 +766,7 @@ onBeforeUnmount(() => {
                   store.openAppUpdateModal();
                 "
               >
-                ⬆ 更新至 v{{ store.appUpdateInfo.latest_version }}
+                {{ t("settings.updateNow", { ver: store.appUpdateInfo.latest_version }) }}
               </button>
               <button
                 v-else
@@ -773,10 +777,10 @@ onBeforeUnmount(() => {
               >
                 {{
                   store.checkingAppUpdate
-                    ? "检查中…"
+                    ? t("sidebar.checkingUpdate")
                     : store.appUpdateLastStatus === "latest"
-                      ? "✓ 已是最新"
-                      : "🔍 检查更新"
+                      ? t("settings.updateLatest")
+                      : t("settings.checkUpdateBtn")
                 }}
               </button>
             </div>
@@ -789,9 +793,9 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">扩展指针配置</div>
+              <div class="mf-settings-section-title">{{ t("settings.skillsConfigTitle") }}</div>
               <div class="mf-muted">
-                配置文件：<code>{{ store.detectedExtensionPaths.configPath }}</code>
+                {{ t("settings.skillsConfigFile") }} <code>{{ store.detectedExtensionPaths.configPath }}</code>
               </div>
             </div>
             <div class="mf-settings-actions-inline">
@@ -800,7 +804,7 @@ onBeforeUnmount(() => {
                 class="mf-mini-btn"
                 @click="store.openExtensionPath('extensions_config')"
               >
-                📂 打开配置
+                {{ t("settings.openConfig") }}
               </button>
               <button
                 type="button"
@@ -808,7 +812,7 @@ onBeforeUnmount(() => {
                 :disabled="store.loadingExtensions"
                 @click="store.refreshExtensions(store.activeProject?.workDir)"
               >
-                {{ store.loadingExtensions ? "扫描中…" : "↻ 重新扫描" }}
+                {{ store.loadingExtensions ? t("sidebar.scanning") : t("settings.rescan") }}
               </button>
             </div>
           </div>
@@ -820,7 +824,7 @@ onBeforeUnmount(() => {
                 :checked="store.extensionsConfig.autoInjectSkillIndex"
                 @change="toggleExtFlag('autoInjectSkillIndex')"
               />
-              <span>自动在对话系统提示中注入已启用 Skill 索引（名称与简介，按需在输入框挂载全文）</span>
+              <span>{{ t("settings.autoInjectSkillIndex") }}</span>
             </label>
             <label class="mf-checkbox-line">
               <input
@@ -828,13 +832,13 @@ onBeforeUnmount(() => {
                 :checked="store.extensionsConfig.includeProjectSkills"
                 @change="toggleExtFlag('includeProjectSkills')"
               />
-              <span>自动扫描当前项目目录下的 <code>.agents/skills</code> / <code>.agent/skills</code> / <code>.claude/skills</code></span>
+              <span>{{ t("settings.includeProjectSkills") }}</span>
             </label>
           </div>
         </section>
 
         <section class="mf-settings-section">
-          <div class="mf-settings-section-title">通用 Skills 目录列表（支持 ~ 与符号链接）</div>
+          <div class="mf-settings-section-title">{{ t("settings.skillsDirsTitle") }}</div>
           <div class="mf-ext-dir-list">
             <div v-for="dir in store.extensionsConfig.skillsDirs" :key="dir" class="mf-ext-dir-row">
               <code class="mf-ext-dir-path">{{ dir }}</code>
@@ -844,10 +848,10 @@ onBeforeUnmount(() => {
                   class="mf-mini-btn"
                   @click="store.openExtensionPath('skills_dir', dir)"
                 >
-                  打开
+                  {{ t("common.open") }}
                 </button>
                 <button type="button" class="mf-mini-btn danger" @click="removeSkillsDir(dir)">
-                  移除
+                  {{ t("common.remove") }}
                 </button>
               </div>
             </div>
@@ -858,36 +862,36 @@ onBeforeUnmount(() => {
               v-model="newSkillsDirInput"
               type="text"
               class="mf-input"
-              placeholder="输入目录路径，例如 ~/.gemini/config/skills 或 D:\shared\skills"
+              :placeholder="t('settings.skillsDirPlaceholder')"
               @keydown.enter.prevent="addSkillsDir()"
             />
-            <button type="button" class="mf-mini-btn" @click="browseAndAddSkillsDir">选择目录</button>
-            <button type="button" class="mf-mini-btn primary" @click="addSkillsDir()">添加</button>
+            <button type="button" class="mf-mini-btn" @click="browseAndAddSkillsDir">{{ t("common.browse") }}</button>
+            <button type="button" class="mf-mini-btn primary" @click="addSkillsDir()">{{ t("common.add") }}</button>
           </div>
 
           <div v-if="detectedSkillDirs.length > 0" class="mf-ext-presets">
-            <span class="mf-muted">常用目录：</span>
+            <span class="mf-muted">{{ t("settings.commonDirs") }}</span>
             <button
               v-for="item in detectedSkillDirs"
               :key="item.path"
               type="button"
               class="mf-mini-btn"
-              :title="`${item.resolvedPath} (${item.exists ? '已存在' : '暂未创建'})`"
+              :title="item.resolvedPath"
               @click="addSkillsDir(item.path)"
             >
-              + {{ item.label }} ({{ item.exists ? "✓" : "未建" }})
+              + {{ item.label }} ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
             </button>
           </div>
         </section>
 
         <section class="mf-settings-section">
           <div class="mf-label-row">
-            <div class="mf-settings-section-title">已发现 Skills ({{ store.skills.length }})</div>
+            <div class="mf-settings-section-title">{{ t("settings.discoveredSkills", { count: store.skills.length }) }}</div>
             <input
               v-model="skillSearch"
               type="text"
               class="mf-input mf-ext-search-input"
-              placeholder="过滤 Skill…"
+              :placeholder="t('settings.filterSkillPlaceholder')"
             />
           </div>
           <div v-if="filteredSkills.length > 0" class="mf-ext-cards-list">
@@ -896,11 +900,11 @@ onBeforeUnmount(() => {
                 <div class="mf-ext-card-title">
                   <strong>{{ sk.name }}</strong>
                   <span class="mf-ext-scope-badge" :class="sk.scope">
-                    {{ sk.scope === "project" ? "项目" : "全局" }}
+                    {{ sk.scope === "project" ? t("common.project") : t("common.global") }}
                   </span>
                 </div>
                 <div class="mf-muted">{{ sk.description }}</div>
-                <div class="mf-ext-card-sub">来源：<code>{{ sk.sourceDir }}</code></div>
+                <div class="mf-ext-card-sub">{{ t("settings.sourceLabel") }}<code>{{ sk.sourceDir }}</code></div>
               </div>
               <button
                 type="button"
@@ -908,12 +912,12 @@ onBeforeUnmount(() => {
                 :class="{ primary: sk.enabled }"
                 @click="store.toggleSkillEnabled(sk.name)"
               >
-                {{ sk.enabled ? "已启用" : "已停用" }}
+                {{ sk.enabled ? t("common.enabled") : t("common.paused") }}
               </button>
             </div>
           </div>
           <div v-else class="mf-muted">
-            暂未发现匹配的 Skill（每个 Skill 目录下需包含 <code>SKILL.md</code>）。
+            {{ t("settings.emptySkills") }}
           </div>
         </section>
       </div>
@@ -923,10 +927,8 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">多 AI Agent MCP 来源聚合（JSON / TOML）</div>
-              <div class="mf-muted">
-                支持同时关联本机 Gemini / Codex / Claude / OpenCode / Mayflower 配置（只读聚合，绝不反向修改原文件）
-              </div>
+              <div class="mf-settings-section-title">{{ t("settings.mcpTitle") }}</div>
+              <div class="mf-muted">{{ t("settings.mcpDesc") }}</div>
             </div>
             <div class="mf-settings-actions-inline">
               <button
@@ -935,7 +937,7 @@ onBeforeUnmount(() => {
                 :disabled="store.loadingExtensions || detectedMcpFiles.every((i) => !i.exists)"
                 @click="enableAllDetectedMcpSources"
               >
-                ✨ 一键关联已存在来源
+                {{ t("settings.mcpLinkAll") }}
               </button>
               <button
                 type="button"
@@ -943,24 +945,24 @@ onBeforeUnmount(() => {
                 :disabled="store.loadingExtensions"
                 @click="store.refreshExtensions(store.activeProject?.workDir)"
               >
-                {{ store.loadingExtensions ? "刷新中…" : "↻ 刷新" }}
+                {{ store.loadingExtensions ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
               </button>
             </div>
           </div>
 
           <div v-if="detectedMcpFiles.length > 0" class="mf-ext-presets">
-            <span class="mf-muted">快速关联：</span>
+            <span class="mf-muted">{{ t("settings.mcpQuickLink") }}</span>
             <button
               v-for="item in detectedMcpFiles"
               :key="item.path"
               type="button"
               class="mf-mini-btn"
               :class="{ primary: Boolean(findConfiguredSource(item)?.enabled) }"
-              :title="`${item.resolvedPath} (${item.exists ? '已存在' : '暂不存在'})`"
+              :title="item.resolvedPath"
               @click="togglePresetMcpSource(item)"
             >
               {{ findConfiguredSource(item)?.enabled ? "✓ " : "+ " }}{{ item.label }}
-              ({{ item.exists ? "有文件" : "未建" }})
+              ({{ item.exists ? t("settings.existsYes") : t("settings.existsNo") }})
             </button>
           </div>
 
@@ -982,7 +984,7 @@ onBeforeUnmount(() => {
                   class="mf-mini-btn"
                   @click="store.openExtensionPath('mcp_config', src.path)"
                 >
-                  📝 打开
+                  {{ t("settings.mcpOpen") }}
                 </button>
                 <button
                   type="button"
@@ -990,7 +992,7 @@ onBeforeUnmount(() => {
                   :disabled="configuredMcpSources.length <= 1"
                   @click="store.removeMcpSource(src.id)"
                 >
-                  移除
+                  {{ t("common.remove") }}
                 </button>
               </div>
             </div>
@@ -1002,22 +1004,22 @@ onBeforeUnmount(() => {
               type="text"
               class="mf-input"
               style="max-width: 140px"
-              placeholder="来源别名（可选）"
+              :placeholder="t('settings.mcpAliasPlaceholder')"
             />
             <input
               v-model="customMcpPathInput"
               type="text"
               class="mf-input"
-              placeholder="自定义 MCP 路径，如 ~/.codex/config.toml 或 D:\mcp\servers.json"
+              :placeholder="t('settings.mcpPathPlaceholder')"
               @keydown.enter.prevent="addCustomMcpSource"
             />
             <select v-model="customMcpFormat" class="mf-input" style="max-width: 92px">
-              <option value="auto">自动</option>
+              <option value="auto">{{ t("common.auto") }}</option>
               <option value="json">JSON</option>
               <option value="toml">TOML</option>
             </select>
-            <button type="button" class="mf-mini-btn" @click="browseMcpConfigFile">选择文件</button>
-            <button type="button" class="mf-mini-btn primary" @click="addCustomMcpSource">添加</button>
+            <button type="button" class="mf-mini-btn" @click="browseMcpConfigFile">{{ t("common.browseFile") }}</button>
+            <button type="button" class="mf-mini-btn primary" @click="addCustomMcpSource">{{ t("common.add") }}</button>
           </div>
 
           <div class="mf-ext-toggles" style="margin-top: 8px">
@@ -1027,21 +1029,24 @@ onBeforeUnmount(() => {
                 :checked="store.extensionsConfig.enableApiMcpTools"
                 @change="toggleExtFlag('enableApiMcpTools')"
               />
-              <span>允许 HTTP API Bot 自动调用已启用的 MCP 工具（直连 CLI 默认沿用各自本机全局 MCP 配置）</span>
+              <span>{{ t("settings.mcpEnableApiTools") }}</span>
             </label>
           </div>
-          <div class="mf-muted" style="margin-top: 4px">
-            安全说明：配置文件中的 <code>env</code> 与 <code>headers</code> 明文仅在 Rust 后端本地执行时使用，界面只显示变量名，绝不上传前端或记录到日志。
-          </div>
+          <div class="mf-muted" style="margin-top: 4px">{{ t("settings.mcpSecurityNote") }}</div>
         </section>
 
         <section class="mf-settings-section">
           <div class="mf-label-row">
             <div class="mf-settings-section-title">
-              按来源勾选 MCP 服务 (已启用 {{ store.mcpServers.filter((s) => s.enabled && !s.configError).length }} / {{ store.mcpServers.length }})
+              {{
+                t("settings.mcpBySourceTitle", {
+                  enabled: store.mcpServers.filter((s) => s.enabled && !s.configError).length,
+                  total: store.mcpServers.length,
+                })
+              }}
             </div>
             <span v-if="hasMcpConflicts" class="mf-ext-scope-badge warn">
-              存在同名服务冲突（已自动注入来源前缀，也可点击「仅保留此源」互斥）
+              {{ t("settings.mcpConflictBanner") }}
             </span>
           </div>
 
@@ -1061,14 +1066,14 @@ onBeforeUnmount(() => {
                     class="mf-mini-btn"
                     @click="store.setMcpSourceAllEnabled(grp.sourceId, true)"
                   >
-                    全选
+                    {{ t("common.selectAll") }}
                   </button>
                   <button
                     type="button"
                     class="mf-mini-btn"
                     @click="store.setMcpSourceAllEnabled(grp.sourceId, false)"
                   >
-                    全不选
+                    {{ t("common.unselectAll") }}
                   </button>
                 </div>
               </div>
@@ -1082,26 +1087,26 @@ onBeforeUnmount(() => {
                         <span class="mf-ext-scope-badge">
                           {{ srv.transport === "http" ? "Streamable HTTP" : "Stdio" }}
                         </span>
-                        <span v-if="srv.configDisabled" class="mf-ext-scope-badge warn">配置已禁用</span>
+                        <span v-if="srv.configDisabled" class="mf-ext-scope-badge warn">{{ t("common.disabled") }}</span>
                         <span
                           v-if="srv.conflict"
                           class="mf-ext-scope-badge conflict"
-                          :title="`与其他启用来源存在同名服务，调用工具时自动隔离为 mcp__${srv.effectiveToolPrefix}__...`"
+                          :title="`mcp__${srv.effectiveToolPrefix}__...`"
                         >
-                          ⚠️ 同名 · 前缀 {{ srv.effectiveToolPrefix }}
+                          ⚠️ {{ srv.effectiveToolPrefix }}
                         </span>
                       </div>
                       <div v-if="srv.commandPreview" class="mf-ext-card-sub">
-                        命令：<code>{{ srv.commandPreview }}</code>
+                        {{ t("settings.mcpCmdPrefix") }} <code>{{ srv.commandPreview }}</code>
                       </div>
                       <div v-if="srv.urlPreview" class="mf-ext-card-sub">
-                        地址：<code>{{ srv.urlPreview }}</code>
+                        {{ t("settings.mcpUrlPrefix") }} <code>{{ srv.urlPreview }}</code>
                       </div>
                       <div v-if="srv.envKeyNames.length > 0" class="mf-ext-card-sub">
-                        环境变量键：<code>{{ srv.envKeyNames.join(", ") }}</code>
+                        {{ t("settings.mcpEnvKeys") }} <code>{{ srv.envKeyNames.join(", ") }}</code>
                       </div>
                       <div v-if="srv.headerKeyNames.length > 0" class="mf-ext-card-sub">
-                        请求头键：<code>{{ srv.headerKeyNames.join(", ") }}</code>
+                        {{ t("settings.mcpHeaderKeys") }} <code>{{ srv.headerKeyNames.join(", ") }}</code>
                       </div>
                       <div v-if="srv.configError" class="mf-model-popover-err">{{ srv.configError }}</div>
                     </div>
@@ -1110,10 +1115,9 @@ onBeforeUnmount(() => {
                         v-if="srv.conflict"
                         type="button"
                         class="mf-mini-btn"
-                        title="启用当前来源的此服务并自动停用其他来源的同名服务"
                         @click="store.keepOnlyMcpServer(srv.key)"
                       >
-                        仅保留此源
+                        {{ t("settings.mcpKeepOnly") }}
                       </button>
                       <button
                         type="button"
@@ -1121,7 +1125,7 @@ onBeforeUnmount(() => {
                         :disabled="probingServer[srv.key] || Boolean(srv.configError)"
                         @click="handleProbeMcp(srv)"
                       >
-                        {{ probingServer[srv.key] ? "探测中…" : "🔍 探测工具" }}
+                        {{ probingServer[srv.key] ? t("settings.mcpProbing") : t("settings.mcpProbe") }}
                       </button>
                       <button
                         type="button"
@@ -1130,7 +1134,7 @@ onBeforeUnmount(() => {
                         :disabled="srv.configDisabled || Boolean(srv.configError)"
                         @click="store.toggleMcpServerEnabled(srv.key)"
                       >
-                        {{ srv.enabled ? "已启用" : "已停用" }}
+                        {{ srv.enabled ? t("common.enabled") : t("common.paused") }}
                       </button>
                     </div>
                   </div>
@@ -1138,10 +1142,15 @@ onBeforeUnmount(() => {
                   <div v-if="store.mcpProbeResults[srv.key]" class="mf-mcp-probe-box">
                     <div class="mf-mcp-probe-head">
                       <span v-if="store.mcpProbeResults[srv.key].ok" class="mf-mcp-probe-ok">
-                        ✓ 连接正常 · {{ store.mcpProbeResults[srv.key].tools.length }} 个工具 · {{ store.mcpProbeResults[srv.key].latencyMs }}ms
+                        {{
+                          t("settings.mcpProbeOk", {
+                            count: store.mcpProbeResults[srv.key].tools.length,
+                            ms: store.mcpProbeResults[srv.key].latencyMs,
+                          })
+                        }}
                       </span>
                       <span v-else class="mf-model-popover-err">
-                        ✕ 探测失败：{{ store.mcpProbeResults[srv.key].error }}
+                        {{ t("settings.mcpProbeFail", { error: store.mcpProbeResults[srv.key].error || "" }) }}
                       </span>
                       <button
                         v-if="store.mcpProbeResults[srv.key].tools.length > 0"
@@ -1149,7 +1158,7 @@ onBeforeUnmount(() => {
                         class="mf-mini-btn"
                         @click="expandedMcpTools[srv.key] = !expandedMcpTools[srv.key]"
                       >
-                        {{ expandedMcpTools[srv.key] ? "收起工具" : "查看工具" }}
+                        {{ expandedMcpTools[srv.key] ? t("settings.mcpHideTools") : t("settings.mcpViewTools") }}
                       </button>
                     </div>
                     <div
@@ -1171,7 +1180,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div v-else class="mf-muted">
-            已启用来源中暂未发现 MCP 服务。可在上方快速关联 Gemini / Codex / Claude / OpenCode，或打开 Mayflower 默认 <code>mcp_config.json</code> 添加配置。
+            {{ t("settings.mcpEmpty") }}
           </div>
         </section>
       </div>
@@ -1181,10 +1190,8 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">Token 与费用统计（只读本地 usage_ledger.jsonl）</div>
-              <div class="mf-muted">
-                纯本地离线聚合，零外部联网；支持维护单价估算账单
-              </div>
+              <div class="mf-settings-section-title">{{ t("settings.usageTitle") }}</div>
+              <div class="mf-muted">{{ t("settings.usageSubtitle") }}</div>
             </div>
             <div class="mf-settings-actions-inline">
               <button
@@ -1193,7 +1200,7 @@ onBeforeUnmount(() => {
                 :class="{ primary: usageRangeDays === 1 }"
                 @click="refreshUsageSummary(1)"
               >
-                近 24 小时
+                {{ t("settings.usageRange1") }}
               </button>
               <button
                 type="button"
@@ -1201,7 +1208,7 @@ onBeforeUnmount(() => {
                 :class="{ primary: usageRangeDays === 7 }"
                 @click="refreshUsageSummary(7)"
               >
-                近 7 天
+                {{ t("settings.usageRange7") }}
               </button>
               <button
                 type="button"
@@ -1209,7 +1216,7 @@ onBeforeUnmount(() => {
                 :class="{ primary: usageRangeDays === 30 }"
                 @click="refreshUsageSummary(30)"
               >
-                近 30 天
+                {{ t("settings.usageRange30") }}
               </button>
               <button
                 type="button"
@@ -1217,54 +1224,71 @@ onBeforeUnmount(() => {
                 :class="{ primary: usageRangeDays === undefined }"
                 @click="refreshUsageSummary(undefined)"
               >
-                全部
+                {{ t("settings.usageRangeAll") }}
               </button>
             </div>
           </div>
 
-          <div v-if="loadingUsage" class="mf-muted" style="margin-top: 8px">正在统计本地用量账本…</div>
+          <div v-if="loadingUsage" class="mf-muted" style="margin-top: 8px">{{ t("settings.usageLoading") }}</div>
           <div v-else-if="usageError" class="mf-model-popover-err" style="margin-top: 8px">
             {{ usageError }}
           </div>
           <template v-else-if="usageSummary">
             <div class="mf-usage-kpi-grid">
               <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">请求次数</div>
+                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiRequests") }}</div>
                 <div class="mf-usage-kpi-val">{{ usageSummary.totals.requests }}</div>
-                <div class="mf-muted">{{ usageSummary.recordCount }} 条有效记录</div>
+                <div class="mf-muted">{{ t("settings.usageKpiValidRecords", { count: usageSummary.recordCount }) }}</div>
               </div>
               <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">未命中新输入</div>
+                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiInput") }}</div>
                 <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.inputTokens) }}</div>
-                <div class="mf-muted">缓存命中 {{ formatCompactNum(usageSummary.totals.cachedInputTokens) }} ({{ usageCacheHitRate }}%)</div>
+                <div class="mf-muted">
+                  {{
+                    t("settings.usageKpiCached", {
+                      cached: formatCompactNum(usageSummary.totals.cachedInputTokens),
+                      rate: usageCacheHitRate,
+                    })
+                  }}
+                </div>
               </div>
               <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">输出（含推理）</div>
+                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiOutput") }}</div>
                 <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.outputTokens) }}</div>
-                <div class="mf-muted">推理 {{ formatCompactNum(usageSummary.totals.reasoningTokens) }} tok</div>
+                <div class="mf-muted">
+                  {{ t("settings.usageKpiReasoning", { tok: formatCompactNum(usageSummary.totals.reasoningTokens) }) }}
+                </div>
               </div>
               <div class="mf-usage-kpi-card">
-                <div class="mf-usage-kpi-label">估算账单（按自设单价）</div>
+                <div class="mf-usage-kpi-label">{{ t("settings.usageKpiCost") }}</div>
                 <div class="mf-usage-kpi-val">${{ totalEstimatedCost.toFixed(4) }}</div>
-                <div class="mf-muted">总计 {{ formatCompactNum(usageSummary.totals.totalTokens) }} tok</div>
+                <div class="mf-muted">
+                  {{ t("settings.usageKpiTotal", { tok: formatCompactNum(usageSummary.totals.totalTokens) }) }}
+                </div>
               </div>
             </div>
 
             <div v-if="usageSummary.byChannel.length > 0" class="mf-ext-presets" style="margin-top: 8px">
-              <span class="mf-muted">渠道分布：</span>
+              <span class="mf-muted">{{ t("settings.usageChannels") }}</span>
               <span
                 v-for="ch in usageSummary.byChannel"
                 :key="ch.channel"
                 class="mf-ext-scope-badge"
               >
-                {{ channelDisplayName(ch.channel) }} · {{ ch.totals.requests }} 次 · {{ formatCompactNum(ch.totals.totalTokens) }} tok
+                {{
+                  t("settings.usageChannelCount", {
+                    name: channelDisplayName(ch.channel),
+                    reqs: ch.totals.requests,
+                    tok: formatCompactNum(ch.totals.totalTokens),
+                  })
+                }}
               </span>
             </div>
           </template>
         </section>
 
         <section v-if="usageSummary && usageSummary.byDay.length > 0" class="mf-settings-section">
-          <div class="mf-settings-section-title">按日消耗趋势</div>
+          <div class="mf-settings-section-title">{{ t("settings.usageTrendTitle") }}</div>
           <div class="mf-usage-day-list">
             <div v-for="d in usageSummary.byDay.slice(-14)" :key="d.date" class="mf-usage-day-row">
               <code class="mf-usage-day-label">{{ d.date }}</code>
@@ -1283,20 +1307,20 @@ onBeforeUnmount(() => {
 
         <section v-if="usageSummary" class="mf-settings-section">
           <div class="mf-label-row">
-            <div class="mf-settings-section-title">按 Provider / 模型明细（可设本地单价估算美元账单）</div>
+            <div class="mf-settings-section-title">{{ t("settings.usageDetailTitle") }}</div>
             <span v-if="usageSummary.skippedLines > 0" class="mf-muted">
-              已容错跳过 {{ usageSummary.skippedLines }} 条异常行
+              {{ t("settings.usageSkippedLines", { count: usageSummary.skippedLines }) }}
             </span>
           </div>
 
           <div v-if="priceDraftModel" class="mf-usage-price-editor">
-            <div class="mf-settings-section-title">设置模型单价（美元 / 1M tokens）：<code>{{ priceDraftModel }}</code></div>
+            <div class="mf-settings-section-title">{{ t("settings.usageSetPriceTitle") }}<code>{{ priceDraftModel }}</code></div>
             <div class="mf-inline-row" style="margin-top: 6px">
-              <label class="mf-muted">新输入 <input v-model="priceDraftInput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <label class="mf-muted">缓存命中 <input v-model="priceDraftCached" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <label class="mf-muted">输出 <input v-model="priceDraftOutput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
-              <button type="button" class="mf-mini-btn primary" @click="saveModelPrice">保存单价</button>
-              <button type="button" class="mf-mini-btn" @click="priceDraftModel = ''">取消</button>
+              <label class="mf-muted">{{ t("settings.usagePriceInput") }} <input v-model="priceDraftInput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <label class="mf-muted">{{ t("settings.usagePriceCached") }} <input v-model="priceDraftCached" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <label class="mf-muted">{{ t("settings.usagePriceOutput") }} <input v-model="priceDraftOutput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <button type="button" class="mf-mini-btn primary" @click="saveModelPrice">{{ t("settings.usageSavePrice") }}</button>
+              <button type="button" class="mf-mini-btn" @click="priceDraftModel = ''">{{ t("common.cancel") }}</button>
             </div>
           </div>
 
@@ -1304,12 +1328,12 @@ onBeforeUnmount(() => {
             <table class="mf-usage-table">
               <thead>
                 <tr>
-                  <th>Provider / 模型</th>
-                  <th>渠道</th>
-                  <th>请求</th>
-                  <th>输入 / 缓存</th>
-                  <th>输出 / 推理</th>
-                  <th>估费</th>
+                  <th>{{ t("settings.usageColModel") }}</th>
+                  <th>{{ t("settings.usageColChannel") }}</th>
+                  <th>{{ t("settings.usageColReq") }}</th>
+                  <th>{{ t("settings.usageColInput") }}</th>
+                  <th>{{ t("settings.usageColOutput") }}</th>
+                  <th>{{ t("settings.usageColCost") }}</th>
                   <th />
                 </tr>
               </thead>
@@ -1326,7 +1350,7 @@ onBeforeUnmount(() => {
                   <td>${{ estimateBucketCost(row.model, row.totals).toFixed(4) }}</td>
                   <td>
                     <button type="button" class="mf-mini-btn" @click="startEditModelPrice(row.model)">
-                      设单价
+                      {{ t("settings.usageSetPriceBtn") }}
                     </button>
                   </td>
                 </tr>
@@ -1334,7 +1358,7 @@ onBeforeUnmount(() => {
             </table>
           </div>
           <div v-else class="mf-muted">
-            当前时间范围内暂无 Token 用量记录（在对话使用 API 或 OpenCode / Antigravity 后会自动写入本地账本）。
+            {{ t("settings.usageEmpty") }}
           </div>
         </section>
       </div>
@@ -1365,7 +1389,7 @@ onBeforeUnmount(() => {
               v-model="syncDirDraft"
               type="text"
               class="mf-input"
-              placeholder="C:\\Users\\...\\Dropbox\\MayflowerSync 或 /Users/.../OneDrive/MayflowerSync"
+              placeholder="C:\\Users\\...\\Dropbox\\MayflowerSync | /Users/.../OneDrive/MayflowerSync"
             />
             <button
               type="button"

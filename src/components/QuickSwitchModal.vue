@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import { displayBotModeLabel, displayBotModelLabel } from "@/services/apiChat";
 
@@ -17,6 +18,7 @@ interface QuickSwitchEntry {
 }
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const query = ref("");
 const selectedIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
@@ -32,15 +34,15 @@ const entries = computed<QuickSwitchEntry[]>(() => {
       kind: "dm",
       targetId: bot.id,
       icon: bot.avatar || "🤖",
-      title: `${bot.name}（私聊）`,
+      title: `${bot.name} (${t("header.privateBadge")})`,
       sub,
-      searchText: `${bot.name} ${bot.api?.handle || ""} ${bot.api?.model || ""} 私聊 dm`.toLowerCase(),
+      searchText: `${bot.name} ${bot.api?.handle || ""} ${bot.api?.model || ""} dm`.toLowerCase(),
     });
   }
   for (const req of store.requirements) {
     const proj = store.projects.find((p) => p.id === req.projectId);
     const owner = req.groupId.startsWith("dm:")
-      ? store.bots.find((b) => `dm:${b.id}` === req.groupId)?.name || "私聊"
+      ? store.bots.find((b) => `dm:${b.id}` === req.groupId)?.name || t("header.privateBadge")
       : store.group.name;
     list.push({
       key: `req:${req.id}`,
@@ -48,7 +50,7 @@ const entries = computed<QuickSwitchEntry[]>(() => {
       targetId: req.id,
       icon: req.icon || "💬",
       title: req.title,
-      sub: `${owner} / ${proj?.icon || "📁"} ${proj?.name || "项目"}`,
+      sub: `${owner} / ${proj?.icon || "📁"} ${proj?.name || t("common.project")}`,
       searchText: `${req.title} ${proj?.name || ""} ${owner} ${proj?.workDir || ""}`.toLowerCase(),
     });
   }
@@ -109,7 +111,7 @@ function handleKeydown(ev: KeyboardEvent): void {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-quick-switch-modal">
       <div class="mf-modal-header">
-        <h3>⚡ 快速跳转 Bot / 项目 / 话题</h3>
+        <h3>{{ t("quickSwitch.title") }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
       <div class="mf-modal-body">
@@ -118,10 +120,10 @@ function handleKeydown(ev: KeyboardEvent): void {
           v-model="query"
           type="text"
           class="mf-input"
-          placeholder="输入 Bot 名、项目名或话题名…（↑↓ 选择，Enter 跳转，Esc 关闭）"
+          :placeholder="t('quickSwitch.placeholder')"
           @keydown="handleKeydown"
         />
-        <div v-if="entries.length === 0" class="mf-muted">未找到匹配的 Bot、项目或话题</div>
+        <div v-if="entries.length === 0" class="mf-muted">{{ t("quickSwitch.empty") }}</div>
         <div v-else class="mf-quick-switch-list">
           <button
             v-for="(item, idx) in entries"

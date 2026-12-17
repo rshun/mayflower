@@ -248,10 +248,17 @@ export function buildContextPlan(
     peerPolicy?: PeerReplyContextPolicy;
     budgetPreset?: ContextBudgetPreset;
     draftMessage?: DraftComposerContextInput;
+    cutoffMessageId?: string;
   },
 ): ContextPlanResult {
   const scopedBase = history.filter((msg) => msg.chatId === chatId && !msg.deletedAt);
-  const scoped = [...scopedBase];
+  let scoped = [...scopedBase];
+  if (opts?.cutoffMessageId) {
+    const cutoffIdx = scopedBase.findIndex((m) => m.id === opts.cutoffMessageId);
+    if (cutoffIdx >= 0) {
+      scoped = scopedBase.slice(0, cutoffIdx + 1);
+    }
+  }
 
   if (opts?.draftMessage) {
     scoped.push({

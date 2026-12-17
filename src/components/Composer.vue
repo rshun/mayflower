@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
-import { useI18n } from "@/i18n";
+import { useI18n, type I18nKey } from "@/i18n";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
@@ -18,149 +18,44 @@ interface SlashCommandItem {
   name: string;
   args?: string;
   icon: string;
-  desc: string;
+  descKey: I18nKey;
   groupOnly?: boolean;
   needsArg?: boolean;
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
-  {
-    name: "status",
-    icon: "📊",
-    desc: "查看运行状态、权限开关与 MCP 列表概览",
-  },
-  {
-    name: "model",
-    args: "[模型名 | all <模型名>]",
-    icon: "🧠",
-    desc: "查看或切换当前聊天/话题使用的模型",
-  },
-  {
-    name: "new",
-    args: "[备注]",
-    icon: "✨",
-    desc: "归档当前对话并开启新上下文（保留长期记忆）",
-  },
-  {
-    name: "reset",
-    icon: "♻️",
-    desc: "清空当前会话上下文（长期记忆继续保留）",
-  },
-  {
-    name: "group",
-    args: "[on | off]",
-    icon: "👥",
-    desc: "查看群组状态或开启、暂停群聊",
-    groupOnly: true,
-  },
-  {
-    name: "continue",
-    args: "[补充说明]",
-    icon: "▶️",
-    desc: "继续执行上一轮因耗时或轮数上限暂停的任务",
-  },
-  {
-    name: "stop",
-    icon: "⏹️",
-    desc: "立即中断当前正在执行的对话或群组讨论",
-  },
-  {
-    name: "preset",
-    args: "[use <名称> | off]",
-    icon: "🎭",
-    desc: "切换代码评审官、架构师、极简汇报、双语精译等预设",
-  },
-  {
-    name: "usage",
-    icon: "📈",
-    desc: "查看订阅剩余额度与最近一轮 Token 消耗",
-  },
-  {
-    name: "quota",
-    icon: "🔋",
-    desc: "查看订阅剩余额度窗口",
-  },
-  {
-    name: "mcp",
-    args: "[doctor | add | del]",
-    icon: "🔌",
-    desc: "查看、诊断或管理 MCP 服务",
-  },
-  {
-    name: "dir",
-    icon: "📂",
-    desc: "查看或管理当前会话可读写目录",
-  },
-  {
-    name: "project",
-    args: "[use <别名> | add]",
-    icon: "🧭",
-    desc: "预先登记或按话题一键切换项目工作区",
-  },
-  {
-    name: "memory",
-    icon: "💡",
-    desc: "查看或管理跨会话长期记忆",
-  },
-  {
-    name: "bg",
-    args: "<任务指令 | list>",
-    icon: "⚙️",
-    desc: "后台异步运行长耗时 Agent 任务（跑完自动推送）",
-    needsArg: true,
-  },
-  {
-    name: "sessions",
-    args: "[会话编号]",
-    icon: "🗂️",
-    desc: "查看历史会话并支持一键跨会话接力",
-  },
-  {
-    name: "task",
-    args: "<定时任务描述 | list>",
-    icon: "⏰",
-    desc: "创建或管理定时任务（支持立即试跑/暂停/恢复）",
-    needsArg: true,
-  },
-  {
-    name: "shell",
-    args: "[on | off]",
-    icon: "💻",
-    desc: "查看或开关服务器命令执行权限",
-  },
-  {
-    name: "audit",
-    args: "[today | export]",
-    icon: "🛡️",
-    desc: "查看或导出写文件、命令与权限变更审计记录",
-  },
-  {
-    name: "export",
-    args: "[会话编号]",
-    icon: "📤",
-    desc: "将当前会话导出为脱敏 Markdown 文件",
-  },
-  {
-    name: "report",
-    icon: "📋",
-    desc: "生成当前话题阶段会议报告 / 压缩上文（支持导出与设为锚点）",
-  },
-  {
-    name: "compact",
-    icon: "🗜",
-    desc: "打开上下文压缩配置并设置新上下文锚点",
-  },
-  {
-    name: "git",
-    icon: "🔀",
-    desc: "读取并按文件勾选挂载只读 Git Status / Diff / Log 上下文",
-  },
-  {
-    name: "help",
-    icon: "❓",
-    desc: "显示完整命令帮助说明",
-  },
+  { name: "status", icon: "📊", descKey: "cmd.status.desc" },
+  { name: "model", args: "[model | all <model>]", icon: "🧠", descKey: "cmd.model.desc" },
+  { name: "new", args: "[note]", icon: "✨", descKey: "cmd.new.desc" },
+  { name: "reset", icon: "♻️", descKey: "cmd.reset.desc" },
+  { name: "group", args: "[on | off]", icon: "👥", descKey: "cmd.group.desc", groupOnly: true },
+  { name: "continue", args: "[note]", icon: "▶️", descKey: "cmd.continue.desc" },
+  { name: "stop", icon: "⏹️", descKey: "cmd.stop.desc" },
+  { name: "preset", args: "[use <name> | off]", icon: "🎭", descKey: "cmd.preset.desc" },
+  { name: "usage", icon: "📈", descKey: "cmd.usage.desc" },
+  { name: "quota", icon: "🔋", descKey: "cmd.quota.desc" },
+  { name: "mcp", args: "[doctor | add | del]", icon: "🔌", descKey: "cmd.mcp.desc" },
+  { name: "dir", icon: "📂", descKey: "cmd.dir.desc" },
+  { name: "project", args: "[use <alias> | add]", icon: "🧭", descKey: "cmd.project.desc" },
+  { name: "memory", icon: "💡", descKey: "cmd.memory.desc" },
+  { name: "bg", args: "<task | list>", icon: "⚙️", descKey: "cmd.bg.desc", needsArg: true },
+  { name: "sessions", args: "[id]", icon: "🗂️", descKey: "cmd.sessions.desc" },
+  { name: "task", args: "<schedule | list>", icon: "⏰", descKey: "cmd.task.desc", needsArg: true },
+  { name: "shell", args: "[on | off]", icon: "💻", descKey: "cmd.shell.desc" },
+  { name: "audit", args: "[today | export]", icon: "🛡️", descKey: "cmd.audit.desc" },
+  { name: "export", args: "[id]", icon: "📤", descKey: "cmd.export.desc" },
+  { name: "report", icon: "📋", descKey: "cmd.report.desc" },
+  { name: "compact", icon: "🗜", descKey: "cmd.compact.desc" },
+  { name: "git", icon: "🔀", descKey: "cmd.git.desc" },
+  { name: "help", icon: "❓", descKey: "cmd.help.desc" },
 ];
+
+const BUDGET_LABEL_KEYS: Record<ContextBudgetPreset, I18nKey> = {
+  compact: "composer.budgetCompact",
+  standard: "composer.budgetStandard",
+  large: "composer.budgetLarge",
+  max: "composer.budgetMax",
+};
 
 const store = useWorkbenchStore();
 const { t } = useI18n();
@@ -266,12 +161,6 @@ function selectAllGroupTargets(): void {
 function selectedGroupOrder(botId: string): number {
   return selectedGroupBotIds.value.indexOf(botId);
 }
-
-const selectedOrderSummary = computed(() =>
-  selectedGroupBotIds.value
-    .map((id, idx) => `${idx + 1}. ${store.groupBots.find((b) => b.id === id)?.name || id}`)
-    .join(" → "),
-);
 
 watch(
   () => store.groupBots.map((b) => b.id).join(","),
@@ -416,12 +305,51 @@ function formatTokenCount(n: number): string {
   return String(n);
 }
 
+const effectiveTurnPolicy = computed<PeerReplyContextPolicy>(() => {
+  if (overridePeerPolicy.value !== null) return overridePeerPolicy.value;
+  return store.getEffectivePeerReplyPolicy(store.activeChatId);
+});
+
+const turnPeerOverrideLabel = computed(() => {
+  const pol = effectiveTurnPolicy.value;
+  if (pol === "latest_only") return t("composer.ctxPolicyLatest");
+  if (pol === "full") return t("composer.ctxPolicyFull");
+  return t("composer.ctxPolicySmart");
+});
+
+const turnPeerOverrideTitle = computed(() => {
+  const pol = effectiveTurnPolicy.value;
+  const label =
+    pol === "latest_only"
+      ? t("sidebar.policy.latest")
+      : pol === "full"
+        ? t("sidebar.policy.full")
+        : t("sidebar.policy.compact");
+  return t("composer.ctxPolicyTitle", { label });
+});
+
+const showReportAlertInFooter = computed(() => {
+  const bd = contextPlanPreview.value?.breakdown;
+  if (!bd) return false;
+  return bd.usageRatio >= 0.85 || bd.suggestReportForNewBot;
+});
+
 const meterTierClass = computed(() => {
   const bd = contextPlanPreview.value?.breakdown;
   if (!bd) return "";
   if (bd.overHardLimit || bd.usageRatio >= 0.9) return "danger";
   if (bd.usageRatio >= 0.75) return "warn";
-  return "";
+  return "ok";
+});
+
+const composerPlaceholderText = computed(() => {
+  if (store.activeBot?.api) {
+    return activeWorkDir.value ? t("composer.placeholderApiDir") : t("composer.placeholderApi");
+  }
+  if (isGroupChat.value) {
+    return activeWorkDir.value ? t("composer.placeholderGroup") : t("composer.placeholder");
+  }
+  return activeWorkDir.value ? t("composer.placeholderDmDir") : t("composer.placeholder");
 });
 
 const budgetPresetsList = Object.values(CONTEXT_BUDGET_PRESETS);
@@ -437,13 +365,8 @@ function cycleTurnPeerPolicyOverride(): void {
   else overridePeerPolicy.value = null;
 }
 
-const turnPeerOverrideLabel = computed(() => {
-  if (overridePeerPolicy.value === "latest_only") return "本轮：仅上一轮";
-  if (overridePeerPolicy.value === "full") return "本轮：完整原文";
-  const base = store.getEffectivePeerReplyPolicy(store.activeChatId);
-  if (base === "full") return "默认：完整";
-  if (base === "latest_only") return "默认：仅最近";
-  return "默认：智能";
+const turnPeerOverrideNote = computed(() => {
+  return turnPeerOverrideTitle.value;
 });
 
 async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"): Promise<void> {
@@ -534,7 +457,7 @@ const filteredCommands = computed<SlashCommandItem[]>(() => {
     }
     if (cmd.groupOnly && !isGroupChat.value) return false;
     if (!q) return true;
-    return cmd.name.toLowerCase().includes(q) || cmd.desc.toLowerCase().includes(q);
+    return cmd.name.toLowerCase().includes(q) || t(cmd.descKey).toLowerCase().includes(q);
   });
 });
 
@@ -1036,63 +959,65 @@ onBeforeUnmount(() => {
     <!-- Lock conflict override prompt -->
     <div v-if="store.lockConflictNotice" class="mf-lock-conflict-bar">
       <span>
-        ⚠️ 项目写锁正被「{{ store.lockConflictNotice.holder.requirement_title }}」占用，强行并发写文件可能导致冲突。
+        {{ t("composer.lockConflict", { title: store.lockConflictNotice.holder.requirement_title }) }}
       </span>
       <div class="mf-lock-conflict-actions">
         <button type="button" class="mf-mini-btn" @click="store.lockConflictNotice = null">
-          取消
+          {{ t("common.cancel") }}
         </button>
         <button type="button" class="mf-mini-btn danger" @click="submit(true)">
-          强制接管并发送
+          {{ t("composer.forceTakeover") }}
         </button>
       </div>
     </div>
 
-    <!-- Group multi-bot sequential / parallel selector -->
+    <!-- Group multi-bot compare selector -->
     <div v-if="isGroupChat && store.groupBots.length > 0" class="mf-multi-target-bar">
-      <span class="mf-multi-target-label">多 AI 对比：</span>
-      <div class="mf-dispatch-switch" role="group" aria-label="多 AI 回复顺序设置">
+      <div class="mf-multi-target-left">
+        <span class="mf-multi-target-label">{{ t("composer.multiCompareLabel") }}</span>
         <button
+          v-for="b in store.groupBots"
+          :key="b.id"
           type="button"
-          :class="{ active: store.multiBotDispatchMode === 'sequential' }"
-          title="按勾选序号 1 → 2 → 3 依次等待上一位回复后再触发下一位"
-          @click="store.setMultiBotDispatchMode('sequential')"
+          class="mf-target-chip"
+          :class="{ active: selectedGroupOrder(b.id) >= 0 }"
+          :title="t('composer.toggleBotTitle', { name: b.name })"
+          @click="toggleGroupTargetBot(b.id)"
         >
-          🔢 顺序
+          <span v-if="selectedGroupOrder(b.id) >= 0" class="mf-target-order">
+            {{ selectedGroupOrder(b.id) + 1 }}
+          </span>
+          <BotAvatar :bot-id="b.id" />
+          <span>{{ b.name }}</span>
         </button>
+        <button type="button" class="mf-ghost-mini-btn" @click="selectAllGroupTargets">
+          {{ selectedGroupBotIds.length === store.groupBots.length ? t("composer.clearTargets") : t("composer.selectAll") }}
+        </button>
+      </div>
+
+      <div
+        v-if="selectedGroupBotIds.length >= 2"
+        class="mf-dispatch-switch"
+        role="group"
+        :aria-label="t('composer.multiCompareLabel')"
+      >
         <button
           type="button"
           :class="{ active: store.multiBotDispatchMode === 'parallel' }"
-          title="同时并发发送给所有已勾选的 Bot"
+          :title="t('composer.dispatchParallelTitle')"
           @click="store.setMultiBotDispatchMode('parallel')"
         >
-          ⚡ 并发
+          ⚡ {{ t("composer.dispatchParallel") }}
+        </button>
+        <button
+          type="button"
+          :class="{ active: store.multiBotDispatchMode === 'sequential' }"
+          :title="t('composer.dispatchSeqTitle')"
+          @click="store.setMultiBotDispatchMode('sequential')"
+        >
+          🔢 {{ t("composer.dispatchSeq") }}
         </button>
       </div>
-      <button
-        v-for="b in store.groupBots"
-        :key="b.id"
-        type="button"
-        class="mf-target-chip"
-        :class="{ active: selectedGroupOrder(b.id) >= 0 }"
-        :title="`点击按先后顺序勾选/取消 ${b.name}`"
-        @click="toggleGroupTargetBot(b.id)"
-      >
-        <span v-if="selectedGroupOrder(b.id) >= 0" class="mf-target-order">
-          {{ selectedGroupOrder(b.id) + 1 }}
-        </span>
-        <BotAvatar :bot-id="b.id" />
-        <span>{{ b.name }}</span>
-      </button>
-      <button type="button" class="mf-mini-btn" @click="selectAllGroupTargets">
-        {{ selectedGroupBotIds.length === store.groupBots.length ? "清空" : "全选" }}
-      </button>
-      <span
-        v-if="selectedGroupBotIds.length >= 2 && store.multiBotDispatchMode === 'sequential'"
-        class="mf-multi-order-preview"
-      >
-        依次回复：{{ selectedOrderSummary }}
-      </span>
     </div>
 
     <!-- Reply Quote Bar -->
@@ -1104,7 +1029,7 @@ onBeforeUnmount(() => {
       <label
         v-if="hasApiOrDirectBot"
         class="mf-quote-only-toggle"
-        title="勾选后本轮仅发送被引用消息完整原文，不带入当前话题历史记录"
+        :title="t('composer.quoteOnlyTitle')"
       >
         <input v-model="store.replyDraft.quoteOnly" type="checkbox" />
         <span>{{ t("composer.quoteOnly") }}</span>
@@ -1112,97 +1037,35 @@ onBeforeUnmount(() => {
       <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
     </div>
 
-    <!-- Real-time Context Meter Bar (FR-CTX-04 / FR-CTX-02 / FR-CTX-03) -->
-    <div v-if="store.activeChatId && (hasApiOrDirectBot || hasLocalAgentBot)" class="mf-ctx-meter">
-      <template v-if="hasApiOrDirectBot && contextPlanPreview">
-        <button
-          type="button"
-          class="mf-ctx-meter-pill"
-          :class="meterTierClass"
-          title="点击展开 Token 明细与预算档位切换"
-          @click="contextPopoverOpen = !contextPopoverOpen"
-        >
-          <span>📊</span>
-          <span>
-            上下文：{{ contextPlanPreview.breakdown.historyMessageCount }} 条 · 约
-            {{ formatTokenCount(contextPlanPreview.breakdown.totalTokens) }} /
-            {{ formatTokenCount(contextPlanPreview.breakdown.budgetTokens) }}
-            tokens
-            <template v-if="Number.isFinite(contextPlanPreview.breakdown.budgetTokens)">
-              ({{ Math.min(999, Math.round(contextPlanPreview.breakdown.usageRatio * 100)) }}%)
-            </template>
-          </span>
-          <span v-if="contextPlanPreview.breakdown.trimmedCount > 0" class="mf-ctx-sub-tag">
-            已自动裁剪 {{ contextPlanPreview.breakdown.trimmedCount }} 条
-          </span>
-          <span v-if="contextPlanPreview.breakdown.excludedCount > 0" class="mf-ctx-sub-tag">
-            已排除 {{ contextPlanPreview.breakdown.excludedCount }} 条
-          </span>
-          <span v-if="contextPlanPreview.breakdown.suggestReportForNewBot" class="mf-ctx-sub-tag warn">
-            新加入 Bot · 建议先出报告
-          </span>
-        </button>
-
-        <div class="mf-ctx-meter-right">
-          <button
-            v-if="isGroupChat && store.isGroupContextShared(store.activeChatId)"
-            type="button"
-            class="mf-mini-btn"
-            :class="{ primary: overridePeerPolicy !== null }"
-            title="点击切换本轮他方历史策略（默认智能跟进 / 本轮仅上一轮 / 本轮完整原文）"
-            @click="cycleTurnPeerPolicyOverride"
-          >
-            🧭 {{ turnPeerOverrideLabel }}
-          </button>
-          <button
-            type="button"
-            class="mf-mini-btn"
-            :class="{
-              primary:
-                contextPlanPreview.breakdown.usageRatio >= 0.85 ||
-                contextPlanPreview.breakdown.suggestReportForNewBot,
-            }"
-            title="生成阶段会议报告或压缩上下文锚点 (/report)"
-            @click="store.openMeetingReportModal()"
-          >
-            {{ t("composer.meetingReport") }}
-          </button>
-        </div>
-      </template>
-      <div v-else-if="hasLocalAgentBot" class="mf-muted" style="font-size: 11.5px">
-        上下文由 agent-bot 本地维护（可使用 <code>/new</code> <code>/reset</code> <code>/memory</code> 管理）
-      </div>
-    </div>
-
     <div
       v-if="contextPlanPreview?.breakdown.overHardLimit"
       class="mf-ctx-hard-err"
     >
-      ⚠ 单次待发内容体积已超过 512KB 硬上限（约 {{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB），请先移除超大附件或临时关闭「项目背景」后再发送。
+      {{ t("composer.overLimit", { kb: Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }) }}
     </div>
 
     <!-- Context Breakdown & Budget Switch Popover -->
     <div v-if="contextPopoverOpen && contextPlanPreview" class="mf-floating-menu mf-ctx-popover">
       <div class="mf-cmd-palette-header">
-        <span>📊 上下文占用明细（单一数据源实时估算）</span>
+        <span>{{ t("composer.ctxPopoverTitle") }}</span>
         <span class="mf-cmd-kbd-hint">
-          约 {{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB / 512 KB
+          ~{{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB / 512 KB
         </span>
       </div>
       <div class="mf-ctx-breakdown-grid">
-        <div>System & Skills</div>
+        <div>{{ t("composer.ctxRowSystem") }}</div>
         <code>{{ contextPlanPreview.breakdown.systemTokens }} tok</code>
-        <div>项目背景说明</div>
+        <div>{{ t("composer.ctxRowProjectBg") }}</div>
         <code>{{ contextPlanPreview.breakdown.projectBgTokens }} tok</code>
-        <div>会议报告锚点</div>
+        <div>{{ t("composer.ctxRowAnchor") }}</div>
         <code>{{ contextPlanPreview.breakdown.anchorSummaryTokens }} tok</code>
-        <div>历史对话 ({{ contextPlanPreview.breakdown.historyMessageCount }} 条)</div>
+        <div>{{ t("composer.ctxRowHistory", { count: contextPlanPreview.breakdown.historyMessageCount }) }}</div>
         <code>{{ contextPlanPreview.breakdown.historyTokens }} tok</code>
-        <div>本轮输入与附件</div>
+        <div>{{ t("composer.ctxRowInput") }}</div>
         <code>{{ contextPlanPreview.breakdown.currentInputTokens }} tok</code>
       </div>
       <div class="mf-ctx-preset-row">
-        <span class="mf-muted">预算档位：</span>
+        <span class="mf-muted">{{ t("composer.ctxBudgetLabel") }}</span>
         <button
           v-for="preset in budgetPresetsList"
           :key="preset.id"
@@ -1211,7 +1074,7 @@ onBeforeUnmount(() => {
           :class="{ primary: store.contextBudgetPreset === preset.id }"
           @click="selectBudgetPreset(preset.id)"
         >
-          {{ preset.label }}
+          {{ t(BUDGET_LABEL_KEYS[preset.id]) }}
         </button>
       </div>
     </div>
@@ -1220,7 +1083,7 @@ onBeforeUnmount(() => {
     <div v-if="gitPopoverOpen" class="mf-floating-menu mf-git-popover">
       <div class="mf-cmd-palette-header">
         <span>
-          🔀 只读 Git 上下文
+          {{ t("composer.gitContext") }}
           <code v-if="gitSnapshot">{{ gitSnapshot.branch }}</code>
         </span>
         <button type="button" class="mf-icon-btn" @click="gitPopoverOpen = false">✕</button>
@@ -1240,7 +1103,7 @@ onBeforeUnmount(() => {
           :class="{ primary: gitKind === 'diff' }"
           @click="loadGitSnapshot('diff')"
         >
-          diff (工作区)
+          {{ t("composer.gitDiffWork") }}
         </button>
         <button
           type="button"
@@ -1259,7 +1122,7 @@ onBeforeUnmount(() => {
           log -n 10
         </button>
       </div>
-      <div v-if="gitLoading" class="mf-muted" style="padding: 10px">正在只读检索 Git 上下文…</div>
+      <div v-if="gitLoading" class="mf-muted" style="padding: 10px">{{ t("composer.gitLoading") }}</div>
       <div v-else-if="gitError" class="mf-model-popover-err" style="padding: 8px">{{ gitError }}</div>
       <template v-else-if="gitSnapshot">
         <div
@@ -1267,7 +1130,7 @@ onBeforeUnmount(() => {
           class="mf-muted"
           style="padding: 4px 8px; font-size: 11px"
         >
-          🛡 已自动拦截 {{ gitSnapshot.filteredSensitiveCount }} 个敏感路径（如 .env / 私钥 / 凭据）
+          {{ t("composer.gitFiltered", { count: gitSnapshot.filteredSensitiveCount }) }}
         </div>
         <div v-if="gitSnapshot.files.length > 0" class="mf-git-file-list">
           <label v-for="f in gitSnapshot.files" :key="f.relPath" class="mf-git-file-row">
@@ -1277,19 +1140,19 @@ onBeforeUnmount(() => {
               @change="toggleGitFile(f.relPath)"
             />
             <span class="mf-ext-dir-path">{{ f.relPath }}</span>
-            <span class="mf-muted">{{ f.charCount }} 字</span>
+            <span class="mf-muted">{{ t("composer.gitCharCount", { count: f.charCount }) }}</span>
           </label>
         </div>
-        <div v-else class="mf-muted" style="padding: 10px">当前无匹配变更或提交记录。</div>
+        <div v-else class="mf-muted" style="padding: 10px">{{ t("composer.gitEmpty") }}</div>
         <div class="mf-git-footer">
-          <span class="mf-muted">已选 {{ selectedGitPaths.length }} 项 · 约 {{ selectedGitChars }} 字</span>
+          <span class="mf-muted">{{ t("composer.gitSelectedSummary", { count: selectedGitPaths.length, chars: selectedGitChars }) }}</span>
           <button
             type="button"
             class="mf-mini-btn primary"
             :disabled="selectedGitPaths.length === 0"
             @click="mountSelectedGitContext"
           >
-            挂载到输入框
+            {{ t("composer.gitMount") }}
           </button>
         </div>
       </template>
@@ -1304,7 +1167,7 @@ onBeforeUnmount(() => {
         v-for="(skillName, idx) in selectedSkillNames"
         :key="`skill_${skillName}`"
         class="mf-staged-chip skill-chip"
-        title="已挂载 Skill 指南（发送本条消息时注入全文）"
+        :title="t('composer.stagedSkillTitle')"
       >
         <span>🧩 {{ skillName }}</span>
         <button type="button" class="mf-staged-del" @click="removeSelectedSkill(idx)">✕</button>
@@ -1318,7 +1181,7 @@ onBeforeUnmount(() => {
         v-for="(pfile, idx) in stagedProjectFiles"
         :key="`pf_${pfile.relPath}`"
         class="mf-staged-chip project-file"
-        :title="`来自当前项目目录：${pfile.relPath}`"
+        :title="t('composer.stagedFileFromProj', { path: pfile.relPath })"
       >
         <span>{{ pfile.isImage ? "🖼" : "📄" }} {{ pfile.relPath }}</span>
         <span class="mf-staged-size">{{ formatBytes(pfile.size) }}</span>
@@ -1326,37 +1189,37 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Discord-style `+` Quick Action Menu -->
+    <!-- Quick `+` Action Menu -->
     <div v-if="plusMenuOpen" class="mf-floating-menu mf-plus-menu">
       <button type="button" class="mf-plus-item" @click="fileInputRef?.click()">
         <span class="mf-plus-icon">🖼️</span>
         <div>
-          <div class="mf-plus-label">上传图片或文件</div>
-          <div class="mf-plus-hint">支持多选、拖拽或剪贴板粘贴</div>
+          <div class="mf-plus-label">{{ t("composer.plusUpload") }}</div>
+          <div class="mf-plus-hint">{{ t("composer.plusUploadHint") }}</div>
         </div>
       </button>
 
       <button type="button" class="mf-plus-item" @click="insertCodeFence">
         <span class="mf-plus-icon">💻</span>
         <div>
-          <div class="mf-plus-label">插入代码块</div>
-          <div class="mf-plus-hint">添加 Markdown 代码围栏</div>
+          <div class="mf-plus-label">{{ t("composer.plusCode") }}</div>
+          <div class="mf-plus-hint">{{ t("composer.plusCodeHint") }}</div>
         </div>
       </button>
 
       <button v-if="activeWorkDir" type="button" class="mf-plus-item" @click="openGitContextPopover">
         <span class="mf-plus-icon">🔀</span>
         <div>
-          <div class="mf-plus-label">挂载只读 Git 上下文 (/git)</div>
-          <div class="mf-plus-hint">预览并勾选 Status / Diff / Log（自动过滤敏感文件）</div>
+          <div class="mf-plus-label">{{ t("composer.plusGit") }}</div>
+          <div class="mf-plus-hint">{{ t("composer.plusGitHint") }}</div>
         </div>
       </button>
 
       <button v-if="isGroupChat || activeWorkDir" type="button" class="mf-plus-item" @click="startAtMentionFromMenu">
         <span class="mf-plus-icon">@</span>
         <div>
-          <div class="mf-plus-label">{{ activeWorkDir ? "@ 引用项目文件或点名" : "@点名群内 Bot" }}</div>
-          <div class="mf-plus-hint">{{ activeWorkDir ? "读取当前目录文件或指定群内 Bot" : "指定回复的 Bot" }}</div>
+          <div class="mf-plus-label">{{ activeWorkDir ? t("composer.plusAtBoth") : t("composer.plusAtBot") }}</div>
+          <div class="mf-plus-hint">{{ activeWorkDir ? t("composer.plusAtBothHint") : t("composer.plusAtBotHint") }}</div>
         </div>
       </button>
 
@@ -1368,17 +1231,17 @@ onBeforeUnmount(() => {
       >
         <span class="mf-plus-icon">🧹</span>
         <div>
-          <div class="mf-plus-label">清空当前输入</div>
-          <div class="mf-plus-hint">移除草稿文字、引用与待发附件</div>
+          <div class="mf-plus-label">{{ t("composer.plusClear") }}</div>
+          <div class="mf-plus-hint">{{ t("composer.plusClearHint") }}</div>
         </div>
       </button>
     </div>
 
-    <!-- Telegram / Discord Style `/` Slash Command Palette -->
+    <!-- `/` Slash Command Palette -->
     <div v-if="showCommandPalette" class="mf-floating-menu mf-cmd-palette">
       <div class="mf-cmd-palette-header">
-        <span>⚡ Bot 快捷指令菜单 ({{ filteredCommands.length }})</span>
-        <span class="mf-cmd-kbd-hint">↑↓ 选择 · Tab 填入 · Esc 关闭</span>
+        <span>{{ t("composer.cmdHeader", { count: filteredCommands.length }) }}</span>
+        <span class="mf-cmd-kbd-hint">{{ t("composer.cmdKbd") }}</span>
       </div>
       <div class="mf-cmd-list">
         <div
@@ -1396,17 +1259,17 @@ onBeforeUnmount(() => {
                 <span class="mf-cmd-name">/{{ cmd.name }}</span>
                 <span v-if="cmd.args" class="mf-cmd-args">{{ cmd.args }}</span>
               </div>
-              <div class="mf-cmd-desc">{{ cmd.desc }}</div>
+              <div class="mf-cmd-desc">{{ t(cmd.descKey) }}</div>
             </div>
           </div>
           <button
             v-if="!cmd.needsArg"
             type="button"
             class="mf-cmd-quick-send"
-            title="直接发送执行该命令"
+            :title="t('composer.cmdQuickSendTitle')"
             @mousedown.stop.prevent="quickSendCommand(cmd)"
           >
-            ↵ 发送
+            {{ t("composer.cmdQuickSend") }}
           </button>
         </div>
       </div>
@@ -1418,8 +1281,8 @@ onBeforeUnmount(() => {
       class="mf-floating-menu mf-mention-popup"
     >
       <div v-if="activeWorkDir" class="mf-mention-head">
-        <span>📁 当前项目目录文件{{ isGroupChat ? " / 群内 Bot" : "" }}</span>
-        <span class="mf-cmd-kbd-hint">{{ loadingProjectFiles ? "检索中…" : "↑↓ 选择 · Enter 填入" }}</span>
+        <span>{{ t("composer.mentionTitle") }}{{ isGroupChat ? t("composer.mentionWithBot") : "" }}</span>
+        <span class="mf-cmd-kbd-hint">{{ loadingProjectFiles ? t("composer.mentionSearching") : t("composer.mentionKbd") }}</span>
       </div>
       <div class="mf-mention-list">
         <button
@@ -1445,7 +1308,7 @@ onBeforeUnmount(() => {
           </template>
         </button>
         <div v-if="mentionItems.length === 0 && !loadingProjectFiles" class="mf-mention-empty">
-          当前目录未匹配到可读取文件
+          {{ t("composer.mentionEmpty") }}
         </div>
       </div>
     </div>
@@ -1453,15 +1316,15 @@ onBeforeUnmount(() => {
     <!-- Skill Picker Popover -->
     <div v-if="skillMenuOpen" class="mf-floating-menu mf-skill-picker-menu">
       <div class="mf-cmd-palette-header">
-        <span>🧩 选择本轮激活的 Skill（已启用的 {{ enabledSkills.length }} 个）</span>
-        <span class="mf-cmd-kbd-hint">可多选 · Esc 关闭</span>
+        <span>{{ t("composer.skillHeader", { count: enabledSkills.length }) }}</span>
+        <span class="mf-cmd-kbd-hint">{{ t("composer.skillKbd") }}</span>
       </div>
       <div class="mf-skill-picker-search">
         <input
           v-model="skillSearchQuery"
           type="text"
           class="mf-input"
-          placeholder="搜索 Skill 名称或描述…"
+          :placeholder="t('composer.skillSearchPlaceholder')"
           autofocus
         />
       </div>
@@ -1481,19 +1344,20 @@ onBeforeUnmount(() => {
             <div class="mf-skill-picker-name">
               <span>{{ sk.name }}</span>
               <span class="mf-ext-scope-badge" :class="sk.scope">
-                {{ sk.scope === "project" ? "项目" : "全局" }}
+                {{ sk.scope === "project" ? t("common.project") : t("common.global") }}
               </span>
             </div>
             <div class="mf-skill-picker-desc">{{ sk.description }}</div>
           </div>
         </button>
         <div v-if="filteredSkills.length === 0" class="mf-mention-empty">
-          未匹配到已启用的 Skill（可在 ⚙️ 设置 → Skills 中配置目录）
+          {{ t("composer.skillEmpty") }}
         </div>
       </div>
     </div>
 
-    <div class="mf-composer-row">
+    <!-- Unified Composer Card (v0.8.1) -->
+    <div class="mf-composer-card">
       <input
         ref="fileInputRef"
         type="file"
@@ -1502,59 +1366,12 @@ onBeforeUnmount(() => {
         @change="handleFileSelect"
       />
 
-      <div class="mf-composer-tools">
-        <button
-          type="button"
-          class="mf-tool-btn"
-          :class="{ active: plusMenuOpen }"
-          title="附件与快捷动作菜单（图片/文件、代码块、@点名）"
-          @click="togglePlusMenu"
-        >
-          ＋
-        </button>
-
-        <button
-          v-if="enabledSkills.length > 0"
-          type="button"
-          class="mf-tool-btn"
-          :class="{ active: skillMenuOpen || selectedSkillNames.length > 0 }"
-          title="挂载 Skill 技能指南（来自通用目录与项目 .agents/skills）"
-          @click="toggleSkillMenu"
-        >
-          <span>🧩</span>
-          <span>{{ selectedSkillNames.length > 0 ? `Skill (${selectedSkillNames.length})` : "Skill" }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="mf-tool-btn"
-          :class="{ active: showCommandPalette }"
-          title="打开快捷指令菜单（也可直接输入 / 触发）"
-          @click="toggleSlashMenu"
-        >
-          <span class="mf-slash-glyph">/</span>
-          <span>菜单</span>
-        </button>
-      </div>
-
       <textarea
         ref="textareaRef"
         v-model="inputText"
         class="mf-textarea"
         rows="2"
-        :placeholder="
-          store.activeBot?.api
-            ? activeWorkDir
-              ? '输入问题，输入 @ 读取当前项目目录文件，或拖拽/粘贴图片与代码文件，Shift+Enter 换行'
-              : '输入文字、拖拽或粘贴图片/代码文件发送给模型，Shift+Enter 换行'
-            : isGroupChat
-            ? activeWorkDir
-              ? '输入消息（输入 / 呼出指令，@ 点名 Bot 或读取项目文件，上方可勾选并发对比）'
-              : '输入消息（输入 / 呼出指令菜单，@ 点名或上方勾选 Bot 并发对比，Enter 发送）'
-            : activeWorkDir
-            ? '输入私聊消息（输入 / 呼出指令菜单，@ 读取当前项目文件，Enter 发送）'
-            : '输入私聊消息（输入 / 呼出指令菜单，Enter 发送，Shift+Enter 换行）'
-        "
+        :placeholder="composerPlaceholderText"
         @compositionstart="handleCompositionStart"
         @compositionend="handleCompositionEnd"
         @input="syncCursor"
@@ -1564,29 +1381,134 @@ onBeforeUnmount(() => {
         @paste="handlePaste"
       />
 
-      <button
-        v-if="store.activeProgressList.length > 0"
-        type="button"
-        class="mf-send-btn stop"
-        :disabled="store.activeCancelPhase === 'cancelling'"
-        @click="store.cancelActiveExecution()"
-      >
-        {{ store.activeCancelPhase === "cancelling" ? t("composer.cancelling") : t("composer.stop") }}
-      </button>
-      <button
-        type="button"
-        class="mf-send-btn"
-        :disabled="
-          isSending ||
-          Boolean(contextPlanPreview?.breakdown.overHardLimit) ||
-          (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)
-        "
-        @click="submit(false)"
-      >
-        {{ t("composer.send") }}
-      </button>
+      <div class="mf-composer-footer">
+        <div class="mf-composer-footer-left">
+          <button
+            type="button"
+            class="mf-ghost-tool-btn icon-only"
+            :class="{ active: plusMenuOpen }"
+            :title="t('composer.plusBtnTitle')"
+            @click="togglePlusMenu"
+          >
+            ＋
+          </button>
+
+          <button
+            v-if="enabledSkills.length > 0"
+            type="button"
+            class="mf-ghost-tool-btn"
+            :class="{ active: skillMenuOpen || selectedSkillNames.length > 0 }"
+            :title="t('composer.skillBtnTitle')"
+            @click="toggleSkillMenu"
+          >
+            <span>🧩</span>
+            <span>{{ selectedSkillNames.length > 0 ? `Skill (${selectedSkillNames.length})` : "Skill" }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="mf-ghost-tool-btn"
+            :class="{ active: showCommandPalette }"
+            :title="t('composer.slashBtnTitle')"
+            @click="toggleSlashMenu"
+          >
+            <span class="mf-slash-glyph">/</span>
+            <span>{{ t("composer.menuBtn") }}</span>
+          </button>
+        </div>
+
+        <div class="mf-composer-footer-right">
+          <template v-if="store.activeChatId && hasApiOrDirectBot && contextPlanPreview">
+            <button
+              type="button"
+              class="mf-ctx-pill-compact"
+              :class="meterTierClass"
+              :title="
+                t('composer.ctxPillTitle', {
+                  count: contextPlanPreview.breakdown.historyMessageCount,
+                  used: formatTokenCount(contextPlanPreview.breakdown.totalTokens),
+                  budget: formatTokenCount(contextPlanPreview.breakdown.budgetTokens),
+                })
+              "
+              @click="contextPopoverOpen = !contextPopoverOpen"
+            >
+              <span class="mf-ctx-dot" :class="meterTierClass" />
+              <span>
+                {{
+                  Number.isFinite(contextPlanPreview.breakdown.budgetTokens)
+                    ? t("composer.ctxCompactLabel", {
+                        pct: Math.min(999, Math.round(contextPlanPreview.breakdown.usageRatio * 100)),
+                        used: formatTokenCount(contextPlanPreview.breakdown.totalTokens),
+                        budget: formatTokenCount(contextPlanPreview.breakdown.budgetTokens),
+                      })
+                    : t("composer.ctxCompactMax", {
+                        count: contextPlanPreview.breakdown.historyMessageCount,
+                        used: formatTokenCount(contextPlanPreview.breakdown.totalTokens),
+                      })
+                }}
+              </span>
+              <span v-if="contextPlanPreview.breakdown.trimmedCount > 0" class="mf-ctx-micro-tag">
+                {{ t("composer.ctxTrimmed", { count: contextPlanPreview.breakdown.trimmedCount }) }}
+              </span>
+              <span v-if="contextPlanPreview.breakdown.excludedCount > 0" class="mf-ctx-micro-tag">
+                {{ t("composer.ctxExcluded", { count: contextPlanPreview.breakdown.excludedCount }) }}
+              </span>
+            </button>
+
+            <button
+              v-if="isGroupChat && store.isGroupContextShared(store.activeChatId)"
+              type="button"
+              class="mf-ctx-policy-btn"
+              :class="{ active: overridePeerPolicy !== null }"
+              :title="turnPeerOverrideNote"
+              @click="cycleTurnPeerPolicyOverride"
+            >
+              {{ turnPeerOverrideLabel }}
+            </button>
+
+            <button
+              v-if="showReportAlertInFooter"
+              type="button"
+              class="mf-ctx-report-alert-btn"
+              :title="t('composer.reportAlertTitle')"
+              @click="store.openMeetingReportModal()"
+            >
+              {{ t("composer.reportAlertBtn") }}
+            </button>
+          </template>
+          <span
+            v-else-if="store.activeChatId && hasLocalAgentBot"
+            class="mf-muted"
+            style="font-size: 11px"
+          >
+            {{ t("composer.agentLocalCtxHint") }}
+          </span>
+
+          <button
+            v-if="store.activeProgressList.length > 0"
+            type="button"
+            class="mf-send-btn stop compact"
+            :disabled="store.activeCancelPhase === 'cancelling'"
+            @click="store.cancelActiveExecution()"
+          >
+            {{ store.activeCancelPhase === "cancelling" ? t("composer.cancelling") : t("composer.stop") }}
+          </button>
+          <button
+            type="button"
+            class="mf-send-btn compact"
+            :disabled="
+              isSending ||
+              Boolean(contextPlanPreview?.breakdown.overHardLimit) ||
+              (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)
+            "
+            @click="submit(false)"
+          >
+            {{ t("composer.send") }}
+          </button>
+        </div>
+      </div>
     </div>
 
-    <div v-if="isDragging" class="mf-drop-overlay">松开鼠标即可添加图片或文件附件</div>
+    <div v-if="isDragging" class="mf-drop-overlay">{{ t("composer.dropOverlay") }}</div>
   </div>
 </template>

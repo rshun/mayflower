@@ -304,6 +304,21 @@ export async function setWebviewZoomNative(scale: number): Promise<number> {
   return clamped;
 }
 
+export async function setWindowTitleNative(title: string): Promise<void> {
+  const clean = (title || "").trim();
+  if (!clean) return;
+  if (typeof document !== "undefined") {
+    document.title = clean;
+  }
+  if (isTauriRuntime()) {
+    try {
+      await tauriInvoke<void>("set_window_title", { title: clean });
+    } catch {
+      // Ignore window title errors on unsupported shells
+    }
+  }
+}
+
 export async function listenWindowMetricsChanged(onChange: () => void): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
@@ -739,7 +754,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.8.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.8.1"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -751,7 +766,7 @@ export async function getAppVersionNative(fallback = "0.8.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.8.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.8.1"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

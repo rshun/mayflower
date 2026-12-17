@@ -518,10 +518,7 @@ onBeforeUnmount(() => {
     <div v-if="store.isSelectingMessages" class="mf-multiselect-bar" @click.stop>
       <div class="mf-multiselect-info">
         <span class="mf-multiselect-badge">
-          已选 {{ store.selectedMessageIds.length }} / {{ totalMessages }} 条
-        </span>
-        <span class="mf-multiselect-hint">
-          {{ isFilterActive ? `当前筛选可见 ${totalMessages} 条 · 仅可勾选可见消息` : "点击消息勾选，按住 Shift 点击可连选区间" }}
+          {{ t("msg.selectedCount", { count: store.selectedMessageIds.length, total: totalMessages }) }}
         </span>
       </div>
 
@@ -529,43 +526,40 @@ onBeforeUnmount(() => {
         <span class="mf-multiselect-confirm-text">
           {{
             batchConfirmKind === "all"
-              ? `确认清空全部 ${totalMessages} 条本地消息？`
-              : `确认删除已选的 ${store.selectedMessageIds.length} 条消息？`
+              ? t("msg.confirmClearAll", { count: totalMessages })
+              : t("msg.confirmDeleteSelected", { count: store.selectedMessageIds.length })
           }}
         </span>
-        <button type="button" class="mf-mini-btn" @click="batchConfirmKind = null">取消</button>
+        <button type="button" class="mf-mini-btn" @click="batchConfirmKind = null">{{ t("common.cancel") }}</button>
         <button type="button" class="mf-mini-btn danger" @click="confirmBatchDelete">
-          确认删除
+          {{ t("common.confirmDelete") }}
         </button>
       </div>
 
       <div v-else class="mf-multiselect-actions">
         <button type="button" class="mf-mini-btn" @click="toggleSelectAll">
-          {{ isAllSelected ? "取消全选" : "全选" }}
+          {{ isAllSelected ? t("common.deselectAll") : t("common.selectAll") }}
         </button>
         <button
           type="button"
           class="mf-mini-btn"
           :disabled="store.selectedMessageIds.length === 0"
-          title="将勾选消息批量排除出后续 AI 上下文（保留人类聊天记录）"
           @click="batchSetExclude(true)"
         >
-          🚫 排除上下文
+          {{ t("msg.batchExclude") }}
         </button>
         <button
           type="button"
           class="mf-mini-btn"
           :disabled="store.selectedMessageIds.length === 0"
-          title="恢复勾选消息参与后续 AI 上下文"
           @click="batchSetExclude(false)"
         >
-          ↩ 恢复上下文
+          {{ t("msg.batchRestore") }}
         </button>
         <button
           type="button"
           class="mf-mini-btn"
           :disabled="store.selectedMessageIds.length === 0"
-          title="仅对勾选的消息生成精华会议报告"
           @click="openReportFromSelection"
         >
           📋 {{ t("msg.batchReport") }}
@@ -574,7 +568,6 @@ onBeforeUnmount(() => {
           type="button"
           class="mf-mini-btn"
           :disabled="store.selectedMessageIds.length === 0"
-          title="将勾选消息导出为 Markdown 研发纪要"
           @click="exportSelectionMarkdown"
         >
           {{ t("msg.batchExportMd") }}
@@ -583,10 +576,9 @@ onBeforeUnmount(() => {
           type="button"
           class="mf-mini-btn"
           :disabled="totalMessages === 0 || isFilterActive"
-          :title="isFilterActive ? '请先取消 AI 筛选后再清空全部消息' : '一键清空当前会话所有本地记录'"
           @click="batchConfirmKind = 'all'"
         >
-          🧹 清空全部
+          {{ t("msg.batchClearAll") }}
         </button>
         <button
           type="button"
@@ -594,16 +586,16 @@ onBeforeUnmount(() => {
           :disabled="store.selectedMessageIds.length === 0"
           @click="batchConfirmKind = 'selected'"
         >
-          🗑 删除所选 ({{ store.selectedMessageIds.length }})
+          {{ t("msg.batchDelete", { count: store.selectedMessageIds.length }) }}
         </button>
         <button type="button" class="mf-mini-btn" @click="store.exitMessageSelectMode()">
-          完成
+          {{ t("common.done") }}
         </button>
       </div>
     </div>
 
     <div v-if="hasOlderHidden" class="mf-load-older">
-      <button type="button" class="mf-mini-btn" @click="loadOlderWindow">加载更早消息</button>
+      <button type="button" class="mf-mini-btn" @click="loadOlderWindow">{{ t("msg.loadOlder") }}</button>
     </div>
 
     <div v-if="!store.activeTarget && store.activeProgressList.length === 0" class="mf-empty-chat">
@@ -650,9 +642,9 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
-      <div class="mf-empty-title">当前筛选的 AI 暂无回复</div>
-      <div class="mf-empty-sub">可在右上角「只看 AI」切换其他 AI、勾选「含我的提问」，或恢复查看全部消息。</div>
-      <button type="button" class="mf-btn primary" @click="resetAiFilter">显示全部消息</button>
+      <div class="mf-empty-title">{{ t("msg.filterEmptyTitle") }}</div>
+      <div class="mf-empty-sub">{{ t("msg.filterEmptySub") }}</div>
+      <button type="button" class="mf-btn primary" @click="resetAiFilter">{{ t("msg.showAllMessages") }}</button>
     </div>
 
     <div v-else-if="renderedMessages.length === 0 && store.activeProgressList.length === 0" class="mf-empty-chat">
@@ -681,12 +673,16 @@ onBeforeUnmount(() => {
           />
         </svg>
       </div>
-      <div class="mf-empty-title">五月花工作台 · 准备就绪</div>
+      <div class="mf-empty-title">{{ t("msg.readyTitle") }}</div>
       <div v-if="store.activeBot?.api" class="mf-empty-sub">
-        直接输入文字与 {{ store.activeBot.name }} 对话。Mayflower 发送本话题的近期对话和引用。{{ isDirect(store.activeBot.api.provider) ? "本机 CLI 在只读/Plan 边界下运行（已绑定项目目录时可读该项目文件），并支持 @ 读取当前目录文件。" : "API 模式支持通过 @ 或附件上传主动读取当前项目目录文件（默认排除 .env/密钥等敏感文件）。" }}
+        {{
+          isDirect(store.activeBot.api.provider)
+            ? t("msg.readyDirect", { name: store.activeBot.name })
+            : t("msg.readyApi", { name: store.activeBot.name })
+        }}
       </div>
       <div v-else class="mf-empty-sub">
-        输入 <code>/</code> 或点击左下角命令菜单快速调用 Bot 指令；支持拖拽图片/文件，在群聊中用 <code>@点名</code> 指定回复的 Bot。
+        {{ t("msg.readyDefault") }}
       </div>
     </div>
 
@@ -806,11 +802,11 @@ onBeforeUnmount(() => {
           <div class="mf-report-card-head">
             <div class="mf-report-card-title">
               <span>{{ msg.summaryMode === "compact" ? "🗜" : "📋" }}</span>
-              <strong>{{ msg.text || "会议报告" }}</strong>
+              <strong>{{ msg.text || t("composer.meetingReport") }}</strong>
               <span v-if="msg.useAsContextAnchor" class="mf-report-anchor-badge">
-                ⚓ 当前上下文锚点
+                {{ t("msg.anchorBadge") }}
               </span>
-              <span v-else class="mf-ext-scope-badge">仅文档记录</span>
+              <span v-else class="mf-ext-scope-badge">{{ t("msg.docOnlyBadge") }}</span>
             </div>
             <div class="mf-report-card-actions">
               <button
@@ -818,29 +814,27 @@ onBeforeUnmount(() => {
                 class="mf-mini-btn"
                 @click="toggleReportCollapsed(msg.id)"
               >
-                {{ isReportCollapsed(msg.id) ? "展开" : "收起" }}
+                {{ isReportCollapsed(msg.id) ? t("msg.expand") : t("msg.collapse") }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn"
                 :class="{ primary: msg.useAsContextAnchor }"
-                title="切换是否将此报告作为后续对话的上下文锚点"
+                :title="t('msg.toggleAnchorTitle')"
                 @click="store.toggleReportAnchor(msg.chatId, msg.id)"
               >
-                {{ msg.useAsContextAnchor ? "⚓ 取消锚点" : "⚓ 设为锚点" }}
+                {{ msg.useAsContextAnchor ? t("msg.unsetAnchor") : t("msg.setAnchor") }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn"
-                title="复制报告 Markdown 正文"
                 @click="copyReportSummary(msg.summary || '')"
               >
-                📋 复制
+                {{ t("msg.copyBtn") }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn"
-                title="导出报告为 .md 文件"
                 @click="store.exportReportToMarkdown(msg)"
               >
                 📤 .md
@@ -848,23 +842,23 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="mf-mini-btn"
-                title="预览并追加到当前项目背景"
+                :title="t('msg.appendToBgTitle')"
                 @click="store.openAppendToProjectBg(msg.chatId, msg.summary || '')"
               >
-                📌 沉淀背景
+                {{ t("msg.appendToBg") }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn"
-                title="人工微调报告结论"
+                :title="t('msg.editReportTitle')"
                 @click="startEditReport(msg)"
               >
-                ✏️ 编辑
+                ✏️ {{ t("common.edit") }}
               </button>
               <button
                 type="button"
                 class="mf-mini-btn danger"
-                title="删除此报告卡片"
+                :title="t('msg.deleteReportTitle')"
                 @click="confirmSingleDelete(msg.id)"
               >
                 🗑
@@ -881,10 +875,10 @@ onBeforeUnmount(() => {
               />
               <div class="mf-report-edit-actions">
                 <button type="button" class="mf-mini-btn" @click="editingReportId = null">
-                  取消
+                  {{ t("common.cancel") }}
                 </button>
                 <button type="button" class="mf-mini-btn primary" @click="saveEditReport(msg)">
-                  保存修订
+                  {{ t("msg.saveRevision") }}
                 </button>
               </div>
             </template>
@@ -900,7 +894,7 @@ onBeforeUnmount(() => {
             v-if="!store.isSelectingMessages"
             type="button"
             class="mf-msg-action-btn"
-            title="移除此分隔线"
+            :title="t('msg.removeDivider')"
             @click.stop="confirmSingleDelete(msg.id)"
           >
             ✕
@@ -917,7 +911,6 @@ onBeforeUnmount(() => {
         :class="{ checked: selectedSet.has(msg.id) }"
         :aria-checked="selectedSet.has(msg.id)"
         role="checkbox"
-        title="勾选/取消勾选该条消息（Shift+点击连选）"
         @click.stop="handleMessageRowClick($event, msg)"
       >
         <span v-if="selectedSet.has(msg.id)">✓</span>
@@ -939,29 +932,29 @@ onBeforeUnmount(() => {
             v-if="msg.excludeFromContext"
             type="button"
             class="mf-excluded-badge"
-            title="已排除出 AI 上下文，点击立即恢复"
+            :title="t('msg.excludedTitle')"
             @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
           >
-            🚫 已排除出上下文
+            {{ t("msg.excludedBadge") }}
           </button>
 
           <template v-if="!store.isSelectingMessages">
             <template v-if="singleDeleteConfirmId === msg.id">
               <span class="mf-bubble-actions" @click.stop>
-                <span class="mf-msg-del-prompt">删除此条？</span>
+                <span class="mf-msg-del-prompt">{{ t("msg.deletePrompt") }}</span>
                 <button
                   type="button"
                   class="mf-msg-action-btn"
                   @click.stop="singleDeleteConfirmId = null"
                 >
-                  取消
+                  {{ t("common.cancel") }}
                 </button>
                 <button
                   type="button"
                   class="mf-msg-action-btn danger"
                   @click.stop="confirmSingleDelete(msg.id)"
                 >
-                  确认
+                  {{ t("common.confirm") }}
                 </button>
               </span>
             </template>
@@ -969,37 +962,37 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="mf-msg-action-btn"
-                title="引用回复"
+                :title="t('msg.replyTitle')"
                 @click.stop="startReply(msg)"
               >
-                ↩ 回复
+                {{ t("msg.replyShort") }}
               </button>
               <button
                 v-if="msg.senderType === 'user' && msg.text"
                 type="button"
                 class="mf-msg-action-btn"
-                title="回填到输入框修改重发"
+                :title="t('msg.resendTitle')"
                 @click.stop="store.prefillComposer(stripAttachmentTextBlocks(msg.text))"
               >
-                ✏️ 重发
+                {{ t("msg.resendBtn") }}
               </button>
               <button
                 v-if="isApiBotMessage(msg)"
                 type="button"
                 class="mf-msg-action-btn"
-                title="用当前 Bot 重新生成回复"
+                :title="t('msg.regenTitle')"
                 @click.stop="store.regenerateBotMessage(msg.id)"
               >
-                ↻ 重答
+                {{ t("msg.regenBtn") }}
               </button>
               <select
                 v-if="isApiBotMessage(msg) && otherApiBotsForMsg(msg).length > 0"
                 class="mf-msg-action-select"
-                title="换一个 Bot 重新回答该问题"
+                :title="t('msg.switchBotTitle')"
                 @click.stop
                 @change="handleSwitchBotRegenerate(msg.id, $event)"
               >
-                <option value="">🔀 换 Bot</option>
+                <option value="">{{ t("msg.switchBot") }}</option>
                 <option v-for="ob in otherApiBotsForMsg(msg)" :key="ob.id" :value="ob.id">
                   {{ ob.name }}
                 </option>
@@ -1007,23 +1000,23 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="mf-msg-action-btn"
-                :title="msg.excludeFromContext ? '恢复带入 AI 上下文' : '排除出 AI 上下文（聊天记录仍保留）'"
+                :title="msg.excludeFromContext ? t('msg.includeTitle') : t('msg.excludeTitle')"
                 @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
               >
-                {{ msg.excludeFromContext ? "↩ 恢复" : "🚫 排除" }}
+                {{ msg.excludeFromContext ? t("msg.includeBtn") : t("msg.excludeBtn") }}
               </button>
               <button
                 type="button"
                 class="mf-msg-action-btn"
-                title="多选批量操作"
+                :title="t('msg.selectTitle')"
                 @click.stop="startMultiSelectFrom(msg)"
               >
-                ☑ 多选
+                {{ t("msg.selectBtn") }}
               </button>
               <button
                 type="button"
                 class="mf-msg-action-btn"
-                title="删除此条消息"
+                :title="t('common.delete')"
                 @click.stop="singleDeleteConfirmId = msg.id"
               >
                 🗑
@@ -1038,7 +1031,7 @@ onBeforeUnmount(() => {
         </div>
 
         <details v-if="msg.reasoning" class="mf-reasoning-box">
-          <summary>💭 思考过程（{{ msg.reasoning.length }} 字）</summary>
+          <summary>{{ t("msg.reasoningChars", { count: msg.reasoning.length }) }}</summary>
           <!-- eslint-disable-next-line vue/no-v-html -->
           <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
         </details>
@@ -1051,13 +1044,13 @@ onBeforeUnmount(() => {
               <div class="mf-doc-preview-head">
                 <span class="mf-doc-preview-title" :title="seg.name">📄 {{ seg.name }}</span>
                 <div class="mf-doc-preview-actions">
-                  <span class="mf-doc-preview-meta">共 {{ seg.totalLines }} 行</span>
+                  <span class="mf-doc-preview-meta">{{ t("msg.docLines", { count: seg.totalLines }) }}</span>
                   <button
                     type="button"
                     class="mf-doc-preview-btn"
                     @click.stop="copyDocContent(`${msg.id}:${segIdx}`, seg.content)"
                   >
-                    {{ copiedDocKey === `${msg.id}:${segIdx}` ? "已复制" : "复制" }}
+                    {{ copiedDocKey === `${msg.id}:${segIdx}` ? t("common.copied") : t("common.copy") }}
                   </button>
                   <button
                     v-if="seg.truncated"
@@ -1065,7 +1058,7 @@ onBeforeUnmount(() => {
                     class="mf-doc-preview-btn"
                     @click.stop="toggleDocExpanded(`${msg.id}:${segIdx}`)"
                   >
-                    {{ isDocExpanded(`${msg.id}:${segIdx}`) ? "收起" : `展开全文 (+${seg.hiddenLines} 行)` }}
+                    {{ isDocExpanded(`${msg.id}:${segIdx}`) ? t("msg.collapse") : t("msg.docExpandAll", { count: seg.hiddenLines }) }}
                   </button>
                 </div>
               </div>
@@ -1079,7 +1072,7 @@ onBeforeUnmount(() => {
                 class="mf-doc-preview-more"
                 @click.stop="toggleDocExpanded(`${msg.id}:${segIdx}`)"
               >
-                … 已折叠剩余 {{ seg.hiddenLines }} 行，点击展开全部
+                {{ t("msg.docCollapseNotice", { count: seg.hiddenLines }) }}
               </button>
             </div>
           </template>
@@ -1103,9 +1096,9 @@ onBeforeUnmount(() => {
                 <div class="mf-file-meta">
                   <span>{{ formatBytes(att.size) }}</span>
                   <span v-if="att.project_ref" class="mf-ref-tag">
-                    项目文件：{{ att.project_ref.rel_path }}
+                    {{ t("msg.projectFileRef", { path: att.project_ref.rel_path }) }}
                   </span>
-                  <span v-else class="mf-ref-tag">附件 ID：{{ att.attachment_id }}</span>
+                  <span v-else class="mf-ref-tag">{{ t("msg.attachmentId", { id: att.attachment_id }) }}</span>
                 </div>
               </div>
               <button
@@ -1113,7 +1106,7 @@ onBeforeUnmount(() => {
                 class="mf-mini-btn"
                 @click="store.openAttachmentOrProjectFile(att)"
               >
-                打开
+                {{ t("common.open") }}
               </button>
             </div>
           </div>
@@ -1131,7 +1124,7 @@ onBeforeUnmount(() => {
               :disabled="isButtonPending(msg, btn.command)"
               @click="store.clickInlineButton(msg, btn)"
             >
-              {{ isButtonPending(msg, btn.command) ? "执行中…" : btn.label }}
+              {{ isButtonPending(msg, btn.command) ? t("msg.running") : btn.label }}
             </button>
           </div>
         </div>
@@ -1188,11 +1181,11 @@ onBeforeUnmount(() => {
             <div class="mf-progress-title">
               {{ prog.displayName }} ·
               <span v-if="prog.cancelPhase === 'cancelling'" class="mf-cancel-badge cancelling">
-                正在取消…
+                {{ t("msg.cancelling") }}
               </span>
               <span v-else>{{ prog.text }}</span>
             </div>
-            <div class="mf-progress-sub">实时进度 · 已运行 {{ formatElapsed(prog.startedAt) }}</div>
+            <div class="mf-progress-sub">{{ t("msg.elapsed", { sec: formatElapsed(prog.startedAt) }) }}</div>
           </div>
         </div>
         <button
@@ -1201,12 +1194,12 @@ onBeforeUnmount(() => {
           :disabled="prog.cancelPhase === 'cancelling'"
           @click="store.cancelActiveExecution()"
         >
-          {{ prog.cancelPhase === "cancelling" ? "正在取消…" : "⏹ 中断" }}
+          {{ prog.cancelPhase === "cancelling" ? t("msg.cancelling") : t("msg.interruptBtn") }}
         </button>
       </div>
 
       <details v-if="prog.streamingReasoning" class="mf-reasoning-box" open>
-        <summary>💭 思考中（{{ prog.streamingReasoning.length }} 字）</summary>
+        <summary>{{ t("msg.streamingReasoningChars", { count: prog.streamingReasoning.length }) }}</summary>
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="mf-markdown mf-reasoning-body" v-html="renderStreamingMarkdown(prog.streamingReasoning)" />
       </details>
@@ -1220,17 +1213,17 @@ onBeforeUnmount(() => {
 
     <!-- Explicit Cancelled State Banner -->
     <div v-if="store.activeCancelPhase === 'cancelled'" class="mf-cancelled-pill">
-      ⏹ 已取消当前执行
+      {{ t("msg.cancelledBanner") }}
     </div>
   </div>
 
   <!-- Right-side Scroll Rail (outside message content viewport) -->
-  <div class="mf-scroll-rail" aria-label="对话快捷滚动">
+  <div class="mf-scroll-rail">
     <button
       type="button"
       class="mf-rail-btn"
       :disabled="!canScrollTop || renderedMessages.length === 0"
-      title="回到顶部"
+      :title="t('msg.scrollTop')"
       @click="scrollToTop"
     >
       ↑
@@ -1239,7 +1232,7 @@ onBeforeUnmount(() => {
       type="button"
       class="mf-rail-btn"
       :disabled="stickToBottom || renderedMessages.length === 0"
-      title="回到底部"
+      :title="t('msg.scrollBottom')"
       @click="scrollToBottom(true)"
     >
       ↓

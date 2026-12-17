@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const info = computed(() => store.appUpdateInfo);
 const progress = computed(() => store.appUpdateProgress);
@@ -59,11 +61,11 @@ function handleBackdropClick(): void {
         <div class="mf-update-header-title">
           <span class="mf-update-icon-badge">⬆</span>
           <div>
-            <h3>发现新版本 Mayflower v{{ info.latest_version }}</h3>
+            <h3>{{ t("appUpdate.title", { ver: info.latest_version }) }}</h3>
             <div class="mf-ops-subtitle">
-              <span>当前版本 v{{ info.current_version }}</span>
+              <span>{{ t("appUpdate.current", { ver: info.current_version }) }}</span>
               <span v-if="formatDate(info.published_at)">
-                · 发布于 {{ formatDate(info.published_at) }}
+                {{ t("appUpdate.published", { date: formatDate(info.published_at) }) }}
               </span>
             </div>
           </div>
@@ -72,7 +74,7 @@ function handleBackdropClick(): void {
           type="button"
           class="mf-icon-btn"
           :disabled="store.installingAppUpdate"
-          title="关闭"
+          :title="t('common.close')"
           @click="store.closeAppUpdateModal()"
         >
           ✕
@@ -84,40 +86,40 @@ function handleBackdropClick(): void {
           <div class="mf-update-ver-flow">
             <span class="mf-ver-badge">v{{ info.current_version }}</span>
             <span class="mf-update-arrow">→</span>
-            <span class="mf-ver-badge update">v{{ info.latest_version }} 最新正式版</span>
+            <span class="mf-ver-badge update">{{ t("appUpdate.latestBadge", { ver: info.latest_version }) }}</span>
             <span v-if="info.sha256" class="mf-ver-badge ok" :title="`SHA-256: ${info.sha256}`">
-              ✓ SHA-256 校验保护
+              {{ t("appUpdate.shaProtected") }}
             </span>
           </div>
           <div v-if="info.asset_name" class="mf-update-asset-meta">
-            <span>更新包：<code>{{ info.asset_name }}</code></span>
-            <span v-if="formatBytes(info.asset_size)">（{{ formatBytes(info.asset_size) }}）</span>
+            <span>{{ t("appUpdate.assetPkg") }} <code>{{ info.asset_name }}</code></span>
+            <span v-if="formatBytes(info.asset_size)">({{ formatBytes(info.asset_size) }})</span>
           </div>
           <div class="mf-muted" style="font-size: 11.5px">
-            升级过程会自动保留本地所有聊天记录、Bot 配置、项目与话题数据。
+            {{ t("appUpdate.preserveNote") }}
           </div>
         </div>
 
         <div class="mf-field">
           <div class="mf-update-notes-head">
-            <span>版本更新说明</span>
+            <span>{{ t("appUpdate.notesTitle") }}</span>
             <button
               type="button"
               class="mf-link-btn"
               @click="store.openAppReleasePage()"
             >
-              在 GitHub 查看发布页 ↗
+              {{ t("appUpdate.viewGithub") }}
             </button>
           </div>
           <pre class="mf-update-notes-box">{{
-            info.release_notes?.trim() || `${info.release_name || "新版本"} 正式发布，包含功能优化与体验改进。`
+            info.release_notes?.trim() || `Mayflower v${info.latest_version}`
           }}</pre>
         </div>
 
         <div v-if="store.installingAppUpdate || progress" class="mf-update-progress-card">
           <div class="mf-update-progress-top">
             <span class="mf-update-phase-msg">
-              {{ progress?.message || "正在准备更新…" }}
+              {{ progress?.message || t("appUpdate.preparing") }}
             </span>
             <span class="mf-update-pct">
               <template v-if="progressByteSummary">{{ progressByteSummary }} · </template>
@@ -136,7 +138,7 @@ function handleBackdropClick(): void {
           <div>❌ {{ store.appUpdateError }}</div>
           <div style="margin-top: 6px">
             <button type="button" class="mf-mini-btn" @click="store.openAppReleasePage()">
-              前往 GitHub Release 手动下载安装包 ↗
+              {{ t("appUpdate.manualDownload") }}
             </button>
           </div>
         </div>
@@ -149,7 +151,7 @@ function handleBackdropClick(): void {
           :disabled="store.installingAppUpdate"
           @click="store.openAppReleasePage()"
         >
-          GitHub 发布页
+          {{ t("appUpdate.githubPageBtn") }}
         </button>
         <div class="mf-spacer" />
         <button
@@ -158,7 +160,7 @@ function handleBackdropClick(): void {
           :disabled="store.installingAppUpdate"
           @click="store.closeAppUpdateModal()"
         >
-          稍后更新
+          {{ t("appUpdate.later") }}
         </button>
         <button
           type="button"
@@ -168,10 +170,10 @@ function handleBackdropClick(): void {
         >
           {{
             store.installingAppUpdate
-              ? "正在自动更新…"
+              ? t("appUpdate.updating")
               : info.can_auto_install
-                ? "⬆ 立即自动更新"
-                : "前往下载新版本 ↗"
+                ? t("appUpdate.updateNow")
+                : t("appUpdate.goDownload")
           }}
         </button>
       </div>

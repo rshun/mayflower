@@ -411,3 +411,57 @@ test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window trigge
   assert.ok(quoteOnlyPlan.turns[1].content.includes("触发该回复的原用户提问：本轮先看看"));
   assert.ok(quoteOnlyPlan.turns[1].content.includes("WINDOW_BODY_UNIQUE_777"));
 });
+
+test("2A cutoffMessageId keeps prior turns while isolating same-turn peer replies", () => {
+  const history = [
+    {
+      id: "u_prev",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "PRIOR_ROUND_QUESTION",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:00:00Z",
+    },
+    {
+      id: "b_prev_a",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "PRIOR_ROUND_ANSWER_A",
+      createdAt: "2026-12-17T01:01:00Z",
+    },
+    {
+      id: "u_curr",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "CURRENT_COMPARE_PROMPT",
+      apiRecipients: ["bot_a", "bot_b"],
+      createdAt: "2026-12-17T01:02:00Z",
+    },
+    {
+      id: "b_curr_a",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "SAME_TURN_REPLY_FROM_A_SHOULD_BE_HIDDEN",
+      createdAt: "2026-12-17T01:02:10Z",
+    },
+  ];
+
+  for (const peerPolicy of ["compact", "full"]) {
+    const planForB = buildContextPlan(history, "bot_b", CHAT, {
+      shareGroupContext: true,
+      peerPolicy,
+      cutoffMessageId: "u_curr",
+    });
+    const combined = planForB.turns.map((t) => t.content).join("\n");
+    assert.ok(combined.includes("PRIOR_ROUND_QUESTION"));
+    assert.ok(combined.includes("PRIOR_ROUND_ANSWER_A"));
+    assert.ok(combined.includes("CURRENT_COMPARE_PROMPT"));
+    assert.equal(combined.includes("SAME_TURN_REPLY_FROM_A_SHOULD_BE_HIDDEN"), false);
+  }
+});

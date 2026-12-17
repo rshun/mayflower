@@ -49,7 +49,7 @@ import {
   mergeSyncStates,
   sanitizeMessageForSync,
 } from "@/services/syncEngine";
-import { currentLocale, setLocale } from "@/i18n";
+import { currentLocale, setLocale, t } from "@/i18n";
 import {
   cancelApiChat,
   checkApiProfile,
@@ -160,6 +160,7 @@ import {
   setBotCursor,
   setLocalBotAutostart,
   setWebviewZoomNative,
+  setWindowTitleNative,
   startLocalBot,
   syncAppendDeviceOpsNative,
   syncMatchLocalReposNative,
@@ -371,7 +372,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.8.0");
+  const appVersion = ref<string>("0.8.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -785,6 +786,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const persisted = await loadWorkbenchState();
     const loaded = persisted || createInitialState();
     setLocale(loaded.locale === "en" ? "en" : "zh-CN");
+    void setWindowTitleNative(t("app.title"));
     if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
       themeMode.value = loaded.themeMode;
     } else {
@@ -1002,7 +1004,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.8.0").then((ver) => {
+    void getAppVersionNative("0.8.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1768,6 +1770,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       latestImages?: ApiImageInput[];
       activeSkillNames?: string[];
       overridePeerPolicy?: PeerReplyContextPolicy;
+      cutoffMessageId?: string;
     },
   ): Promise<void> {
     if (!bot.api) return;
@@ -1826,6 +1829,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         isPrivate: chatId.startsWith("dm:"),
         peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(chatId),
         budgetPreset: contextBudgetPreset.value,
+        cutoffMessageId: opts?.cutoffMessageId,
       });
       const turns = plan.turns;
       let pendingDelta = "";
@@ -2387,6 +2391,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
             overridePeerPolicy: opts?.overridePeerPolicy,
+            cutoffMessageId: localMsg.id,
           });
           return;
         }
@@ -2447,6 +2452,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
             overridePeerPolicy: opts?.overridePeerPolicy,
+            cutoffMessageId: localMsg.id,
           });
           if (
             openCodeLockTarget &&
@@ -4121,6 +4127,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function setUiLocale(next: UiLocale): Promise<void> {
     setLocale(next);
+    void setWindowTitleNative(t("app.title"));
     await saveState();
   }
 

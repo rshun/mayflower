@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   BotConfig,
@@ -15,6 +16,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const busyLifecycle = ref(false);
 const togglingAutostart = ref(false);
@@ -279,11 +281,11 @@ onBeforeUnmount(() => {
         <div class="mf-ops-title-wrap">
           <BotAvatar class="mf-ops-avatar" :bot-id="bot.id" />
           <div>
-            <h3>{{ bot.name }} — 实例运维控制台</h3>
+            <h3>{{ t("botOps.title", { name: bot.name }) }}</h3>
             <div class="mf-ops-subtitle">
               <span>127.0.0.1:{{ bot.port }}</span>
               <span v-if="runtime?.engine || bot.engine">
-                · 引擎 {{ runtime?.engine || bot.engine }}
+                {{ t("botOps.enginePrefix", { engine: runtime?.engine || bot.engine || "" }) }}
               </span>
               <span v-if="runtime?.version">· {{ runtime.version }}</span>
               <span v-if="runtime?.latencyMs">· {{ runtime.latencyMs }}ms</span>
@@ -292,7 +294,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="mf-ops-header-actions">
           <button type="button" class="mf-mini-btn" @click="emit('open-edit', bot)">
-            ⚙ 连接配置
+            {{ t("botOps.connConfig") }}
           </button>
           <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
         </div>
@@ -303,17 +305,17 @@ onBeforeUnmount(() => {
         <section class="mf-ops-card">
           <div class="mf-ops-card-head">
             <div class="mf-ops-status-line">
-              <span class="mf-ops-section-title">进程运行与生命周期</span>
+              <span class="mf-ops-section-title">{{ t("botOps.lifecycleTitle") }}</span>
               <span
                 class="mf-ops-status-pill"
                 :class="runtime?.status || 'offline'"
               >
                 {{
                   isOnline
-                    ? "● 运行中"
+                    ? t("botOps.statusOnline")
                     : isConnecting
-                      ? "◌ 启动连接中…"
-                      : "○ 已停止 / 离线"
+                      ? t("botOps.statusConnecting")
+                      : t("botOps.statusOffline")
                 }}
               </span>
             </div>
@@ -326,7 +328,7 @@ onBeforeUnmount(() => {
                 :disabled="busyLifecycle || isConnecting"
                 @click="handleStart"
               >
-                {{ isConnecting ? "正在启动…" : "▶ 启动实例" }}
+                {{ isConnecting ? t("botOps.starting") : t("botOps.startBtn") }}
               </button>
               <template v-if="isOnline">
                 <button
@@ -335,7 +337,7 @@ onBeforeUnmount(() => {
                   :disabled="busyLifecycle"
                   @click="handleRestart"
                 >
-                  🔄 平滑重启
+                  {{ t("botOps.restartBtn") }}
                 </button>
                 <button
                   type="button"
@@ -343,24 +345,23 @@ onBeforeUnmount(() => {
                   :disabled="busyLifecycle"
                   @click="handleStop"
                 >
-                  ⏹ 停止
+                  {{ t("botOps.stopBtn") }}
                 </button>
               </template>
             </div>
           </div>
 
           <div v-if="isManaged" class="mf-ops-meta-path" :title="bot.exePath">
-            托管程序：<code>{{ bot.exePath }}</code>
+            {{ t("botOps.managedExe") }} <code>{{ bot.exePath }}</code>
           </div>
           <div v-else class="mf-ops-hint-box">
-            当前实例未绑定本机 <code>instances.json</code> 托管路径（离线时无法由桌面端直接拉起进程）。可点击侧边栏
-            <strong>「🔍 扫描本机」</strong> 自动匹配本地安装向导部署的实例。
+            {{ t("botOps.unmanagedHint") }}
           </div>
 
           <div v-if="isManaged" class="mf-ops-autostart-row">
             <div>
-              <div class="mf-ops-autostart-title">开机无窗口自启动</div>
-              <div class="mf-muted">免管理员权限写入当前用户登录启动项，后台静默驻留无黑框</div>
+              <div class="mf-ops-autostart-title">{{ t("botOps.autostartTitle") }}</div>
+              <div class="mf-muted">{{ t("botOps.autostartDesc") }}</div>
             </div>
             <button
               type="button"
@@ -370,7 +371,7 @@ onBeforeUnmount(() => {
               @click="handleToggleAutostart"
             >
               <span class="mf-switch-knob" />
-              <span class="mf-switch-label">{{ bot.autoStart ? "已开启" : "已关闭" }}</span>
+              <span class="mf-switch-label">{{ bot.autoStart ? t("settings.notificationsOn") : t("settings.notificationsOff") }}</span>
             </button>
           </div>
         </section>
@@ -378,19 +379,19 @@ onBeforeUnmount(() => {
         <!-- Card 2: Online Version Check & Atomic Upgrade -->
         <section class="mf-ops-card">
           <div class="mf-ops-card-head">
-            <span class="mf-ops-section-title">在线检查与一键原子更新</span>
+            <span class="mf-ops-section-title">{{ t("botOps.upgradeTitle") }}</span>
             <button
               type="button"
               class="mf-mini-btn"
               :disabled="upgradeBusy"
               @click="handleCheckUpgrade"
             >
-              {{ checkingUpgrade ? "检查中…" : "🔍 检查更新" }}
+              {{ checkingUpgrade ? t("sidebar.checkingUpdate") : t("settings.checkUpdateBtn") }}
             </button>
           </div>
 
           <div v-if="!isOnline" class="mf-muted">
-            请先启动并连接该 Bot 实例后再在线检查版本与执行热更新。
+            {{ t("botOps.upgradeNeedOnline") }}
           </div>
 
           <div v-else-if="upgradeError" class="mf-ops-alert error">
@@ -401,20 +402,20 @@ onBeforeUnmount(() => {
             <div class="mf-upgrade-grid">
               <div class="mf-upgrade-item">
                 <div class="mf-upgrade-name">
-                  <span>agent-bot 核心</span>
+                  <span>{{ t("botOps.coreName") }}</span>
                   <span
                     v-if="upgradeInfo.bot_update_available"
                     class="mf-ver-badge update"
                   >
-                    可更新
+                    {{ t("botOps.updatable") }}
                   </span>
-                  <span v-else-if="upgradeInfo.bot_is_dev" class="mf-ver-badge">开发版</span>
-                  <span v-else class="mf-ver-badge ok">最新</span>
+                  <span v-else-if="upgradeInfo.bot_is_dev" class="mf-ver-badge">{{ t("botOps.devBuild") }}</span>
+                  <span v-else class="mf-ver-badge ok">{{ t("common.latest") }}</span>
                 </div>
                 <div class="mf-upgrade-ver">
-                  当前 <code>{{ upgradeInfo.bot_current || "未知" }}</code>
+                  <code>{{ upgradeInfo.bot_current || t("common.unknown") }}</code>
                   <span v-if="upgradeInfo.bot_latest">
-                    → 最新 <code>{{ upgradeInfo.bot_latest }}</code>
+                    → <code>{{ upgradeInfo.bot_latest }}</code>
                   </span>
                 </div>
                 <div v-if="upgradeInfo.bot_error" class="mf-upgrade-note warn">
@@ -427,22 +428,22 @@ onBeforeUnmount(() => {
 
               <div v-if="upgradeInfo.cli_supported" class="mf-upgrade-item">
                 <div class="mf-upgrade-name">
-                  <span>{{ upgradeInfo.cli_display || "底层引擎 CLI" }}</span>
-                  <span v-if="upgradeInfo.cli_error" class="mf-ver-badge">检查失败</span>
+                  <span>{{ upgradeInfo.cli_display || t("botOps.cliFallbackName") }}</span>
+                  <span v-if="upgradeInfo.cli_error" class="mf-ver-badge">{{ t("botOps.checkFailed") }}</span>
                   <span
                     v-else-if="upgradeInfo.cli_update_available"
                     class="mf-ver-badge update"
                   >
-                    可更新
+                    {{ t("botOps.updatable") }}
                   </span>
-                  <span v-else-if="directCLI" class="mf-ver-badge">按需检查</span>
-                  <span v-else-if="!upgradeInfo.cli_latest" class="mf-ver-badge">未知</span>
-                  <span v-else class="mf-ver-badge ok">最新</span>
+                  <span v-else-if="directCLI" class="mf-ver-badge">{{ t("botOps.onDemand") }}</span>
+                  <span v-else-if="!upgradeInfo.cli_latest" class="mf-ver-badge">{{ t("common.unknown") }}</span>
+                  <span v-else class="mf-ver-badge ok">{{ t("common.latest") }}</span>
                 </div>
                 <div class="mf-upgrade-ver">
-                  当前 <code>{{ upgradeInfo.cli_current || "未知" }}</code>
+                  <code>{{ upgradeInfo.cli_current || t("common.unknown") }}</code>
                   <span v-if="upgradeInfo.cli_latest">
-                    → 最新 <code>{{ upgradeInfo.cli_latest }}</code>
+                    → <code>{{ upgradeInfo.cli_latest }}</code>
                   </span>
                 </div>
                 <div v-if="upgradeInfo.cli_error" class="mf-upgrade-note warn">
@@ -462,7 +463,7 @@ onBeforeUnmount(() => {
                 :disabled="upgradeBusy || !hasAnyUpdate"
                 @click="handleRunUpgrade(canUpdateBot ? (canUpdateCLI ? 'all' : 'bot') : 'cli')"
               >
-                {{ runningUpgrade === "all" ? "正在升级…" : "⬆ 一键升级全部" }}
+                {{ runningUpgrade === "all" ? t("botOps.upgrading") : t("botOps.upgradeAll") }}
               </button>
               <button
                 type="button"
@@ -472,7 +473,7 @@ onBeforeUnmount(() => {
                 "
                 @click="handleRunUpgrade('bot')"
               >
-                {{ runningUpgrade === "bot" ? "正在升级 Bot…" : "仅升级 Bot" }}
+                {{ runningUpgrade === "bot" ? t("botOps.upgradingBot") : t("botOps.upgradeBotOnly") }}
               </button>
               <button
                 v-if="upgradeInfo.cli_supported"
@@ -481,15 +482,17 @@ onBeforeUnmount(() => {
                 :disabled="upgradeBusy || !(canUpdateCLI || (directCLI && upgradeInfo.cli_writable && !upgradeInfo.cli_error))"
                 @click="handleRunUpgrade('cli')"
               >
-                {{ runningUpgrade === "cli" ? "正在更新 CLI…" : directCLI ? "按需检查并安装（如有更新）" : "仅升级 CLI" }}
+                {{ runningUpgrade === "cli" ? t("botOps.upgradingCli") : directCLI ? t("botOps.upgradeCliDemand") : t("botOps.upgradeCliOnly") }}
               </button>
               <span
                 v-if="upgradeInfo.auto_upgrade"
                 class="mf-muted"
                 style="margin-left: auto"
               >
-                每日自动升级：{{
-                  upgradeInfo.auto_clock || upgradeInfo.auto_upgrade_clock || "已启用"
+                {{
+                  t("botOps.autoUpgradeDaily", {
+                    clock: upgradeInfo.auto_clock || upgradeInfo.auto_upgrade_clock || t("common.enabled"),
+                  })
                 }}
               </span>
             </div>
@@ -503,7 +506,7 @@ onBeforeUnmount(() => {
         <!-- Card 2.5: Quick MCP & Skill Inspection / Management -->
         <section class="mf-ops-card">
           <div class="mf-ops-card-head">
-            <span class="mf-ops-section-title">🔌 MCP 与 Skill 快捷管理</span>
+            <span class="mf-ops-section-title">{{ t("botOps.extCardTitle") }}</span>
             <div class="mf-ops-btn-group">
               <button
                 type="button"
@@ -511,7 +514,7 @@ onBeforeUnmount(() => {
                 :disabled="!isOnline"
                 @click="sendQuickCommandToDm('/mcp list')"
               >
-                查看 MCP 列表
+                {{ t("botOps.mcpListBtn") }}
               </button>
               <button
                 type="button"
@@ -519,7 +522,7 @@ onBeforeUnmount(() => {
                 :disabled="!isOnline"
                 @click="sendQuickCommandToDm('/mcp doctor')"
               >
-                MCP 握手诊断
+                {{ t("botOps.mcpDoctorBtn") }}
               </button>
               <button
                 type="button"
@@ -527,24 +530,23 @@ onBeforeUnmount(() => {
                 :disabled="!isOnline"
                 @click="sendQuickCommandToDm('/status')"
               >
-                查看完整状态
+                {{ t("botOps.fullStatusBtn") }}
               </button>
             </div>
           </div>
           <div class="mf-ops-hint-box">
-            可在私聊通过 <code>/mcp add &lt;名称&gt; &lt;URL&gt;</code> 或
-            <code>/mcp add &lt;名称&gt; -- &lt;命令&gt;</code> 动态增删底层引擎 MCP；Skill 目录由对应引擎自动加载（Codex：<code>~/.codex/skills</code>，Antigravity：<code>~/.gemini/config/skills</code>，项目级：<code>.agents/skills</code> / <code>AGENTS.md</code>）。
+            {{ t("botOps.extCardHint") }}
           </div>
         </section>
 
         <!-- Card 3: Tail Log Viewer -->
         <section class="mf-ops-card">
           <div class="mf-ops-card-head">
-            <span class="mf-ops-section-title">运行日志预览（尾部 32 KB）</span>
+            <span class="mf-ops-section-title">{{ t("botOps.logTitle") }}</span>
             <div class="mf-ops-log-tools">
               <label v-if="bot.logPath" class="mf-checkbox-line" style="font-size: 12px">
                 <input v-model="autoRefreshLog" type="checkbox" />
-                <span>自动刷新</span>
+                <span>{{ t("botOps.logAutoRefresh") }}</span>
               </label>
               <button
                 type="button"
@@ -552,7 +554,7 @@ onBeforeUnmount(() => {
                 :disabled="!bot.logPath || loadingLog"
                 @click="loadLog(false)"
               >
-                {{ loadingLog ? "读取中…" : "↻ 刷新" }}
+                {{ loadingLog ? t("botOps.logLoading") : `↻ ${t("common.refresh")}` }}
               </button>
               <button
                 type="button"
@@ -560,28 +562,28 @@ onBeforeUnmount(() => {
                 :disabled="!logContent"
                 @click="copyLog"
               >
-                {{ logCopied ? "✅ 已复制" : "📋 复制" }}
+                {{ logCopied ? `✅ ${t("common.copied")}` : `📋 ${t("common.copy")}` }}
               </button>
             </div>
           </div>
 
           <div v-if="bot.logPath" class="mf-ops-meta-path" :title="bot.logPath">
-            日志文件：<code>{{ bot.logPath }}</code>
+            {{ t("botOps.logPath") }} <code>{{ bot.logPath }}</code>
           </div>
 
           <div v-if="!bot.logPath" class="mf-muted">
-            当前实例未关联本地 <code>bot.log</code> 路径，请先点击“扫描本机”同步实例清单。
+            {{ t("botOps.logMissing") }}
           </div>
           <div v-else-if="logError" class="mf-ops-alert error">❌ {{ logError }}</div>
           <pre v-else ref="logBoxRef" class="mf-ops-log-box">{{
-            logContent || "（暂无日志输出，启动实例后将在此显示最新运行日志）"
+            logContent || t("botOps.logEmpty")
           }}</pre>
         </section>
       </div>
 
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn" @click="emit('close')">关闭</button>
+        <button type="button" class="mf-btn" @click="emit('close')">{{ t("common.close") }}</button>
       </div>
     </div>
   </div>

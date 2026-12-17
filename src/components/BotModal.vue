@@ -478,7 +478,7 @@ async function handleDelete(): Promise<void> {
           <div v-if="localProbeServices.length > 0" class="mf-local-probe-list">
             <div v-for="svc in localProbeServices" :key="svc.provider" class="mf-local-probe-row">
               <strong>{{ svc.label }}</strong>
-              <span v-if="!svc.reachable" class="mf-muted">未启动</span>
+              <span v-if="!svc.reachable" class="mf-muted">{{ t("bot.notRunning") }}</span>
               <template v-else-if="svc.models.length > 0">
                 <button
                   v-for="m in svc.models.slice(0, 6)"
@@ -496,25 +496,25 @@ async function handleDelete(): Promise<void> {
                 class="mf-mini-btn"
                 @click="applyLocalProbeSelection(svc)"
               >
-                选用此服务
+                {{ t("bot.useService") }}
               </button>
             </div>
           </div>
         </div>
 
         <div class="mf-field">
-          <label>Bot 名称</label>
-          <input v-model="name" type="text" class="mf-input" placeholder="例如 Codex / Antigravity / DeepSeek" />
+          <label>{{ t("bot.nameLabel") }}</label>
+          <input v-model="name" type="text" class="mf-input" :placeholder="t('bot.namePlaceholder')" />
         </div>
 
         <div class="mf-field-grid">
           <div class="mf-field">
-            <label>头像 Emoji</label>
+            <label>{{ t("bot.avatarLabel") }}</label>
             <div class="mf-avatar-field-row">
               <button
                 type="button"
                 class="mf-avatar-pick-btn"
-                title="点击从图标库选择头像"
+                :title="t('bot.avatarPickTitle')"
                 :aria-expanded="avatarPickerOpen"
                 @click="avatarPickerOpen = !avatarPickerOpen"
               >
@@ -531,22 +531,22 @@ async function handleDelete(): Promise<void> {
             </div>
           </div>
           <div class="mf-field">
-            <label>主题色</label>
+            <label>{{ t("bot.colorLabel") }}</label>
             <input v-model="color" type="color" class="mf-input-color" />
           </div>
           <div v-if="profile" class="mf-field">
-            <label>群聊点名标识（不含 @）</label>
-            <input v-model="handle" class="mf-input" placeholder="例如 analyst" />
+            <label>{{ t("bot.handleLabel") }}</label>
+            <input v-model="handle" class="mf-input" :placeholder="t('bot.handlePlaceholder')" />
           </div>
           <div v-else class="mf-field">
-            <label>本机端口 (127.0.0.1)</label>
+            <label>{{ t("bot.portLabel") }}</label>
             <input v-model.number="port" type="number" min="1024" max="65535" class="mf-input" />
           </div>
         </div>
 
         <IconPickerPopover
           v-if="avatarPickerOpen"
-          title="选择 Bot 头像"
+          :title="t('bot.avatarPickerTitle')"
           :selected="avatar"
           default-category="dev"
           @select="
@@ -561,13 +561,13 @@ async function handleDelete(): Promise<void> {
         <!-- Direct CLI Mode -->
         <template v-if="direct">
           <div class="mf-field">
-            <label>指定模型（留空使用 CLI 默认模型）</label>
+            <label>{{ t("bot.directModelLabel") }}</label>
             <div class="mf-inline-row">
               <input
                 v-model="model"
                 class="mf-input"
                 autocomplete="off"
-                placeholder="留空则沿用本机 CLI 默认模型"
+                :placeholder="t('bot.directModelPlaceholder')"
               />
               <button
                 type="button"
@@ -575,7 +575,7 @@ async function handleDelete(): Promise<void> {
                 :disabled="fetchingModels"
                 @click="handleFetchModels"
               >
-                {{ fetchingModels ? "拉取中…" : "拉取模型" }}
+                {{ fetchingModels ? t("bot.directFetching") : t("bot.directFetchBtn") }}
               </button>
             </div>
             <select
@@ -584,13 +584,13 @@ async function handleDelete(): Promise<void> {
               class="mf-input mf-model-select"
               @change="model = ($event.target as HTMLSelectElement).value"
             >
-              <option value="">使用 CLI 默认模型</option>
+              <option value="">{{ t("bot.directDefaultOpt") }}</option>
               <option v-for="m in candidateModels" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
 
           <div v-if="mode === 'opencode'" class="mf-field">
-            <label>OpenCode 执行模式</label>
+            <label>{{ t("bot.opencodeModeLabel") }}</label>
             <div class="mf-segmented-row">
               <button
                 type="button"
@@ -598,7 +598,7 @@ async function handleDelete(): Promise<void> {
                 :class="{ active: directMode === 'plan' }"
                 @click="directMode = 'plan'"
               >
-                🔒 plan（只读规划，默认）
+                {{ t("bot.opencodePlan") }}
               </button>
               <button
                 type="button"
@@ -606,7 +606,7 @@ async function handleDelete(): Promise<void> {
                 :class="{ active: directMode === 'build' }"
                 @click="directMode = 'build'"
               >
-                ⚠ build（可写执行）
+                {{ t("bot.opencodeBuild") }}
               </button>
             </div>
             <div
@@ -616,20 +616,20 @@ async function handleDelete(): Promise<void> {
             >
               <label class="mf-checkbox-line">
                 <input v-model="buildModeConfirmed" type="checkbox" />
-                <span>我确认允许 OpenCode 在已绑定项目工作目录内执行修改操作（受项目并发写锁与本机 CLI 审批边界约束）</span>
+                <span>{{ t("bot.opencodeBuildConfirm") }}</span>
               </label>
             </div>
           </div>
 
           <div class="mf-ops-hint-box">
-            请先在本机官方 CLI 登录。私聊直接发送，群聊仅在 @点名时发送。
+            {{ t("bot.directHintPrefix") }}
             <template v-if="mode === 'opencode' && directMode === 'build'">
-              当前已选 <strong>build 可写模式</strong>：仅可在已绑定项目目录的话题中使用，发送时自动申请项目写锁，并严格遵循本机 OpenCode 自身权限审批。
+              {{ t("bot.directHintBuild") }}
             </template>
             <template v-else>
-              Mayflower 以只读 / Plan 边界调用 CLI（若话题绑定了项目目录则在该目录只读运行，否则在独立空目录运行），<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限），也支持通过 <code>@</code> 读取当前目录文件。
+              {{ t("bot.directHintPlan") }}
             </template>
-            发送内容含文字、引用及本话题近期对话，可能联网、保存记录或消耗额度；请仅使用本人获授权的账号、模型和扩展，并遵守对应服务商条款。
+            {{ t("bot.directHintRisk") }}
           </div>
         </template>
 
@@ -639,7 +639,7 @@ async function handleDelete(): Promise<void> {
             v-if="mode === 'compatible' || mode === 'anthropic' || isLocalModel"
             class="mf-field"
           >
-            <label>接口根地址 (Base URL)</label>
+            <label>{{ t("bot.baseUrlLabel") }}</label>
             <input
               v-model="baseUrl"
               type="url"
@@ -652,7 +652,7 @@ async function handleDelete(): Promise<void> {
                     ? 'http://127.0.0.1:11434/v1'
                     : mode === 'lmstudio'
                       ? 'http://127.0.0.1:1234/v1'
-                      : 'https://api.example.com/v1（本机测试可用 http://127.0.0.1:PORT/v1）'
+                      : 'https://api.example.com/v1'
               "
             />
           </div>
@@ -660,7 +660,7 @@ async function handleDelete(): Promise<void> {
           <div v-if="baseUrlChangedWithSavedSecret" class="mf-danger-confirm-box">
             <label class="mf-checkbox-line">
               <input v-model="urlChangeConfirmed" type="checkbox" />
-              <span>接口地址已变更，我确认将已保存的 API 密钥发送至新地址</span>
+              <span>{{ t("bot.baseUrlChanged") }}</span>
             </label>
           </div>
 
@@ -701,8 +701,8 @@ async function handleDelete(): Promise<void> {
 
           <div v-else-if="authMode === 'stored'" class="mf-field">
             <div class="mf-label-row">
-              <label>API 密钥</label>
-              <span v-if="hasSavedSecret" class="mf-secret-badge">✓ 已加密保存（不回显明文）</span>
+              <label>{{ t("bot.apiKeyLabel") }}</label>
+              <span v-if="hasSavedSecret" class="mf-secret-badge">{{ t("bot.secretSaved") }}</span>
             </div>
             <div class="mf-inline-row">
               <input
@@ -710,7 +710,7 @@ async function handleDelete(): Promise<void> {
                 type="password"
                 class="mf-input"
                 autocomplete="new-password"
-                :placeholder="hasSavedSecret ? '已保存（如需覆盖请重新输入）' : '输入 API Key，将通过系统加密保存'"
+                :placeholder="hasSavedSecret ? t('bot.secretPlaceholderEdit') : t('bot.secretPlaceholderNew')"
               />
               <button
                 v-if="hasSavedSecret"
@@ -718,13 +718,13 @@ async function handleDelete(): Promise<void> {
                 class="mf-mini-btn danger"
                 @click="handleClearSecret"
               >
-                清除密钥
+                {{ t("bot.clearSecret") }}
               </button>
             </div>
           </div>
 
           <div v-else class="mf-field">
-            <label>密钥环境变量名（不要输入明文密钥）</label>
+            <label>{{ t("bot.keyEnvLabel") }}</label>
             <input
               v-model="keyEnv"
               class="mf-input"
@@ -735,13 +735,13 @@ async function handleDelete(): Promise<void> {
           </div>
 
           <div class="mf-field">
-            <label>模型 ID</label>
+            <label>{{ t("bot.modelIdLabel") }}</label>
             <div class="mf-inline-row">
               <input
                 v-model="model"
                 class="mf-input"
                 autocomplete="off"
-                placeholder="填写服务商模型 ID，或点击右侧拉取"
+                :placeholder="t('bot.modelIdInputPlaceholder')"
               />
               <button
                 type="button"
@@ -758,7 +758,7 @@ async function handleDelete(): Promise<void> {
               class="mf-input mf-model-select"
               @change="model = ($event.target as HTMLSelectElement).value"
             >
-              <option value="" disabled>选择已拉取的候选模型…</option>
+              <option value="" disabled>{{ t("bot.selectCandidateModel") }}</option>
               <option v-for="m in candidateModels" :key="m" :value="m">{{ m }}</option>
             </select>
           </div>
@@ -772,7 +772,7 @@ async function handleDelete(): Promise<void> {
               max="32768"
               step="512"
               class="mf-input"
-              placeholder="例如 2048 或 4096（留空不启用）"
+              :placeholder="t('bot.thinkingBudgetPlaceholder')"
             />
           </div>
 
@@ -784,43 +784,39 @@ async function handleDelete(): Promise<void> {
               {{ t("bot.localKeylessHint") }}
             </template>
             <template v-else-if="mode === 'compatible'">
-              自动向 Base URL 补全 <code>/chat/completions</code> 与 <code>/models</code>。
-              <template v-if="authMode === 'env' && !baseUrl.trim()">
-                未填 Base URL 时将读取环境变量 <code>{{ keyEnv.trim().replace(/_API_KEY$/, "") }}_BASE_URL</code>。
-              </template>
+              {{ t("bot.compatibleUrlHint") }}
             </template>
-            <template v-else>使用 <code>https://api.deepseek.com</code> 官方接口。</template>
-            密钥仅在本机通过系统凭据能力（Windows DPAPI / macOS Keychain）加密保存或由环境变量读取，不会明文写入配置或日志。
-            私聊直接发送，群聊仅在 @点名时发送；服务商会收到文字、引用、本话题与该 Bot 的近期对话，以及你主动上传或通过 <code>@</code> 引用的项目文件（默认自动排除 <code>.env</code>/密钥等敏感文件），可能产生费用。
+            <template v-else>{{ t("bot.deepseekUrlHint") }}</template>
+            {{ t("bot.apiStorageHint") }}
           </div>
         </template>
 
         <div v-else class="mf-field">
-          <label>桌面通道认证 Token (DESKTOP_TOKEN)</label>
+          <label>{{ t("bot.desktopTokenLabel") }}</label>
           <input
             v-model="token"
             type="password"
             class="mf-input"
-            placeholder="填入该 agent-bot 实例配置的 DESKTOP_TOKEN"
+            :placeholder="t('bot.desktopTokenPlaceholder')"
           />
         </div>
 
         <label class="mf-checkbox-line">
           <input v-model="enabled" type="checkbox" />
-          <span>{{ profile ? "启用 Bot" : "启用自动连接" }}</span>
+          <span>{{ profile ? t("bot.enableBot") : t("bot.enableAutoConnect") }}</span>
         </label>
 
         <div v-if="editingBot?.exePath" class="mf-ops-hint-box">
-          已绑定本地托管实例：<code>{{ editingBot.exePath }}</code>
+          {{ t("bot.boundManaged") }} <code>{{ editingBot.exePath }}</code>
         </div>
 
         <div v-if="profile" class="mf-field">
-          <label>默认 System Prompt（可选，会被当前会话预设覆盖）</label>
+          <label>{{ t("bot.defaultSysPrompt") }}</label>
           <textarea
             v-model="systemPrompt"
             rows="2"
             class="mf-input"
-            placeholder="例如：请用中文简洁回复，优先给出结论和可执行代码"
+            :placeholder="t('bot.defaultSysPromptPlaceholder')"
           />
         </div>
 
@@ -837,11 +833,11 @@ async function handleDelete(): Promise<void> {
           class="mf-btn"
           @click="emit('open-ops', editingBot.id)"
         >
-          🛠 运维 / 日志 / 更新
+          {{ t("bot.opsBtn") }}
         </button>
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" :disabled="testing" @click="testConnection">
-          {{ testing ? t("common.loading") : profile ? "检查环境" : "测试连接" }}
+          {{ testing ? t("common.loading") : profile ? t("bot.checkEnvBtn") : t("bot.testConnBtn") }}
         </button>
         <button type="button" class="mf-btn primary" @click="handleSubmit">{{ t("common.save") }}</button>
       </div>

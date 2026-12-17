@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { useI18n, type I18nKey } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
 import { listApiModels, pickLocalDirectory } from "@/utils/nativeBridge";
@@ -10,7 +11,25 @@ import { displayBotModelLabel, isDirect, isDirectModelDefault, validateDirectMod
 const props = defineProps<{ open: boolean; editingProject?: ProjectItem | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
+const ICON_CAT_KEY: Record<string, I18nKey> = {
+  dev: "iconCat.dev",
+  ai: "iconCat.ai",
+  topic: "iconCat.topic",
+  ops: "iconCat.ops",
+  mood: "iconCat.mood",
+  hands: "iconCat.hands",
+  business: "iconCat.business",
+  finance: "iconCat.finance",
+  shopping: "iconCat.shopping",
+  animals: "iconCat.animals",
+  nature: "iconCat.nature",
+  food: "iconCat.food",
+  travel: "iconCat.travel",
+  fun: "iconCat.fun",
+};
+
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const name = ref("");
 const nameInput = ref<HTMLInputElement | null>(null);
@@ -198,7 +217,10 @@ async function handleSave(): Promise<void> {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-modal-project">
       <div class="mf-modal-header">
-        <h3>{{ editingProject ? "工作项目设置" : "新建工作项目" }} · {{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
+        <h3>
+          {{ editingProject ? t("projectModal.titleEdit") : t("projectModal.titleNew") }} ·
+          {{ store.isPrivate ? (store.activeBot?.name || "Bot") : store.group.name }}
+        </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
@@ -206,22 +228,21 @@ async function handleSave(): Promise<void> {
         <div class="mf-project-modal-grid">
           <div class="mf-project-col-left">
             <div class="mf-field">
-              <label for="project-name">项目图标与名称</label>
+              <label for="project-name">{{ t("projectModal.iconAndName") }}</label>
               <div class="mf-project-title-row">
                 <input
                   v-model="icon"
                   type="text"
-                  aria-label="项目图标"
+                  :aria-label="t('projectModal.iconAndName')"
                   @focus="($event.target as HTMLInputElement).select()"
                   class="mf-input mf-project-icon-input"
-                  title="输入任意 Emoji 或从下方分类选择"
                 />
                 <input
                   id="project-name"
                   v-model="name"
                   type="text"
                   class="mf-input"
-                  placeholder="项目名称，例如 mayflower-app"
+                  :placeholder="t('projectModal.namePlaceholder')"
                   ref="nameInput"
                 />
               </div>
@@ -235,7 +256,7 @@ async function handleSave(): Promise<void> {
                   :class="{ active: activeIconCat === cat.id }"
                   @click="activeIconCat = cat.id"
                 >
-                  {{ cat.label }}
+                  {{ ICON_CAT_KEY[cat.id] ? t(ICON_CAT_KEY[cat.id]) : cat.label }}
                 </button>
               </div>
               <div class="mf-modal-icon-strip">
@@ -254,39 +275,39 @@ async function handleSave(): Promise<void> {
             </div>
 
             <div class="mf-field">
-              <label>绑定本机工作目录（作为本项目文件相对路径根目录）</label>
+              <label>{{ t("projectModal.workDirLabel") }}</label>
               <div class="mf-input-with-btn">
                 <input
                   v-model="workDir"
                   type="text"
                   class="mf-input"
-                  placeholder="绝对路径，例如 /Users/you/src/project 或 C:\\src\\project"
+                  :placeholder="t('projectModal.workDirPlaceholder')"
                 />
-                <button type="button" class="mf-btn" @click="browseWorkDir">选择目录</button>
+                <button type="button" class="mf-btn" @click="browseWorkDir">{{ t("common.browse") }}</button>
               </div>
               <div v-if="!workDir.trim() && editingProject?.repoHint" class="mf-muted">
-                原导出仓库名：<code>{{ editingProject.repoHint }}</code>，请选择本机对应目录以启用 <code>@文件</code> 与写锁。
+                {{ t("projectModal.repoHintNote", { hint: editingProject.repoHint }) }}
               </div>
             </div>
 
             <div class="mf-field">
               <div class="mf-label-row">
-                <label>项目级可写目录边界（每行一个绝对路径，留空表示仅只读）</label>
+                <label>{{ t("projectModal.writeDirsLabel") }}</label>
                 <button type="button" class="mf-mini-btn" @click="addWorkDirToWritable">
-                  + 将工作目录加入可写边界
+                  {{ t("projectModal.addWriteDir") }}
                 </button>
               </div>
               <textarea
                 v-model="writeDirsText"
                 rows="3"
                 class="mf-textarea-field"
-                placeholder="仅列入此名单的目录允许 Bot 写入，不同项目之间完全隔离"
+                :placeholder="t('projectModal.writeDirsPlaceholder')"
               />
             </div>
 
             <div class="mf-field">
               <div class="mf-label-row">
-                <label>🧠 项目级默认模型（本项目下所有话题继承）</label>
+                <label>{{ t("projectModal.modelsTitle") }}</label>
               </div>
               <div v-if="scopedApiBots.length > 0" class="mf-project-models-list">
                 <div v-for="bot in scopedApiBots" :key="bot.id" class="mf-project-model-row">
@@ -318,9 +339,9 @@ async function handleSave(): Promise<void> {
                       "
                     >
                       <option :value="MODEL_INHERIT">
-                        跟随 Bot 默认（{{ displayBotModelLabel(bot.api!) }}）
+                        {{ t("projectModal.followBotDefault", { label: displayBotModelLabel(bot.api!) }) }}
                       </option>
-                      <option v-if="isDirect(bot.api!.provider)" value="">CLI 默认模型</option>
+                      <option v-if="isDirect(bot.api!.provider)" value="">{{ t("header.cliDefaultModel") }}</option>
                       <option
                         v-for="m in bot.api?.cachedModels ?? []"
                         :key="m"
@@ -328,20 +349,20 @@ async function handleSave(): Promise<void> {
                       >
                         {{ m }}
                       </option>
-                      <option value="__custom__">自定义模型 ID…</option>
+                      <option value="__custom__">{{ t("projectModal.customModel") }}</option>
                     </select>
                     <input
                       v-if="projectModelDrafts[bot.id] !== MODEL_INHERIT"
                       v-model="projectModelDrafts[bot.id]"
                       type="text"
                       class="mf-input mf-project-model-input"
-                      :placeholder="isDirect(bot.api!.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                      :placeholder="isDirect(bot.api!.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
                     />
                     <button
                       type="button"
                       class="mf-mini-btn"
                       :disabled="refreshingBotModels[bot.id]"
-                      title="刷新可用模型列表"
+                      :title="t('common.refresh')"
                       @click="refreshProjectBotModels(bot)"
                     >
                       {{ refreshingBotModels[bot.id] ? "…" : "↻" }}
@@ -350,30 +371,30 @@ async function handleSave(): Promise<void> {
                 </div>
               </div>
               <div v-else class="mf-muted">
-                当前作用域暂无直连/API Bot（本地托管 agent-bot 请在对话中通过 /model 指令切换模型）。
+                {{ t("projectModal.noDirectApiBots") }}
               </div>
             </div>
 
             <label v-if="editingProject" class="mf-checkbox-line">
               <input v-model="archived" type="checkbox" />
-              <span>归档该项目</span>
+              <span>{{ t("projectModal.archiveCheck") }}</span>
             </label>
           </div>
 
           <div class="mf-project-col-right">
             <div class="mf-field mf-project-bg-field">
               <div class="mf-label-row">
-                <label for="project-bg-input">项目级背景说明（本项目下所有“话题”自动继承）</label>
-                <span class="mf-muted">{{ bgLineCount }} 行 · {{ bgCharCount }} 字</span>
+                <label for="project-bg-input">{{ t("projectModal.bgLabel") }}</label>
+                <span class="mf-muted">{{ t("projectModal.bgMeta", { lines: bgLineCount, chars: bgCharCount }) }}</span>
               </div>
               <textarea
                 id="project-bg-input"
                 v-model="background"
                 class="mf-textarea-field mf-project-bg-textarea"
-                placeholder="填写架构约定、代码风格、业务背景、开发分支规范或 Skill/MCP 约束等共享上下文…"
+                :placeholder="t('projectModal.bgPlaceholder')"
               />
               <div class="mf-muted">
-                提示：在各话题顶部可通过「📎 项目背景: 开/关」按需控制是否随提问发送给模型。
+                {{ t("projectModal.bgHint") }}
               </div>
             </div>
           </div>
@@ -382,17 +403,17 @@ async function handleSave(): Promise<void> {
 
       <div class="mf-modal-footer">
         <template v-if="editingProject">
-          <button type="button" class="mf-btn" @click="handleExport">📤 导出 JSON</button>
+          <button type="button" class="mf-btn" @click="handleExport">{{ t("projectModal.exportJson") }}</button>
           <button type="button" class="mf-btn" @click="handleQuickArchiveToggle">
-            {{ editingProject.archived ? "↩ 取消归档" : "📦 归档" }}
+            {{ editingProject.archived ? `↩ ${t("sidebar.projActionUnarchive")}` : `📦 ${t("sidebar.projActionArchive")}` }}
           </button>
           <button type="button" class="mf-btn danger" @click="handleDeleteProject">
-            {{ confirmingDelete ? "⚠️ 确认删除项目（不删磁盘文件）" : "🗑 删除" }}
+            {{ confirmingDelete ? t("projectModal.confirmDeleteBtn") : `🗑 ${t("common.delete")}` }}
           </button>
         </template>
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn" @click="emit('close')">取消</button>
-        <button type="button" class="mf-btn primary" @click="handleSave">保存</button>
+        <button type="button" class="mf-btn" @click="emit('close')">{{ t("common.cancel") }}</button>
+        <button type="button" class="mf-btn primary" @click="handleSave">{{ t("common.save") }}</button>
       </div>
     </div>
   </div>

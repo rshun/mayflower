@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import {
   dedupeProjectName,
@@ -14,6 +15,7 @@ const props = defineProps<{ open: boolean; initialTab?: "scan" | "bundle" }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const modalTab = ref<"scan" | "bundle">("scan");
 const loading = ref(false);
@@ -271,22 +273,20 @@ watch(
     <div class="mf-modal mf-modal-ops">
       <div class="mf-modal-header">
         <div>
-          <h3>📥 导入工作项目到{{ store.isPrivate ? store.activeBot?.name + " 私聊" : store.group.name }}</h3>
-          <div class="mf-ops-subtitle">
-            支持扫描本机 Claude / Codex / 代码目录，或导入跨平台项目包（.json）
-          </div>
+          <h3>{{ t("importModal.title", { scope: store.isPrivate ? (store.activeBot?.name || "Bot") : store.group.name }) }}</h3>
+          <div class="mf-ops-subtitle">{{ t("importModal.subtitle") }}</div>
         </div>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
-      <div class="mf-settings-tabs" role="tablist" aria-label="导入方式">
+      <div class="mf-settings-tabs" role="tablist">
         <button
           type="button"
           class="mf-settings-tab"
           :class="{ active: modalTab === 'scan' }"
           @click="switchTab('scan')"
         >
-          🔍 扫描本机 AI 项目
+          {{ t("importModal.tabScan") }}
         </button>
         <button
           type="button"
@@ -294,7 +294,7 @@ watch(
           :class="{ active: modalTab === 'bundle' }"
           @click="switchTab('bundle')"
         >
-          📦 导入项目包 (.json)
+          {{ t("importModal.tabBundle") }}
         </button>
       </div>
 
@@ -305,23 +305,23 @@ watch(
             type="text"
             class="mf-input"
             style="flex: 1; min-width: 190px"
-            placeholder="搜索项目名、路径、来源或技术栈…"
+            :placeholder="t('importModal.searchPlaceholder')"
           />
           <button type="button" class="mf-btn" :disabled="loading" @click="pickWorkspaceParent">
-            📂 扫描代码总目录…
+            {{ t("importModal.scanRootBtn") }}
           </button>
           <button type="button" class="mf-mini-btn" :disabled="loading" @click="runScan()">
-            {{ loading ? "扫描中…" : "↻ 重新扫描" }}
+            {{ loading ? t("sidebar.scanning") : t("settings.rescan") }}
           </button>
         </div>
 
         <div v-if="extraScanDir" class="mf-ops-meta-path">
-          附加扫描目录：<code>{{ extraScanDir }}</code>
+          {{ t("importModal.extraDir") }} <code>{{ extraScanDir }}</code>
         </div>
 
         <div v-if="discovered.length > 0" class="mf-import-toolbar">
           <span class="mf-muted">
-            共发现 {{ discovered.length }} 个项目（当前筛选 {{ filteredItems.length }} 个，已选 {{ selectedCount }} 个）
+            {{ t("importModal.summary", { total: discovered.length, filtered: filteredItems.length, selected: selectedCount }) }}
           </span>
           <div style="display: flex; gap: 6px">
             <button
@@ -330,7 +330,7 @@ watch(
               :disabled="selectableFilteredItems.length === 0"
               @click="selectAllAvailable"
             >
-              全选可导入
+              {{ t("importModal.selectAll") }}
             </button>
             <button
               type="button"
@@ -338,17 +338,17 @@ watch(
               :disabled="selectedCount === 0"
               @click="clearSelection"
             >
-              清空选择
+              {{ t("importModal.clearSel") }}
             </button>
           </div>
         </div>
 
-        <div v-if="loading" class="mf-muted-center">正在扫描本机 AI 工具历史与工作区目录…</div>
+        <div v-if="loading" class="mf-muted-center">{{ t("importModal.scanning") }}</div>
         <div v-else-if="!isTauriRuntime()" class="mf-ops-hint-box">
-          浏览器预览模式无法直接读取本机 <code>~/.claude</code> 与 <code>~/.codex</code> 目录，请在 Tauri 桌面端中使用。
+          {{ t("importModal.browserWarn") }}
         </div>
         <div v-else-if="filteredItems.length === 0" class="mf-muted-center">
-          暂未发现匹配的本地项目，可点击上方「📂 扫描代码总目录…」选择你的开发根目录（如 <code>C:\Dev</code>）。
+          {{ t("importModal.empty") }}
         </div>
 
         <div v-else class="mf-import-list">
@@ -376,7 +376,7 @@ watch(
                 <span v-for="tag in item.stack_tags" :key="tag" class="mf-stack-tag">
                   {{ tag }}
                 </span>
-                <span v-if="isAlreadyImported(item)" class="mf-ver-badge ok">已在工作台中</span>
+                <span v-if="isAlreadyImported(item)" class="mf-ver-badge ok">{{ t("importModal.alreadyIn") }}</span>
               </div>
               <div class="mf-import-path" :title="item.work_dir">{{ item.work_dir }}</div>
             </div>
@@ -385,17 +385,17 @@ watch(
 
         <label class="mf-checkbox-line">
           <input v-model="allowWrite" type="checkbox" />
-          <span>同时将导入项目的根目录加入“可写目录边界”（取消勾选则默认以只读模式导入）</span>
+          <span>{{ t("importModal.allowWrite") }}</span>
         </label>
       </div>
 
       <div v-else class="mf-modal-body">
         <div class="mf-import-toolbar">
           <button type="button" class="mf-btn primary" @click="pickBundleFile">
-            📂 选择项目导出包 (.json)…
+            {{ t("importModal.pickBundleBtn") }}
           </button>
           <span v-if="bundleFilePath" class="mf-ops-meta-path" style="flex: 1">
-            已选文件：<code>{{ bundleFilePath }}</code>
+            {{ t("importModal.selectedFile") }} <code>{{ bundleFilePath }}</code>
           </span>
         </div>
 
@@ -407,42 +407,42 @@ watch(
               <span>{{ parsedBundle.project.icon || "📁" }}</span>
               <strong>{{ parsedBundle.project.name }}</strong>
               <span class="mf-ext-scope-badge">
-                {{ parsedBundle.schema === "mayflower.project_export.v2" ? "v2 完整包" : "v1 兼容包" }}
+                {{ parsedBundle.schema === "mayflower.project_export.v2" ? t("importModal.bundleV2") : t("importModal.bundleV1") }}
               </span>
               <span v-if="parsedBundle.project.repoHint" class="mf-ext-scope-badge project">
-                仓库提示：{{ parsedBundle.project.repoHint }}
+                {{ t("importModal.bundleRepoHint", { hint: parsedBundle.project.repoHint }) }}
               </span>
             </div>
             <div class="mf-ext-card-sub">
-              包含 {{ parsedBundle.topics.length }} 个话题 · {{ bundleTotalMessages }} 条消息
+              {{ t("importModal.bundleMeta", { topics: parsedBundle.topics.length, msgs: bundleTotalMessages }) }}
               <span v-if="parsedBundle.settings.projectModelOverrides">
-                · 含 {{ Object.keys(parsedBundle.settings.projectModelOverrides).length }} 项项目模型覆盖
+                {{ t("importModal.bundleOverrides", { count: Object.keys(parsedBundle.settings.projectModelOverrides).length }) }}
               </span>
             </div>
           </div>
 
           <div v-if="hasBundleNameConflict" class="mf-field">
-            <label>当前作用域已存在同名项目「{{ parsedBundle.project.name }}」，请选择导入名称策略：</label>
+            <label>{{ t("importModal.conflictLabel", { name: parsedBundle.project.name }) }}</label>
             <div class="mf-import-toolbar">
               <label class="mf-checkbox-line">
                 <input v-model="nameMode" type="radio" value="auto_rename" />
-                <span>保留两者（自动重命名为「{{ autoRenamedProjectName }}」）</span>
+                <span>{{ t("importModal.keepBoth", { name: autoRenamedProjectName }) }}</span>
               </label>
               <label class="mf-checkbox-line">
                 <input v-model="nameMode" type="radio" value="custom" />
-                <span>新建独立项目（自定义名称）</span>
+                <span>{{ t("importModal.customNameOption") }}</span>
               </label>
             </div>
           </div>
 
           <div v-if="!hasBundleNameConflict || nameMode === 'custom'" class="mf-field">
-            <label>导入后的项目名称</label>
-            <input v-model="customProjectName" type="text" class="mf-input" placeholder="输入项目名称" />
+            <label>{{ t("importModal.newNameLabel") }}</label>
+            <input v-model="customProjectName" type="text" class="mf-input" :placeholder="t('importModal.newNamePlaceholder')" />
           </div>
 
           <div class="mf-field">
             <div class="mf-label-row">
-              <label>绑定本机代码目录（可选；导入后也可随时在侧边栏点击 📍 绑定）</label>
+              <label>{{ t("importModal.bindDirLabel") }}</label>
               <button
                 v-if="parsedBundle.project.repoHint"
                 type="button"
@@ -450,7 +450,7 @@ watch(
                 :disabled="matchingRepoDir"
                 @click="autoMatchRepoDir"
               >
-                {{ matchingRepoDir ? "匹配中…" : `🔍 按「${parsedBundle.project.repoHint}」匹配` }}
+                {{ matchingRepoDir ? t("importModal.matching") : t("importModal.matchRepo", { hint: parsedBundle.project.repoHint }) }}
               </button>
             </div>
             <div class="mf-input-with-btn">
@@ -458,26 +458,26 @@ watch(
                 v-model="bundleWorkDir"
                 type="text"
                 class="mf-input"
-                placeholder="可留空，或选择本机对应仓库目录以立即启用 @文件 与写锁"
+                :placeholder="t('importModal.bindDirPlaceholder')"
               />
-              <button type="button" class="mf-btn" @click="pickBundleWorkDir">选择目录</button>
+              <button type="button" class="mf-btn" @click="pickBundleWorkDir">{{ t("common.browse") }}</button>
             </div>
           </div>
 
           <label v-if="bundleWorkDir.trim()" class="mf-checkbox-line">
             <input v-model="bundleAllowWrite" type="checkbox" />
-            <span>同时将该本机目录加入“可写目录边界”</span>
+            <span>{{ t("importModal.bundleAllowWrite") }}</span>
           </label>
         </div>
 
         <div v-else-if="!bundleError" class="mf-ops-hint-box">
-          支持跨平台导入从 Windows 或 macOS 导出的 <code>mayflower.project_export.v2</code> / <code>v1</code> 项目包：自动还原话题、消息与模型覆盖，按 Bot Handle 对齐归属，并避开原机绝对路径差异。
+          {{ t("importModal.bundleHint") }}
         </div>
       </div>
 
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn" @click="emit('close')">取消</button>
+        <button type="button" class="mf-btn" @click="emit('close')">{{ t("common.cancel") }}</button>
         <button
           v-if="modalTab === 'scan'"
           type="button"
@@ -485,7 +485,7 @@ watch(
           :disabled="importing || selectedCount === 0"
           @click="handleImport"
         >
-          {{ importing ? "导入中…" : `导入所选项目 (${selectedCount})` }}
+          {{ importing ? t("importModal.importing") : t("importModal.importSelected", { count: selectedCount }) }}
         </button>
         <button
           v-else
@@ -494,7 +494,7 @@ watch(
           :disabled="importing || !parsedBundle"
           @click="handleImport"
         >
-          {{ importing ? "导入中…" : "导入项目包" }}
+          {{ importing ? t("importModal.importing") : t("importModal.importBundle") }}
         </button>
       </div>
     </div>
