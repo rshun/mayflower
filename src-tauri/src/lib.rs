@@ -6,6 +6,7 @@ mod mcp_toml;
 mod project_files;
 mod secrets;
 mod storage;
+mod sync;
 mod updater;
 mod usage_ledger;
 
@@ -507,7 +508,20 @@ pub fn run() {
             extensions::probe_mcp_server,
             extensions::open_extension_path,
             usage_ledger::record_bot_usage,
-            usage_ledger::get_usage_ledger_summary
+            usage_ledger::get_usage_ledger_summary,
+            api_chat::probe_local_model_services,
+            sync::detect_cloud_sync_dirs,
+            sync::get_local_device_info,
+            sync::sync_write_device_state,
+            sync::sync_append_device_ops,
+            sync::sync_pull_remote_changes,
+            sync::sync_store_attachment,
+            sync::sync_read_attachment,
+            sync::sync_match_local_repos,
+            sync::sync_save_passphrase,
+            sync::sync_has_passphrase,
+            sync::sync_load_passphrase,
+            sync::sync_delete_passphrase
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");

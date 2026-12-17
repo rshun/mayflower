@@ -208,7 +208,16 @@ export function isDirect(provider: string): provider is keyof typeof directEngin
   return Object.hasOwn(directEngines, provider);
 }
 
-export function effectiveAuthMode(profile: ApiProfile): "stored" | "env" {
+export function isLocalModelProvider(provider: string): provider is "ollama" | "lmstudio" {
+  return provider === "ollama" || provider === "lmstudio";
+}
+
+export function effectiveAuthMode(profile: ApiProfile): "stored" | "env" | "none" {
+  if (isLocalModelProvider(profile.provider)) {
+    if (profile.authMode === "stored" && profile.secretId?.trim()) return "stored";
+    if (profile.authMode === "env" && profile.keyEnv?.trim()) return "env";
+    return "none";
+  }
   if (profile.authMode === "stored" || profile.authMode === "env") return profile.authMode;
   return profile.secretId?.trim() ? "stored" : "env";
 }
@@ -254,6 +263,8 @@ export function displayBotModeLabel(profile: ApiProfile): string {
   if (profile.provider === "opencode" && profile.directMode === "build") {
     return "直连 · 可写(build)";
   }
+  if (isLocalModelProvider(profile.provider)) return "本机模型";
+  if (profile.provider === "anthropic") return "Anthropic";
   return isDirect(profile.provider) ? "直连" : "API";
 }
 
@@ -329,7 +340,23 @@ export function apiProfileError(
     return validateDirectModel(profile.model);
   }
   if (!profile.model.trim() || profile.model.length > 200) return "请填写模型名称";
-  if (effectiveAuthMode(profile) === "stored") {
+  const authMode = effectiveAuthMode(profile);
+  if (authMode === "none") {
+    if (!isLocalModelProvider(profile.provider)) {
+      return "仅 Ollama / LM Studio 本机模型支持免密钥连接";
+    }
+    const base =
+      profile.baseUrl?.trim() ||
+      (profile.provider === "ollama" ? "http://127.0.0.1:11434/v1" : "http://127.0.0.1:1234/v1");
+    const err = validateBaseUrl(base);
+    if (err) return err;
+    const host = new URL(base).hostname;
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") {
+      return "合规与安全限制：本机免密钥模型仅允许连接 127.0.0.1 / localhost";
+    }
+    return "";
+  }
+  if (authMode === "stored") {
     if (!profile.secretId?.trim()) return "缺少加密密钥标识";
     const pending = (opts?.pendingSecret ?? "").trim();
     if (opts && !opts.hasSavedSecret && !pending) {
@@ -344,6 +371,9 @@ export function apiProfileError(
     if (profile.provider === "compatible") {
       return validateBaseUrl(profile.baseUrl);
     }
+    if (profile.baseUrl?.trim()) {
+      return validateBaseUrl(profile.baseUrl);
+    }
     return "";
   }
   if (!/^[A-Z][A-Z0-9_]*_API_KEY$/.test(profile.keyEnv) || profile.keyEnv.length > 100) {
@@ -352,7 +382,7 @@ export function apiProfileError(
   if (profile.provider === "compatible" && profile.keyEnv === "DEEPSEEK_API_KEY") {
     return "DEEPSEEK_API_KEY 仅用于 DeepSeek 官方预设";
   }
-  if (profile.provider === "compatible" && profile.baseUrl?.trim()) {
+  if ((profile.provider === "compatible" || profile.provider === "anthropic") && profile.baseUrl?.trim()) {
     return validateBaseUrl(profile.baseUrl);
   }
   return "";

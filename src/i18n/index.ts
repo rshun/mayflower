@@ -1,0 +1,26 @@
+import { computed, ref } from "vue";
+import type { UiLocale } from "@/types/workbench";
+import { translate, type I18nKey } from "./core";
+
+export type { I18nKey };
+
+export const currentLocale = ref<UiLocale>("zh-CN");
+
+export function setLocale(locale: UiLocale): void {
+  currentLocale.value = locale === "en" ? "en" : "zh-CN";
+  if (typeof document !== "undefined") {
+    document.documentElement.setAttribute("lang", currentLocale.value);
+  }
+}
+
+export function t(key: I18nKey, params?: Record<string, string | number>): string {
+  return translate(currentLocale.value, key, params);
+}
+
+export function useI18n() {
+  return {
+    locale: computed(() => currentLocale.value),
+    t,
+    setLocale,
+  };
+}

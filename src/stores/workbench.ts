@@ -39,6 +39,17 @@ import {
   type ContextPlanResult,
   type DraftComposerContextInput,
 } from "@/services/contextPipeline";
+import { buildJudgeVerdictPrompt } from "@/services/compare";
+import {
+  buildSyncStateSnapshot,
+  decryptSyncEnvelope,
+  encryptSyncEnvelope,
+  isEncryptedSyncEnvelope,
+  mergeSyncMessages,
+  mergeSyncStates,
+  sanitizeMessageForSync,
+} from "@/services/syncEngine";
+import { currentLocale, setLocale } from "@/i18n";
 import {
   cancelApiChat,
   checkApiProfile,
@@ -73,6 +84,7 @@ import type {
   ExtensionsConfig,
   InlineButton,
   LedgerChannel,
+  LocalProjectPathBinding,
   McpProbeResult,
   McpServerSummary,
   McpSourceEntry,
@@ -86,7 +98,11 @@ import type {
   RequirementItem,
   RequirementStatus,
   SkillSummary,
+  SyncConfig,
+  SyncDeviceState,
+  SyncOpRecord,
   ThemeMode,
+  UiLocale,
   UiZoomMode,
   UsageUnitPrice,
 } from "@/types/workbench";
@@ -102,6 +118,7 @@ import {
   defaultExtensionsConfig,
   deletePersistedMessagesByIds,
   deletePersistedMessagesForChat,
+  deleteSyncPassphraseNative,
   detectCommonExtensionPathsNative,
   discoverLocalAiProjects,
   discoverLocalBots,
@@ -112,13 +129,16 @@ import {
   getAppVersionNative,
   getBotCursor,
   getExtensionsConfigNative,
+  getLocalDeviceInfoNative,
   getProjectWriteLocks,
   getWindowZoomMetrics,
+  hasSyncPassphraseNative,
   isTauriRuntime,
   listMcpServersNative,
   listSkillsNative,
   listenWindowMetricsChanged,
   loadMessagesForChat,
+  loadSyncPassphraseNative,
   loadWorkbenchState,
   openAttachmentNative,
   openExtensionPathNative,
@@ -134,12 +154,17 @@ import {
   recordBotUsageNative,
   releaseProjectWriteLock,
   saveExtensionsConfigNative,
+  saveSyncPassphraseNative,
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
   setLocalBotAutostart,
   setWebviewZoomNative,
   startLocalBot,
+  syncAppendDeviceOpsNative,
+  syncMatchLocalReposNative,
+  syncPullRemoteChangesNative,
+  syncWriteDeviceStateNative,
 } from "@/utils/nativeBridge";
 import {
   BotConnection,
@@ -346,7 +371,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.7.0");
+  const appVersion = ref<string>("0.8.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -360,6 +385,34 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const chatSystemPrompts = reactive<Record<string, string>>({});
   const includeProjectBgByChat = reactive<Record<string, boolean>>({});
   const shareGroupContextByChat = reactive<Record<string, boolean>>({});
+  const compareViewByChat = reactive<Record<string, boolean>>({});
+  const uiLocale = currentLocale;
+  const judgeModalState = ref<{
+    open: boolean;
+    chatId: string;
+    triggerUserText?: string;
+    replies: ChatMessage[];
+  } | null>(null);
+  const runningJudge = ref<boolean>(false);
+  const syncConfig = ref<SyncConfig>({
+    enabled: false,
+    syncDir: "",
+    deviceId: "",
+    e2eeEnabled: false,
+    devRoots: [],
+    watermarks: {},
+  });
+  const localProjectPaths = reactive<Record<string, LocalProjectPathBinding>>({});
+  const deletedProjectTombstones = reactive<Record<string, string>>({});
+  const deletedRequirementTombstones = reactive<Record<string, string>>({});
+  const deletedMessageTombstones = reactive<Record<string, string>>({});
+  const syncStatus = ref<"idle" | "syncing" | "synced" | "warning" | "error">("idle");
+  const syncStatusMessage = ref<string>("");
+  const syncHasPassphrase = ref<boolean>(false);
+  const pendingSyncOps: SyncOpRecord[] = [];
+  let syncPushTimer: number | null = null;
+  let syncInFlight = false;
+  let lastSyncPullAt = 0;
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
   const groupFolded = ref<boolean>(true);
@@ -670,6 +723,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         : b,
     );
     const snapshot: PersistedWorkbenchState = {
+      locale: uiLocale.value,
       themeMode: themeMode.value,
       colorPalette: colorPalette.value,
       uiZoomMode: uiZoomMode.value,
@@ -680,6 +734,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       chatSystemPrompts: { ...chatSystemPrompts },
       includeProjectBgByChat: { ...includeProjectBgByChat },
       shareGroupContextByChat: { ...shareGroupContextByChat },
+      compareViewByChat: { ...compareViewByChat },
       multiBotDispatchMode: multiBotDispatchMode.value,
       dmGroupFolded: dmGroupFolded.value,
       groupFolded: groupFolded.value,
@@ -690,6 +745,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       peerReplyPolicyByChat: { ...peerReplyPolicyByChat },
       contextBudgetPreset: contextBudgetPreset.value,
       usageUnitPrices: JSON.parse(JSON.stringify(usageUnitPrices)),
+      syncConfig: JSON.parse(JSON.stringify(syncConfig.value)),
+      localProjectPaths: JSON.parse(JSON.stringify(localProjectPaths)),
+      deletedProjectTombstones: { ...deletedProjectTombstones },
+      deletedRequirementTombstones: { ...deletedRequirementTombstones },
+      deletedMessageTombstones: { ...deletedMessageTombstones },
       bots: snapshotBots,
       group: group.value,
       projects: projects.value,
@@ -724,6 +784,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const persisted = await loadWorkbenchState();
     const loaded = persisted || createInitialState();
+    setLocale(loaded.locale === "en" ? "en" : "zh-CN");
     if (loaded.themeMode === "light" || loaded.themeMode === "dark" || loaded.themeMode === "system") {
       themeMode.value = loaded.themeMode;
     } else {
@@ -750,6 +811,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (loaded.shareGroupContextByChat) {
       Object.assign(shareGroupContextByChat, loaded.shareGroupContextByChat);
+    }
+    if (loaded.compareViewByChat) {
+      Object.assign(compareViewByChat, loaded.compareViewByChat);
+    }
+    if (loaded.syncConfig) {
+      syncConfig.value = {
+        enabled: Boolean(loaded.syncConfig.enabled),
+        syncDir: loaded.syncConfig.syncDir || "",
+        deviceId: loaded.syncConfig.deviceId || "",
+        e2eeEnabled: Boolean(loaded.syncConfig.e2eeEnabled),
+        devRoots: Array.isArray(loaded.syncConfig.devRoots) ? [...loaded.syncConfig.devRoots] : [],
+        watermarks: { ...(loaded.syncConfig.watermarks || {}) },
+        lastSyncedAt: loaded.syncConfig.lastSyncedAt,
+      };
+    }
+    if (loaded.localProjectPaths) {
+      Object.assign(localProjectPaths, loaded.localProjectPaths);
+    }
+    if (loaded.deletedProjectTombstones) {
+      Object.assign(deletedProjectTombstones, loaded.deletedProjectTombstones);
+    }
+    if (loaded.deletedRequirementTombstones) {
+      Object.assign(deletedRequirementTombstones, loaded.deletedRequirementTombstones);
+    }
+    if (loaded.deletedMessageTombstones) {
+      Object.assign(deletedMessageTombstones, loaded.deletedMessageTombstones);
     }
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
@@ -892,10 +979,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (document.visibilityState === "visible") {
         clearActiveUnreadIfVisible();
         void syncAllConnections();
+        if (syncConfig.value.enabled && Date.now() - lastSyncPullAt > 10_000) {
+          void syncNow("auto");
+        }
       }
     });
     window.addEventListener("focus", () => {
       clearActiveUnreadIfVisible();
+      if (syncConfig.value.enabled && Date.now() - lastSyncPullAt > 10_000) {
+        void syncNow("auto");
+      }
     });
     window.addEventListener("online", () => {
       void syncAllConnections();
@@ -903,7 +996,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
-    void getAppVersionNative("0.7.0").then((ver) => {
+    if (syncConfig.value.enabled) {
+      void refreshSyncPassphraseStatus();
+      window.setTimeout(() => void syncNow("boot"), 1500);
+    } else {
+      void refreshSyncPassphraseStatus();
+    }
+    void getAppVersionNative("0.8.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1064,6 +1163,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const persistedRemoved = await deletePersistedMessagesByIds(chatId, cleanIds);
+    const deletedAt = new Date().toISOString();
+    for (const id of cleanIds) {
+      deletedMessageTombstones[id] = deletedAt;
+      enqueueSyncOp({
+        schema: "mayflower.sync_op.v1",
+        opId: createId("sop"),
+        deviceId: syncConfig.value.deviceId || "local",
+        createdAt: deletedAt,
+        op: "delete_message",
+        targetId: id,
+        chatId,
+        deletedAt,
+      });
+    }
     selectedMessageIds.value = selectedMessageIds.value.filter((id) => !idSet.has(id));
     if (selectedMessageIds.value.length === 0 || (messagesByChat[chatId]?.length || 0) === 0) {
       exitMessageSelectMode();
@@ -1129,6 +1242,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function selectRequirement(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    const now = new Date().toISOString();
+    deletedRequirementTombstones[requirementId] = now;
     if (activeChatId.value !== req.chatId) resetAiFilter();
     exitMessageSelectMode();
     activeTarget.value = {
@@ -1197,6 +1312,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       list.push(msg);
     }
     await persistMessage(msg);
+    const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
+    const sanitized = sanitizeMessageForSync(msg, handleByBotId);
+    enqueueSyncOp({
+      schema: "mayflower.sync_op.v1",
+      opId: createId("sop"),
+      deviceId: syncConfig.value.deviceId || "local",
+      createdAt: msg.updatedAt || msg.createdAt || new Date().toISOString(),
+      op: "upsert_message",
+      targetId: msg.id,
+      chatId: msg.chatId,
+      message: sanitized,
+    });
   }
 
   async function maybeAutoHealStaleSession(
@@ -2801,6 +2928,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.excludeFromContext = !msg.excludeFromContext;
     msg.updatedAt = new Date().toISOString();
     await persistMessage(msg);
+    emitPatchSyncOp(msg, { excludeFromContext: msg.excludeFromContext, updatedAt: msg.updatedAt });
     showToast(msg.excludeFromContext ? "🚫 该消息已排除出上下文" : "↩ 该消息已恢复带入上下文");
   }
 
@@ -2820,6 +2948,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         msg.excludeFromContext = exclude;
         msg.updatedAt = now;
         await persistMessage(msg);
+        emitPatchSyncOp(msg, { excludeFromContext: exclude, updatedAt: now });
         changed += 1;
       }
     }
@@ -2981,6 +3110,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
       list.splice(insertIdx, 0, reportCard);
       await persistMessage(reportCard);
+      enqueueSyncOp({
+        schema: "mayflower.sync_op.v1",
+        opId: createId("sop"),
+        deviceId: syncConfig.value.deviceId || "local",
+        createdAt: reportCard.createdAt,
+        op: "upsert_message",
+        targetId: reportCard.id,
+        chatId: reportCard.chatId,
+        message: sanitizeMessageForSync(
+          reportCard,
+          buildBotHandleLookup(bots.value, botRuntime).handleByBotId,
+        ),
+      });
       meetingReportModalState.value = null;
       showToast(
         params.useAsAnchor
@@ -3008,6 +3150,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.useAsContextAnchor = !msg.useAsContextAnchor;
     msg.updatedAt = new Date().toISOString();
     await persistMessage(msg);
+    emitPatchSyncOp(msg, { useAsContextAnchor: msg.useAsContextAnchor, updatedAt: msg.updatedAt });
     showToast(
       msg.useAsContextAnchor
         ? "⚓ 已设为新上下文锚点（后续对话从此处起算并携带报告）"
@@ -3032,6 +3175,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.summary = clean;
     msg.updatedAt = new Date().toISOString();
     await persistMessage(msg);
+    emitPatchSyncOp(msg, { summary: clean, updatedAt: msg.updatedAt });
     showToast("✅ 已更新会议报告内容，后续对话将按修订版执行");
   }
 
@@ -3068,7 +3212,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (!proj) return;
     proj.background = proj.background.trim() ? `${proj.background.trim()}\n\n${clean}` : clean;
     proj.updatedAt = new Date().toISOString();
+    localProjectPaths[proj.id] = {
+      workDir: proj.workDir,
+      writeDirs: [...(proj.writeDirs || [])],
+    };
     await saveState();
+    scheduleSyncPush();
     for (const r of requirements.value) {
       if (r.projectId === proj.id) {
         void syncRequirementContext(r.id);
@@ -3083,6 +3232,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    const now = new Date().toISOString();
+    deletedRequirementTombstones[requirementId] = now;
     const proj = projects.value.find((p) => p.id === req.projectId);
     try {
       const msgs = await loadSanitizedTopicMessages(req.chatId);
@@ -3542,7 +3693,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const initialReq = await createRequirement(saved.id, "默认话题", "💬");
       await selectRequirement(initialReq.id);
     }
+    localProjectPaths[saved.id] = {
+      workDir: saved.workDir,
+      writeDirs: [...(saved.writeDirs || [])],
+    };
     await saveState();
+    scheduleSyncPush();
 
     // Sync updated project context to all requirements of this project
     const reqs = requirements.value.filter((r) => r.projectId === saved.id);
@@ -3558,11 +3714,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     proj.icon = icon.trim() || "📁";
     proj.updatedAt = new Date().toISOString();
     await saveState();
+    scheduleSyncPush();
   }
 
   async function toggleProjectArchive(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
+    const now = new Date().toISOString();
+    deletedProjectTombstones[projectId] = now;
+    delete localProjectPaths[projectId];
     proj.archived = !proj.archived;
     proj.updatedAt = new Date().toISOString();
     if (
@@ -3599,6 +3759,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function exportProjectToJson(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
+    const now = new Date().toISOString();
+    deletedProjectTombstones[projectId] = now;
+    delete localProjectPaths[projectId];
     try {
       const projReqs = requirements.value.filter((r) => r.projectId === projectId);
       const loadedMessages: Record<string, ChatMessage[]> = {};
@@ -3635,6 +3798,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function exportTopicToJson(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    const now = new Date().toISOString();
+    deletedRequirementTombstones[requirementId] = now;
     try {
       const rawMessages = await loadSanitizedTopicMessages(req.chatId);
       const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
@@ -3877,7 +4042,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       proj.writeDirs = [...proj.writeDirs, picked];
     }
     proj.updatedAt = new Date().toISOString();
+    localProjectPaths[proj.id] = {
+      workDir: proj.workDir,
+      writeDirs: [...(proj.writeDirs || [])],
+    };
     await saveState();
+    scheduleSyncPush();
 
     const reqs = requirements.value.filter((r) => r.projectId === proj.id);
     for (const r of reqs) {
@@ -3923,6 +4093,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     await saveState();
+    scheduleSyncPush();
     return req;
   }
 
@@ -3932,6 +4103,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    const now = new Date().toISOString();
+    deletedRequirementTombstones[requirementId] = now;
     if (patch.title !== undefined && patch.title.trim()) {
       req.title = patch.title.trim();
     }
@@ -3943,11 +4116,429 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     req.updatedAt = new Date().toISOString();
     await saveState();
+    scheduleSyncPush();
+  }
+
+  async function setUiLocale(next: UiLocale): Promise<void> {
+    setLocale(next);
+    await saveState();
+  }
+
+  function isCompareViewActive(chatId?: string | null): boolean {
+    return Boolean(chatId && compareViewByChat[chatId]);
+  }
+
+  async function toggleCompareView(chatId?: string | null): Promise<void> {
+    const cid = chatId || activeChatId.value;
+    if (!cid) return;
+    compareViewByChat[cid] = !compareViewByChat[cid];
+    await saveState();
+  }
+
+  function openJudgeModal(payload: {
+    chatId: string;
+    triggerUserText?: string;
+    replies: ChatMessage[];
+  }): void {
+    if (!payload.replies || payload.replies.length < 2) {
+      showToast("需要至少 2 条 Bot 回复才能发起单轮对比裁决");
+      return;
+    }
+    judgeModalState.value = {
+      open: true,
+      chatId: payload.chatId,
+      triggerUserText: payload.triggerUserText,
+      replies: payload.replies,
+    };
+  }
+
+  function closeJudgeModal(): void {
+    judgeModalState.value = null;
+  }
+
+  async function runQuickJudge(params: {
+    chatId: string;
+    judgeBotId: string;
+    triggerUserText?: string;
+    replies: ChatMessage[];
+    confirmedExternal?: boolean;
+  }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
+    const judgeBot = bots.value.find((b) => b.id === params.judgeBotId);
+    if (!judgeBot?.api) {
+      showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+      return { ok: false };
+    }
+    const rt = ensureRuntime(judgeBot.id);
+    if (rt.status !== "online") {
+      showToast(rt.lastError || `请先启用并检查 ${judgeBot.name} 状态`);
+      return { ok: false };
+    }
+
+    const peerNames = Array.from(
+      new Set(
+        params.replies
+          .filter((r) => r.senderType === "bot")
+          .map((r) => r.senderName),
+      ),
+    );
+    const firstTime = !externalSendAckBotIds.value.includes(judgeBot.id);
+    if (!params.confirmedExternal) {
+      pendingExternalSend.value = {
+        chatId: params.chatId,
+        isGroup: !params.chatId.startsWith("dm:"),
+        rawText: "",
+        stagedFiles: [],
+        forceLockOverride: false,
+        bots: [judgeBot],
+        firstTimeBots: firstTime ? [judgeBot] : [],
+        customAction: {
+          title: "⚖️ 单轮快速裁决外发确认",
+          summaryText: `将本轮来自 ${peerNames.join("、")} 的 ${params.replies.length} 条模型回复转发给裁判「${judgeBot.name}」进行对比裁决，请确认不含私有凭据。`,
+          run: async () => {
+            await runQuickJudge({ ...params, confirmedExternal: true });
+          },
+        },
+      };
+      return { ok: false, pendingConfirm: true };
+    }
+
+    const req = requirements.value.find((r) => r.chatId === params.chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const resolvedModel = resolveBotModelForChat(judgeBot, params.chatId, proj?.id);
+    const effectiveProfile: ApiProfile = resolvedModel
+      ? { ...judgeBot.api, model: resolvedModel.model }
+      : judgeBot.api;
+
+    const prompt = buildJudgeVerdictPrompt(
+      params.triggerUserText,
+      params.replies,
+      uiLocale.value,
+    );
+    runningJudge.value = true;
+    const requestId = createId("judge");
+    try {
+      const result = await requestApiChat(
+        effectiveProfile,
+        [{ role: "user", content: prompt }],
+        requestId,
+        undefined,
+        proj?.workDir?.trim() || undefined,
+        false,
+      );
+      const verdictMsg: ChatMessage = {
+        id: createId("msg"),
+        chatId: params.chatId,
+        botId: judgeBot.id,
+        botHandle: judgeBot.api.handle,
+        seqId: 0,
+        senderType: "bot",
+        senderName: `${judgeBot.name} ⚖️`,
+        senderAvatar: judgeBot.avatar,
+        senderColor: judgeBot.color,
+        text: result.content.trim(),
+        reasoning: result.reasoning ?? undefined,
+        usage: result.usage ?? undefined,
+        durationMs: result.durationMs,
+        modelName: effectiveProfile.model || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      await appendAndPersistMessage(verdictMsg);
+      judgeModalState.value = null;
+      showToast(`⚖️ ${judgeBot.name} 已完成本轮对比裁决`);
+      return { ok: true };
+    } catch (err) {
+      showToast(
+        `❌ 裁决请求失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
+        5000,
+      );
+      return { ok: false };
+    } finally {
+      runningJudge.value = false;
+    }
+  }
+
+  function emitPatchSyncOp(
+    msg: ChatMessage,
+    patch: NonNullable<SyncOpRecord["patch"]>,
+  ): void {
+    enqueueSyncOp({
+      schema: "mayflower.sync_op.v1",
+      opId: createId("sop"),
+      deviceId: syncConfig.value.deviceId || "local",
+      createdAt: patch.updatedAt,
+      op: "patch_message",
+      targetId: msg.id,
+      chatId: msg.chatId,
+      patch,
+    });
+  }
+
+  function enqueueSyncOp(op: SyncOpRecord): void {
+    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
+    pendingSyncOps.push(op);
+    scheduleSyncPush();
+  }
+
+  function scheduleSyncPush(): void {
+    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
+    if (syncPushTimer !== null) window.clearTimeout(syncPushTimer);
+    syncPushTimer = window.setTimeout(() => {
+      syncPushTimer = null;
+      void syncNow("debounce");
+    }, 3000);
+  }
+
+  async function ensureLocalDeviceId(): Promise<string> {
+    if (syncConfig.value.deviceId.trim()) return syncConfig.value.deviceId.trim();
+    const info = await getLocalDeviceInfoNative();
+    const suffix = createId("d")
+      .replace(/[^a-z0-9]/gi, "")
+      .toLowerCase()
+      .slice(0, 12);
+    const id = `${info.osPrefix}-${suffix || "0001"}`;
+    syncConfig.value.deviceId = id;
+    await saveState();
+    return id;
+  }
+
+  async function refreshSyncPassphraseStatus(): Promise<void> {
+    try {
+      syncHasPassphrase.value = await hasSyncPassphraseNative();
+    } catch {
+      syncHasPassphrase.value = false;
+    }
+  }
+
+  async function configureSync(patch: Partial<SyncConfig>): Promise<void> {
+    syncConfig.value = {
+      ...syncConfig.value,
+      ...patch,
+      devRoots: patch.devRoots ? [...patch.devRoots] : [...syncConfig.value.devRoots],
+      watermarks: patch.watermarks ? { ...patch.watermarks } : { ...syncConfig.value.watermarks },
+    };
+    if (syncConfig.value.enabled && !syncConfig.value.deviceId.trim()) {
+      await ensureLocalDeviceId();
+    }
+    await saveState();
+    if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
+      void syncNow("config");
+    } else {
+      syncStatus.value = "idle";
+      syncStatusMessage.value = "";
+    }
+  }
+
+  async function setSyncPassphrase(passphrase: string): Promise<void> {
+    await saveSyncPassphraseNative(passphrase);
+    syncHasPassphrase.value = true;
+    syncConfig.value.e2eeEnabled = true;
+    await saveState();
+    if (syncConfig.value.enabled && syncConfig.value.syncDir.trim()) {
+      void syncNow("e2ee");
+    }
+  }
+
+  async function clearSyncPassphrase(): Promise<void> {
+    await deleteSyncPassphraseNative();
+    syncHasPassphrase.value = false;
+    syncConfig.value.e2eeEnabled = false;
+    await saveState();
+  }
+
+  async function syncNow(_reason: "manual" | "auto" | "boot" | "debounce" | "config" | "e2ee" = "manual"): Promise<void> {
+    if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
+    if (syncInFlight) return;
+    syncInFlight = true;
+    syncStatus.value = "syncing";
+    lastSyncPullAt = Date.now();
+    try {
+      const deviceId = await ensureLocalDeviceId();
+      const syncDir = syncConfig.value.syncDir.trim();
+      let passphrase = "";
+      if (syncConfig.value.e2eeEnabled) {
+        try {
+          passphrase = await loadSyncPassphraseNative();
+        } catch {
+          syncStatus.value = "error";
+          syncStatusMessage.value = "已开启 E2EE 加密，但本机未找到同步口令，请在设置中重新输入";
+          return;
+        }
+      }
+
+      // 1. Pull remote states & incremental ops
+      const pull = await syncPullRemoteChangesNative(
+        syncDir,
+        deviceId,
+        syncConfig.value.watermarks || {},
+      );
+      if (!pull.ready) {
+        syncStatus.value = "warning";
+        syncStatusMessage.value = pull.warning || "等待网盘同步目录就绪";
+        return;
+      }
+
+      const decodedPeerStates: SyncDeviceState[] = [];
+      const pullWarnings: string[] = pull.warning ? [pull.warning] : [];
+      for (const ps of pull.peerStates) {
+        try {
+          let raw = ps.payload;
+          if (isEncryptedSyncEnvelope(raw)) {
+            if (!passphrase) {
+              pullWarnings.push(`设备 ${ps.deviceId} 使用了 E2EE 加密，请先在本机设置同一口令`);
+              continue;
+            }
+            raw = await decryptSyncEnvelope(raw, passphrase);
+          }
+          const parsed = JSON.parse(raw) as SyncDeviceState;
+          if (parsed && Array.isArray(parsed.projects) && Array.isArray(parsed.requirements)) {
+            decodedPeerStates.push(parsed);
+          }
+        } catch {
+          pullWarnings.push(`解密或解析设备 ${ps.deviceId} 状态失败`);
+        }
+      }
+
+      // Match local repos for unbound projects before merge
+      const unboundHints = Array.from(
+        new Set(
+          decodedPeerStates
+            .flatMap((s) => s.projects || [])
+            .map((p) => p.repoHint?.trim())
+            .filter((h): h is string => Boolean(h)),
+        ),
+      );
+      const matchedRepos =
+        unboundHints.length > 0 && syncConfig.value.devRoots.length > 0
+          ? await syncMatchLocalReposNative(syncConfig.value.devRoots, unboundHints)
+          : {};
+
+      const mergedState = mergeSyncStates({
+        localProjects: projects.value,
+        localRequirements: requirements.value,
+        localProjectPaths,
+        deletedProjects: deletedProjectTombstones,
+        deletedRequirements: deletedRequirementTombstones,
+        chatSystemPrompts,
+        includeProjectBgByChat,
+        shareGroupContextByChat,
+        peerReplyPolicyByChat,
+        remoteStates: decodedPeerStates,
+        matchedRepos,
+      });
+
+      if (mergedState.changed) {
+        projects.value = mergedState.projects;
+        requirements.value = mergedState.requirements;
+        Object.assign(localProjectPaths, mergedState.localProjectPaths);
+        Object.assign(deletedProjectTombstones, mergedState.deletedProjects);
+        Object.assign(deletedRequirementTombstones, mergedState.deletedRequirements);
+        Object.assign(chatSystemPrompts, mergedState.chatSystemPrompts);
+        Object.assign(includeProjectBgByChat, mergedState.includeProjectBgByChat);
+        Object.assign(shareGroupContextByChat, mergedState.shareGroupContextByChat);
+        Object.assign(peerReplyPolicyByChat, mergedState.peerReplyPolicyByChat);
+      }
+
+      // Decode & merge remote incremental message ops
+      const decodedOps: SyncOpRecord[] = [];
+      for (const rawOpLine of pull.remoteOps || []) {
+        try {
+          let line = rawOpLine;
+          if (isEncryptedSyncEnvelope(line)) {
+            if (!passphrase) continue;
+            line = await decryptSyncEnvelope(line, passphrase);
+          }
+          const op = JSON.parse(line) as SyncOpRecord;
+          if (op?.schema === "mayflower.sync_op.v1") {
+            decodedOps.push(op);
+          }
+        } catch {
+          // Skip malformed or undecryptable op line safely
+        }
+      }
+
+      if (decodedOps.length > 0) {
+        const mergedMsgs = mergeSyncMessages({
+          messagesByChat,
+          remoteOps: decodedOps,
+          deletedMessageTombstones,
+          bots: bots.value,
+        });
+        Object.assign(deletedMessageTombstones, mergedMsgs.deletedMessageTombstones);
+        for (const cid of mergedMsgs.touchedChatIds) {
+          messagesByChat[cid] = mergedMsgs.messagesByChat[cid] || [];
+        }
+        for (const m of mergedMsgs.upsertedMessages) {
+          await persistMessage(m);
+        }
+        for (const [cid, delIds] of Object.entries(mergedMsgs.deletedIdsByChat)) {
+          if (delIds.length > 0) {
+            await deletePersistedMessagesByIds(cid, delIds);
+          }
+        }
+      }
+
+      // 2. Push local ops queue & local device state snapshot
+      if (pendingSyncOps.length > 0) {
+        const batch = pendingSyncOps.splice(0, pendingSyncOps.length);
+        const ym = new Date().toISOString().slice(0, 7);
+        const opsFile = `ops-${ym}.jsonl`;
+        const outLines: string[] = [];
+        for (const op of batch) {
+          const opWithDev: SyncOpRecord = { ...op, deviceId };
+          const rawLine = JSON.stringify(opWithDev);
+          outLines.push(
+            syncConfig.value.e2eeEnabled && passphrase
+              ? await encryptSyncEnvelope(rawLine, passphrase)
+              : rawLine,
+          );
+        }
+        await syncAppendDeviceOpsNative(syncDir, deviceId, opsFile, outLines);
+      }
+
+      const localSnapshot = buildSyncStateSnapshot({
+        deviceId,
+        projects: projects.value,
+        requirements: requirements.value,
+        deletedProjects: deletedProjectTombstones,
+        deletedRequirements: deletedRequirementTombstones,
+        chatSystemPrompts,
+        includeProjectBgByChat,
+        shareGroupContextByChat,
+        projectModelOverrides,
+        topicModelOverrides,
+        peerReplyPolicyByChat,
+      });
+      const stateJson = JSON.stringify(localSnapshot);
+      const statePayload =
+        syncConfig.value.e2eeEnabled && passphrase
+          ? await encryptSyncEnvelope(stateJson, passphrase)
+          : stateJson;
+      await syncWriteDeviceStateNative(syncDir, deviceId, statePayload);
+
+      syncConfig.value.watermarks = { ...(pull.newWatermarks || {}) };
+      syncConfig.value.lastSyncedAt = new Date().toISOString();
+      await saveState();
+
+      if (pullWarnings.length > 0) {
+        syncStatus.value = "warning";
+        syncStatusMessage.value = pullWarnings.join("；");
+      } else {
+        syncStatus.value = "synced";
+        syncStatusMessage.value = "";
+      }
+    } catch (err) {
+      syncStatus.value = "error";
+      syncStatusMessage.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      syncInFlight = false;
+    }
   }
 
   async function deleteRequirement(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
+    const now = new Date().toISOString();
+    deletedRequirementTombstones[requirementId] = now;
 
     requirements.value = requirements.value.filter((r) => r.id !== requirementId);
     delete messagesByChat[req.chatId];
@@ -3975,12 +4566,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     await saveState();
+    scheduleSyncPush();
     showToast(`🗑 已删除话题「${req.title}」`);
   }
 
   async function deleteProject(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
+    const now = new Date().toISOString();
+    deletedProjectTombstones[projectId] = now;
+    delete localProjectPaths[projectId];
 
     const projReqs = requirements.value.filter((r) => r.projectId === projectId);
     projects.value = projects.value.filter((p) => p.id !== projectId);
@@ -4005,6 +4600,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         }
       }
       await deletePersistedMessagesForChat(req.chatId);
+      deletedRequirementTombstones[req.id] = now;
     }
     delete projectModelOverrides[projectId];
 
@@ -4016,6 +4612,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     await saveState();
+    scheduleSyncPush();
     showToast(`🗑 已删除工作项目「${proj.name}」（本机磁盘代码目录未受影响）`);
   }
 
@@ -4461,6 +5058,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     chatSystemPrompts,
     includeProjectBgByChat,
     shareGroupContextByChat,
+    compareViewByChat,
+    uiLocale,
+    setUiLocale,
+    isCompareViewActive,
+    toggleCompareView,
+    judgeModalState,
+    runningJudge,
+    openJudgeModal,
+    closeJudgeModal,
+    runQuickJudge,
+    syncConfig,
+    localProjectPaths,
+    syncStatus,
+    syncStatusMessage,
+    syncHasPassphrase,
+    configureSync,
+    setSyncPassphrase,
+    clearSyncPassphrase,
+    syncNow,
     multiBotDispatchMode,
     dmGroupFolded,
     groupFolded,

@@ -55,6 +55,37 @@ pub fn load_local_bot_token(data_dir: &Path, secret_id: &str) -> Result<String, 
     load_secret(data_dir, secret_id)
 }
 
+const SYNC_PASSPHRASE_SECRET_ID: &str = "mayflower_sync_e2ee_v1";
+
+pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
+    if passphrase.len() < 8 || passphrase.len() > 256 {
+        return Err("同步加密口令长度须为 8–256 字节".into());
+    }
+    if passphrase.chars().any(|c| c.is_control()) {
+        return Err("同步加密口令不允许包含控制字符或换行符".into());
+    }
+    Ok(())
+}
+
+pub fn save_sync_passphrase(data_dir: &Path, passphrase: &str) -> Result<(), String> {
+    validate_passphrase(passphrase)?;
+    platform::save_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID, passphrase)
+}
+
+pub fn load_sync_passphrase(data_dir: &Path) -> Result<String, String> {
+    let pass = platform::load_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)?;
+    validate_passphrase(&pass)?;
+    Ok(pass)
+}
+
+pub fn has_sync_passphrase(data_dir: &Path) -> Result<bool, String> {
+    platform::has_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)
+}
+
+pub fn delete_sync_passphrase(data_dir: &Path) -> Result<(), String> {
+    platform::delete_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
@@ -412,6 +443,20 @@ mod tests {
         );
         delete_secret(&dir, "sec_external_1").unwrap();
         delete_secret(&dir, "local_tok_bot_1").unwrap();
+
+        // Sync E2EE passphrase supports spaces and isolates from general API secrets.
+        assert!(!has_sync_passphrase(&dir).unwrap());
+        assert!(validate_passphrase("short").is_err());
+        assert!(validate_passphrase("has\nnewline123").is_err());
+        save_sync_passphrase(&dir, "correct horse battery staple").unwrap();
+        assert!(has_sync_passphrase(&dir).unwrap());
+        assert_eq!(
+            load_sync_passphrase(&dir).unwrap(),
+            "correct horse battery staple"
+        );
+        delete_sync_passphrase(&dir).unwrap();
+        assert!(!has_sync_passphrase(&dir).unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

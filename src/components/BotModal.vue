@@ -1,20 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import IconPickerPopover from "@/components/IconPickerPopover.vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ApiProfile, BotConfig } from "@/types/workbench";
+import type { ApiProfile, BotConfig, LocalModelServiceInfo } from "@/types/workbench";
 import {
   apiProfileError,
   directEngines,
   effectiveAuthMode,
   isDirect,
   isDirectModelDefault,
+  isLocalModelProvider,
 } from "@/services/apiChat";
 import {
   checkApiProfile,
   deleteApiSecret,
   hasApiSecret,
   listApiModels,
+  probeLocalModelServicesNative,
   saveApiSecret,
 } from "@/utils/nativeBridge";
 import { probeBotMeta } from "@/services/botClient";
@@ -27,6 +30,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const name = ref("");
 const avatar = ref("🤖");
@@ -41,7 +45,11 @@ const avatarPickerOpen = ref(false);
 
 const mode = ref<"local" | ApiProfile["provider"]>("local");
 const direct = computed(() => isDirect(mode.value));
-const authMode = ref<"stored" | "env">("stored");
+const isLocalModel = computed(() => isLocalModelProvider(mode.value));
+const authMode = ref<"stored" | "env" | "none">("stored");
+const thinkingBudget = ref<number | "">("");
+const probingLocal = ref(false);
+const localProbeServices = ref<LocalModelServiceInfo[]>([]);
 const secretId = ref("");
 const secretInput = ref("");
 const hasSavedSecret = ref(false);
@@ -61,7 +69,7 @@ const buildModeConfirmed = ref(false);
 const baseUrlChangedWithSavedSecret = computed(
   () =>
     !!props.editingBot &&
-    mode.value === "compatible" &&
+    (mode.value === "compatible" || mode.value === "anthropic") &&
     authMode.value === "stored" &&
     hasSavedSecret.value &&
     baseUrl.value.trim() !== initialBaseUrl.value,
@@ -80,18 +88,60 @@ const profile = computed<ApiProfile | undefined>(() => {
       directMode: mode.value === "opencode" ? directMode.value : undefined,
     };
   }
+  const cleanBudget =
+    mode.value === "anthropic" && typeof thinkingBudget.value === "number" && thinkingBudget.value >= 1024
+      ? Math.round(thinkingBudget.value)
+      : undefined;
+  const resolvedBaseUrl =
+    (mode.value === "compatible" ||
+      mode.value === "anthropic" ||
+      mode.value === "ollama" ||
+      mode.value === "lmstudio") &&
+    baseUrl.value.trim()
+      ? baseUrl.value.trim()
+      : undefined;
   return {
     provider: mode.value,
     authMode: authMode.value,
     secretId: authMode.value === "stored" ? secretId.value : undefined,
     keyEnv: authMode.value === "env" ? keyEnv.value.trim() : "",
-    baseUrl: mode.value === "compatible" && baseUrl.value.trim() ? baseUrl.value.trim() : undefined,
+    baseUrl: resolvedBaseUrl,
     model: model.value.trim(),
     handle: handle.value.trim().toLowerCase(),
     cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
     systemPrompt: systemPrompt.value.trim() || undefined,
+    thinkingBudget: cleanBudget,
   };
 });
+
+async function handleProbeLocalServices(): Promise<void> {
+  probingLocal.value = true;
+  testResult.value = null;
+  try {
+    localProbeServices.value = await probeLocalModelServicesNative();
+    const hit = localProbeServices.value.filter((s) => s.reachable);
+    testResult.value =
+      hit.length > 0
+        ? `✅ 探测到 ${hit.length} 个本机模型服务，点击下方模型可一键填入`
+        : "未探测到运行中的本机 Ollama (11434) 或 LM Studio (1234)";
+  } catch (err) {
+    testResult.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    probingLocal.value = false;
+  }
+}
+
+function applyLocalProbeSelection(svc: LocalModelServiceInfo, selectedModel?: string): void {
+  mode.value = svc.provider;
+  authMode.value = "none";
+  baseUrl.value = svc.baseUrl;
+  name.value = svc.provider === "ollama" ? "Ollama" : "LM Studio";
+  avatar.value = svc.provider === "ollama" ? "🦙" : "🧪";
+  color.value = svc.provider === "ollama" ? "#0d9488" : "#6366f1";
+  handle.value = svc.provider;
+  candidateModels.value = [...svc.models];
+  model.value = selectedModel || svc.models[0] || "";
+}
 
 function applyPreset(): void {
   testResult.value = null;
@@ -100,6 +150,7 @@ function applyPreset(): void {
   secretInput.value = "";
   urlChangeConfirmed.value = false;
   systemPrompt.value = "";
+  thinkingBudget.value = "";
   directMode.value = "plan";
   initialDirectMode.value = "plan";
   buildModeConfirmed.value = false;
@@ -118,6 +169,29 @@ function applyPreset(): void {
     keyEnv.value = "";
     baseUrl.value = "";
     handle.value = mode.value + "-cli";
+    return;
+  }
+  if (mode.value === "anthropic") {
+    name.value = "Claude";
+    avatar.value = "🧠";
+    color.value = "#d97706";
+    model.value = "claude-sonnet-4-5";
+    authMode.value = "stored";
+    keyEnv.value = "ANTHROPIC_API_KEY";
+    baseUrl.value = "https://api.anthropic.com";
+    handle.value = "claude";
+    return;
+  }
+  if (mode.value === "ollama" || mode.value === "lmstudio") {
+    const isOllama = mode.value === "ollama";
+    name.value = isOllama ? "Ollama" : "LM Studio";
+    avatar.value = isOllama ? "🦙" : "🧪";
+    color.value = isOllama ? "#0d9488" : "#6366f1";
+    model.value = "";
+    authMode.value = "none";
+    keyEnv.value = "";
+    baseUrl.value = isOllama ? "http://127.0.0.1:11434/v1" : "http://127.0.0.1:1234/v1";
+    handle.value = mode.value;
     return;
   }
   const deepseek = mode.value === "deepseek";
@@ -173,12 +247,20 @@ watch(
     secretId.value = api?.secretId || createId("sec");
     baseUrl.value = api?.baseUrl ?? "";
     initialBaseUrl.value = baseUrl.value.trim();
-    keyEnv.value = api?.keyEnv ?? (mode.value === "deepseek" ? "DEEPSEEK_API_KEY" : "");
+    keyEnv.value =
+      api?.keyEnv ??
+      (mode.value === "deepseek"
+        ? "DEEPSEEK_API_KEY"
+        : mode.value === "anthropic"
+          ? "ANTHROPIC_API_KEY"
+          : "");
     model.value =
       api && isDirect(api.provider) && isDirectModelDefault(api.model) ? "" : (api?.model ?? "");
     handle.value = api?.handle ?? "";
     candidateModels.value = api?.cachedModels ? [...api.cachedModels] : [];
     systemPrompt.value = api?.systemPrompt ?? "";
+    thinkingBudget.value = api?.thinkingBudget ?? "";
+    localProbeServices.value = [];
     const loadedMode: "plan" | "build" =
       api?.provider === "opencode" && api.directMode === "build" ? "build" : "plan";
     directMode.value = loadedMode;
@@ -366,19 +448,58 @@ async function handleDelete(): Promise<void> {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal">
       <div class="mf-modal-header">
-        <h3>{{ editingBot ? "编辑 Bot" : "添加 Bot" }}</h3>
+        <h3>{{ editingBot ? t("bot.titleEdit") : t("bot.titleAdd") }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
       <div class="mf-modal-body">
         <div class="mf-field">
-          <label for="bot-provider">接入方式</label>
+          <label for="bot-provider">{{ t("bot.provider") }}</label>
           <select id="bot-provider" v-model="mode" class="mf-input" :disabled="!!editingBot" @change="applyPreset">
-            <option value="local">本地 agent-bot</option>
-            <option v-for="(label, id) in directEngines" :key="id" :value="id">本地直连 · {{ label }}</option>
-            <option value="compatible">API · 自定义 OpenAI 兼容接口</option>
-            <option value="deepseek">API · DeepSeek 官方预设</option>
+            <option value="local">{{ t("bot.modeLocalAgent") }}</option>
+            <option v-for="(label, id) in directEngines" :key="id" :value="id">CLI · {{ label }}</option>
+            <option value="anthropic">{{ t("bot.providerAnthropic") }}</option>
+            <option value="deepseek">{{ t("bot.providerDeepseek") }}</option>
+            <option value="compatible">{{ t("bot.providerCompatible") }}</option>
+            <option value="ollama">{{ t("bot.providerOllama") }}</option>
+            <option value="lmstudio">{{ t("bot.providerLmstudio") }}</option>
           </select>
+        </div>
+
+        <div v-if="!editingBot && (isLocalModel || mode === 'local')" class="mf-field">
+          <button
+            type="button"
+            class="mf-mini-btn"
+            :disabled="probingLocal"
+            @click="handleProbeLocalServices"
+          >
+            {{ probingLocal ? t("bot.probingLocal") : t("bot.probeLocalBtn") }}
+          </button>
+          <div v-if="localProbeServices.length > 0" class="mf-local-probe-list">
+            <div v-for="svc in localProbeServices" :key="svc.provider" class="mf-local-probe-row">
+              <strong>{{ svc.label }}</strong>
+              <span v-if="!svc.reachable" class="mf-muted">未启动</span>
+              <template v-else-if="svc.models.length > 0">
+                <button
+                  v-for="m in svc.models.slice(0, 6)"
+                  :key="m"
+                  type="button"
+                  class="mf-mini-btn primary"
+                  @click="applyLocalProbeSelection(svc, m)"
+                >
+                  {{ m }}
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="mf-mini-btn"
+                @click="applyLocalProbeSelection(svc)"
+              >
+                选用此服务
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="mf-field">
@@ -512,16 +633,27 @@ async function handleDelete(): Promise<void> {
           </div>
         </template>
 
-        <!-- HTTP API Mode -->
+        <!-- HTTP API / Local Model Mode -->
         <template v-else-if="profile">
-          <div v-if="mode === 'compatible'" class="mf-field">
+          <div
+            v-if="mode === 'compatible' || mode === 'anthropic' || isLocalModel"
+            class="mf-field"
+          >
             <label>接口根地址 (Base URL)</label>
             <input
               v-model="baseUrl"
               type="url"
               class="mf-input"
               autocomplete="off"
-              placeholder="https://api.example.com/v1（本机测试可用 http://127.0.0.1:PORT/v1）"
+              :placeholder="
+                mode === 'anthropic'
+                  ? 'https://api.anthropic.com'
+                  : mode === 'ollama'
+                    ? 'http://127.0.0.1:11434/v1'
+                    : mode === 'lmstudio'
+                      ? 'http://127.0.0.1:1234/v1'
+                      : 'https://api.example.com/v1（本机测试可用 http://127.0.0.1:PORT/v1）'
+              "
             />
           </div>
 
@@ -533,15 +665,24 @@ async function handleDelete(): Promise<void> {
           </div>
 
           <div class="mf-field">
-            <label>密钥提供方式</label>
+            <label>{{ t("bot.authMode") }}</label>
             <div class="mf-segmented-row">
+              <button
+                v-if="isLocalModel"
+                type="button"
+                class="mf-seg-btn"
+                :class="{ active: authMode === 'none' }"
+                @click="authMode = 'none'"
+              >
+                {{ t("bot.authNone") }}
+              </button>
               <button
                 type="button"
                 class="mf-seg-btn"
                 :class="{ active: authMode === 'stored' }"
                 @click="authMode = 'stored'"
               >
-                🔐 本机加密保存（推荐）
+                {{ t("bot.authStored") }}
               </button>
               <button
                 type="button"
@@ -549,12 +690,16 @@ async function handleDelete(): Promise<void> {
                 :class="{ active: authMode === 'env' }"
                 @click="authMode = 'env'"
               >
-                ⚙ 环境变量
+                {{ t("bot.authEnv") }}
               </button>
             </div>
           </div>
 
-          <div v-if="authMode === 'stored'" class="mf-field">
+          <div v-if="authMode === 'none'" class="mf-ops-hint-box">
+            {{ t("bot.localKeylessHint") }}
+          </div>
+
+          <div v-else-if="authMode === 'stored'" class="mf-field">
             <div class="mf-label-row">
               <label>API 密钥</label>
               <span v-if="hasSavedSecret" class="mf-secret-badge">✓ 已加密保存（不回显明文）</span>
@@ -604,7 +749,7 @@ async function handleDelete(): Promise<void> {
                 :disabled="fetchingModels"
                 @click="handleFetchModels"
               >
-                {{ fetchingModels ? "拉取中…" : "拉取模型" }}
+                {{ fetchingModels ? t("common.loading") : t("bot.fetchModels") }}
               </button>
             </div>
             <select
@@ -618,8 +763,27 @@ async function handleDelete(): Promise<void> {
             </select>
           </div>
 
+          <div v-if="mode === 'anthropic'" class="mf-field">
+            <label>{{ t("bot.thinkingBudget") }}</label>
+            <input
+              v-model.number="thinkingBudget"
+              type="number"
+              min="0"
+              max="32768"
+              step="512"
+              class="mf-input"
+              placeholder="例如 2048 或 4096（留空不启用）"
+            />
+          </div>
+
           <div class="mf-ops-hint-box">
-            <template v-if="mode === 'compatible'">
+            <template v-if="mode === 'anthropic'">
+              {{ t("bot.anthropicComplianceNote") }}
+            </template>
+            <template v-else-if="isLocalModel">
+              {{ t("bot.localKeylessHint") }}
+            </template>
+            <template v-else-if="mode === 'compatible'">
               自动向 Base URL 补全 <code>/chat/completions</code> 与 <code>/models</code>。
               <template v-if="authMode === 'env' && !baseUrl.trim()">
                 未填 Base URL 时将读取环境变量 <code>{{ keyEnv.trim().replace(/_API_KEY$/, "") }}_BASE_URL</code>。
@@ -665,7 +829,7 @@ async function handleDelete(): Promise<void> {
 
       <div class="mf-modal-footer">
         <button v-if="editingBot" type="button" class="mf-btn danger" @click="handleDelete">
-          删除
+          {{ t("common.delete") }}
         </button>
         <button
           v-if="editingBot && !profile"
@@ -677,9 +841,9 @@ async function handleDelete(): Promise<void> {
         </button>
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" :disabled="testing" @click="testConnection">
-          {{ testing ? "检查中…" : profile ? "检查环境" : "测试连接" }}
+          {{ testing ? t("common.loading") : profile ? "检查环境" : "测试连接" }}
         </button>
-        <button type="button" class="mf-btn primary" @click="handleSubmit">保存</button>
+        <button type="button" class="mf-btn primary" @click="handleSubmit">{{ t("common.save") }}</button>
       </div>
     </div>
   </div>

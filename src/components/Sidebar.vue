@@ -14,6 +14,7 @@ import { dmChatId } from "@/utils/id";
 import { projectIcon } from "@/utils/icons";
 import { displayBotModeLabel } from "@/services/apiChat";
 import IconPickerPopover from "@/components/IconPickerPopover.vue";
+import { useI18n } from "@/i18n";
 
 const emit = defineEmits<{
   (e: "open-bot-modal", bot?: BotConfig): void;
@@ -26,6 +27,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const scanningBots = ref(false);
 const showArchivedProjects = ref<Record<string, boolean>>({});
 const foldedBots = ref<Record<string, boolean>>({});
@@ -893,12 +895,30 @@ function statusBadgeLabel(status: RequirementStatus): string {
 
     <div class="mf-sidebar-footer">
       <button
+        v-if="store.syncConfig.enabled"
+        type="button"
+        class="mf-sync-pill"
+        :class="`sync-${store.syncStatus}`"
+        :title="store.syncStatusMessage || store.syncConfig.lastSyncedAt || t('sync.syncNowBtn')"
+        @click="store.syncNow('manual')"
+      >
+        {{
+          store.syncStatus === "syncing"
+            ? t("sidebar.syncSyncing")
+            : store.syncStatus === "warning"
+              ? t("sidebar.syncWarning")
+              : store.syncStatus === "error"
+                ? t("sidebar.syncError")
+                : t("sidebar.syncSynced")
+        }}
+      </button>
+      <button
         type="button"
         class="mf-settings-trigger-btn"
         title="设置（主题配色 / 字体大小 / 明暗外观 / 自动更新 / 推送通知）"
         @click="emit('open-settings')"
       >
-        <span>⚙️ 设置</span>
+        <span>⚙️ {{ t("sidebar.settings") }}</span>
         <span
           v-if="store.appUpdateInfo?.update_available"
           class="mf-update-dot"
@@ -1008,7 +1028,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             class="mf-context-menu-item"
             @click="void openTopicMeetingReport(contextMenu.req.id, contextMenu.req.chatId)"
           >
-            <span>📋 会议报告 / 压缩</span>
+            <span>{{ t("sidebar.menu.topicReport") }}</span>
           </button>
           <div class="mf-context-menu-sep" />
           <button
@@ -1019,7 +1039,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📝 导出 Markdown 纪要</span>
+            <span>{{ t("sidebar.menu.topicExportMd") }}</span>
           </button>
           <button
             type="button"

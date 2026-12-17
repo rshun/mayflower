@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
+  CloudSyncCandidate,
   ColorPalette,
   DetectedExtensionPathItem,
   McpServerSummary,
@@ -12,6 +14,7 @@ import type {
 } from "@/types/workbench";
 import { THEME_PALETTES } from "@/utils/icons";
 import {
+  detectCloudSyncDirsNative,
   getUsageLedgerSummaryNative,
   pickLocalDirectory,
   pickMcpConfigFileNative,
@@ -21,7 +24,8 @@ const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
-const activeTab = ref<"general" | "skills" | "mcp" | "usage">("general");
+const { t } = useI18n();
+const activeTab = ref<"general" | "skills" | "mcp" | "usage" | "sync">("general");
 const newSkillsDirInput = ref("");
 const skillSearch = ref("");
 const customMcpPathInput = ref("");
@@ -41,6 +45,78 @@ const priceDraftModel = ref("");
 const priceDraftInput = ref("0");
 const priceDraftCached = ref("0");
 const priceDraftOutput = ref("0");
+
+// Cloud Sync tab state (FR-SYNC-01)
+const syncDirDraft = ref("");
+const syncDevRootsDraft = ref("");
+const syncCandidates = ref<CloudSyncCandidate[]>([]);
+const detectingCloudDirs = ref(false);
+const syncPassphraseDraft = ref("");
+const syncActionNotice = ref("");
+
+watch(
+  () => [props.open, activeTab.value] as const,
+  ([isOpen, tab]) => {
+    if (!isOpen || tab !== "sync") return;
+    syncDirDraft.value = store.syncConfig.syncDir || "";
+    syncDevRootsDraft.value = (store.syncConfig.devRoots || []).join("\n");
+    syncActionNotice.value = "";
+  },
+  { immediate: true },
+);
+
+async function handleDetectCloudDirs(): Promise<void> {
+  detectingCloudDirs.value = true;
+  syncActionNotice.value = "";
+  try {
+    syncCandidates.value = await detectCloudSyncDirsNative();
+    if (syncCandidates.value.length === 0) {
+      syncActionNotice.value = "未自动发现 Dropbox / OneDrive 目录，请点击右侧手动选择文件夹";
+    }
+  } finally {
+    detectingCloudDirs.value = false;
+  }
+}
+
+async function handlePickSyncDir(): Promise<void> {
+  const dir = await pickLocalDirectory();
+  if (!dir) return;
+  syncDirDraft.value = dir;
+  await store.configureSync({ syncDir: dir });
+}
+
+async function saveSyncFolderAndRoots(): Promise<void> {
+  const roots = syncDevRootsDraft.value
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  await store.configureSync({ syncDir: syncDirDraft.value.trim(), devRoots: roots });
+  syncActionNotice.value = "✅ 已保存同步目录与本机开发根目录配置";
+}
+
+async function handleSavePassphrase(): Promise<void> {
+  const raw = syncPassphraseDraft.value;
+  if (raw.length < 8) {
+    syncActionNotice.value = "⚠ 同步口令长度至少为 8 个字符";
+    return;
+  }
+  try {
+    await store.setSyncPassphrase(raw);
+    syncPassphraseDraft.value = "";
+    syncActionNotice.value = "✅ 已加密保存同步口令并启用端到端加密";
+  } catch (err) {
+    syncActionNotice.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function handleClearPassphrase(): Promise<void> {
+  try {
+    await store.clearSyncPassphrase();
+    syncActionNotice.value = "已清除本机保存的同步加密口令";
+  } catch (err) {
+    syncActionNotice.value = err instanceof Error ? err.message : String(err);
+  }
+}
 
 const filteredSkills = computed(() => {
   const q = skillSearch.value.trim().toLowerCase();
@@ -423,7 +499,7 @@ onBeforeUnmount(() => {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal mf-settings-modal">
       <div class="mf-modal-header">
-        <h3>⚙️ 工作台设置与扩展</h3>
+        <h3>⚙️ {{ t("settings.title") }}</h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
@@ -434,7 +510,7 @@ onBeforeUnmount(() => {
           :class="{ active: activeTab === 'general' }"
           @click="activeTab = 'general'"
         >
-          ⚙️ 常规
+          {{ t("settings.tabGeneral") }}
         </button>
         <button
           type="button"
@@ -458,16 +534,50 @@ onBeforeUnmount(() => {
           :class="{ active: activeTab === 'usage' }"
           @click="activeTab = 'usage'"
         >
-          📊 用量统计
+          {{ t("settings.tabUsage") }}
+        </button>
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: activeTab === 'sync' }"
+          @click="activeTab = 'sync'"
+        >
+          {{ t("settings.tabSync") }}
         </button>
       </div>
 
       <div v-if="activeTab === 'general'" class="mf-modal-body mf-settings-body">
+        <!-- 0. Language (FR-I18N-01) -->
+        <section class="mf-settings-section">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">{{ t("settings.languageLabel") }}</div>
+              <div class="mf-muted">{{ t("settings.languageHint") }}</div>
+            </div>
+            <div class="mf-theme-switch mf-lang-switch" role="group" aria-label="Interface Language">
+              <button
+                type="button"
+                :class="{ active: store.uiLocale === 'zh-CN' }"
+                @click="store.setUiLocale('zh-CN')"
+              >
+                {{ t("settings.languageZh") }}
+              </button>
+              <button
+                type="button"
+                :class="{ active: store.uiLocale === 'en' }"
+                @click="store.setUiLocale('en')"
+              >
+                {{ t("settings.languageEn") }}
+              </button>
+            </div>
+          </div>
+        </section>
+
         <!-- 1. Light / Dark / System -->
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">明暗外观</div>
+              <div class="mf-settings-section-title">{{ t("settings.themeMode") }}</div>
               <div class="mf-muted">切换明亮、柔和暗色或自动跟随系统</div>
             </div>
             <div class="mf-theme-switch" role="group" aria-label="界面明暗外观设置">
@@ -476,21 +586,21 @@ onBeforeUnmount(() => {
                 :class="{ active: store.themeMode === 'light' }"
                 @click="switchTheme('light')"
               >
-                ☀ 明
+                {{ t("settings.themeLight") }}
               </button>
               <button
                 type="button"
                 :class="{ active: store.themeMode === 'dark' }"
                 @click="switchTheme('dark')"
               >
-                🌙 暗
+                {{ t("settings.themeDark") }}
               </button>
               <button
                 type="button"
                 :class="{ active: store.themeMode === 'system' }"
                 @click="switchTheme('system')"
               >
-                🖥 自动
+                {{ t("settings.themeSystem") }}
               </button>
             </div>
           </div>
@@ -1067,7 +1177,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tab 4: Usage Ledger Analytics (FR-OBS-01) -->
-      <div v-else class="mf-modal-body mf-settings-body">
+      <div v-else-if="activeTab === 'usage'" class="mf-modal-body mf-settings-body">
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
@@ -1229,9 +1339,139 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
+      <!-- 5. Cloud Sync Tab (FR-SYNC-01) -->
+      <div v-else-if="activeTab === 'sync'" class="mf-modal-body mf-settings-body">
+        <section class="mf-settings-section mf-sync-card">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">{{ t("sync.title") }}</div>
+              <div class="mf-muted">{{ t("sync.subtitle") }}</div>
+            </div>
+            <button
+              type="button"
+              class="mf-btn"
+              :class="{ primary: store.syncConfig.enabled }"
+              @click="store.configureSync({ enabled: !store.syncConfig.enabled })"
+            >
+              {{ store.syncConfig.enabled ? t("common.enabled") : t("common.disabled") }}
+            </button>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">{{ t("sync.dirLabel") }}</div>
+          <div class="mf-inline-row" style="margin-top: 6px">
+            <input
+              v-model="syncDirDraft"
+              type="text"
+              class="mf-input"
+              placeholder="C:\\Users\\...\\Dropbox\\MayflowerSync 或 /Users/.../OneDrive/MayflowerSync"
+            />
+            <button
+              type="button"
+              class="mf-mini-btn"
+              :disabled="detectingCloudDirs"
+              @click="handleDetectCloudDirs"
+            >
+              {{ detectingCloudDirs ? t("common.loading") : t("sync.detectBtn") }}
+            </button>
+            <button type="button" class="mf-mini-btn" @click="handlePickSyncDir">
+              {{ t("sync.pickDirBtn") }}
+            </button>
+          </div>
+
+          <div v-if="syncCandidates.length > 0" class="mf-sync-candidates">
+            <button
+              v-for="cand in syncCandidates"
+              :key="cand.path"
+              type="button"
+              class="mf-mini-btn"
+              @click="syncDirDraft = cand.path; void saveSyncFolderAndRoots()"
+            >
+              {{ cand.provider }}: {{ cand.path }}
+            </button>
+          </div>
+
+          <div v-if="store.syncConfig.deviceId" class="mf-muted" style="margin-top: 6px; font-size: 12px">
+            {{ t("sync.deviceIdLabel") }}：<code>{{ store.syncConfig.deviceId }}</code>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">{{ t("sync.devRootsLabel") }}</div>
+          <textarea
+            v-model="syncDevRootsDraft"
+            rows="3"
+            class="mf-input"
+            style="margin-top: 6px"
+            placeholder="C:\\Dev&#10;/Users/yourname/workspace"
+          />
+          <div class="mf-inline-row" style="margin-top: 8px; justify-content: flex-end">
+            <button type="button" class="mf-mini-btn primary" @click="saveSyncFolderAndRoots">
+              {{ t("common.save") }}
+            </button>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">{{ t("sync.e2eeTitle") }}</div>
+          <div class="mf-muted" style="margin: 4px 0 8px">{{ t("sync.e2eeDesc") }}</div>
+          <div class="mf-muted" style="margin-bottom: 6px; font-size: 12px">
+            {{ store.syncHasPassphrase ? t("sync.e2eeSaved") : t("sync.e2eeNotSet") }}
+          </div>
+          <div class="mf-inline-row">
+            <input
+              v-model="syncPassphraseDraft"
+              type="password"
+              class="mf-input"
+              autocomplete="new-password"
+              :placeholder="t('sync.e2eePlaceholder')"
+            />
+            <button type="button" class="mf-mini-btn primary" @click="handleSavePassphrase">
+              {{ t("sync.e2eeSaveBtn") }}
+            </button>
+            <button
+              v-if="store.syncHasPassphrase"
+              type="button"
+              class="mf-mini-btn danger"
+              @click="handleClearPassphrase"
+            >
+              {{ t("sync.e2eeClearBtn") }}
+            </button>
+          </div>
+        </section>
+
+        <section class="mf-settings-section">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">
+                {{ t("sync.statusLabel") }} <code>{{ store.syncStatus }}</code>
+              </div>
+              <div v-if="store.syncConfig.lastSyncedAt" class="mf-muted" style="font-size: 12px">
+                {{ t("sync.lastSynced") }} {{ store.syncConfig.lastSyncedAt }}
+              </div>
+              <div v-if="store.syncStatusMessage" class="mf-muted" style="font-size: 12px; color: var(--warning-text)">
+                {{ store.syncStatusMessage }}
+              </div>
+              <div v-if="syncActionNotice" class="mf-muted" style="font-size: 12px; margin-top: 4px">
+                {{ syncActionNotice }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="mf-btn primary"
+              :disabled="!store.syncConfig.enabled || store.syncStatus === 'syncing'"
+              @click="store.syncNow('manual')"
+            >
+              {{ t("sync.syncNowBtn") }}
+            </button>
+          </div>
+        </section>
+      </div>
+
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn primary" @click="emit('close')">完成</button>
+        <button type="button" class="mf-btn primary" @click="emit('close')">{{ t("common.close") }}</button>
       </div>
     </div>
   </div>
