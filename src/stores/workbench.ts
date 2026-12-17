@@ -1,7 +1,6 @@
 import { defineStore } from "pinia";
 import { computed, reactive, ref } from "vue";
 import {
-  apiTurns,
   buildAttachmentTextBlock,
   buildSkillSystemSection,
   clampMessageFontSize,
@@ -21,6 +20,7 @@ import {
 } from "@/services/apiChat";
 import {
   buildBotHandleLookup,
+  buildMarkdownMinutes,
   buildProjectExportV2,
   buildTopicExportV1,
   dedupeProjectName,
@@ -32,6 +32,13 @@ import {
   serializeTransferBundle,
   type ParsedProjectImport,
 } from "@/services/transfer";
+import {
+  buildContextPlan,
+  buildMeetingReportPrompt,
+  findActiveContextAnchor,
+  type ContextPlanResult,
+  type DraftComposerContextInput,
+} from "@/services/contextPipeline";
 import {
   cancelApiChat,
   checkApiProfile,
@@ -57,6 +64,7 @@ import type {
   ChatMessage,
   ColorPalette,
   ConnectionStatus,
+  ContextBudgetPreset,
   DefaultGroupConfig,
   DesktopEventEnvelope,
   DetectedExtensionPaths,
@@ -69,6 +77,7 @@ import type {
   McpServerSummary,
   McpSourceEntry,
   MultiBotDispatchMode,
+  PeerReplyContextPolicy,
   PersistedWorkbenchState,
   ProjectFileEntry,
   ProjectItem,
@@ -79,6 +88,7 @@ import type {
   SkillSummary,
   ThemeMode,
   UiZoomMode,
+  UsageUnitPrice,
 } from "@/types/workbench";
 import {
   createId,
@@ -98,6 +108,7 @@ import {
   downloadAndInstallAppUpdateNative,
   ensureNativeNotificationPermission,
   exportJsonDocument,
+  exportMarkdownDocument,
   getAppVersionNative,
   getBotCursor,
   getExtensionsConfigNative,
@@ -290,11 +301,17 @@ export interface PendingExternalSend {
   forceLockOverride: boolean;
   explicitTargetBotIds?: string[];
   dispatchMode?: MultiBotDispatchMode;
+  overridePeerPolicy?: PeerReplyContextPolicy;
   bots: BotConfig[];
   firstTimeBots: BotConfig[];
   crossBotQuote?: {
     senderName: string;
     excerpt: string;
+  };
+  customAction?: {
+    title: string;
+    summaryText: string;
+    run: () => Promise<void>;
   };
   onConfirmed?: () => void;
 }
@@ -340,7 +357,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.6.1");
+  const appVersion = ref<string>("0.7.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -360,6 +377,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const messageFontSize = ref<number>(14);
   const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
+  const peerReplyContextPolicy = ref<PeerReplyContextPolicy>("compact");
+  const peerReplyPolicyByChat = reactive<Record<string, PeerReplyContextPolicy>>({});
+  const contextBudgetPreset = ref<ContextBudgetPreset>("standard");
+  const usageUnitPrices = reactive<Record<string, UsageUnitPrice>>({});
+  const meetingReportModalState = ref<{ open: boolean; chatId: string; messageIds?: string[] } | null>(null);
+  const bgAppendModalState = ref<{ projectId: string; projectName: string; content: string } | null>(null);
+  const generatingMeetingReport = ref<boolean>(false);
+  const gitContextTriggerSeq = ref<number>(0);
   const modelPickerTriggerSeq = ref<number>(0);
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
   const extensionsConfig = ref<ExtensionsConfig>(defaultExtensionsConfig());
@@ -672,6 +697,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messageFontSize: messageFontSize.value,
       projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
       topicModelOverrides: JSON.parse(JSON.stringify(topicModelOverrides)),
+      peerReplyContextPolicy: peerReplyContextPolicy.value,
+      peerReplyPolicyByChat: { ...peerReplyPolicyByChat },
+      contextBudgetPreset: contextBudgetPreset.value,
+      usageUnitPrices: JSON.parse(JSON.stringify(usageUnitPrices)),
       bots: snapshotBots,
       group: group.value,
       projects: projects.value,
@@ -749,6 +778,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       for (const [cid, map] of Object.entries(loaded.topicModelOverrides)) {
         if (map && typeof map === "object") {
           topicModelOverrides[cid] = { ...map };
+        }
+      }
+    }
+    if (
+      loaded.peerReplyContextPolicy === "full" ||
+      loaded.peerReplyContextPolicy === "compact" ||
+      loaded.peerReplyContextPolicy === "latest_only"
+    ) {
+      peerReplyContextPolicy.value = loaded.peerReplyContextPolicy;
+    }
+    if (loaded.peerReplyPolicyByChat) {
+      for (const [cid, pol] of Object.entries(loaded.peerReplyPolicyByChat)) {
+        if (pol === "full" || pol === "compact" || pol === "latest_only") {
+          peerReplyPolicyByChat[cid] = pol;
+        }
+      }
+    }
+    if (
+      loaded.contextBudgetPreset === "compact" ||
+      loaded.contextBudgetPreset === "standard" ||
+      loaded.contextBudgetPreset === "large" ||
+      loaded.contextBudgetPreset === "max"
+    ) {
+      contextBudgetPreset.value = loaded.contextBudgetPreset;
+    }
+    if (loaded.usageUnitPrices) {
+      for (const [k, price] of Object.entries(loaded.usageUnitPrices)) {
+        if (price && typeof price === "object") {
+          usageUnitPrices[k] = {
+            inputPer1M: Number(price.inputPer1M) || 0,
+            cachedInputPer1M: Number(price.cachedInputPer1M) || 0,
+            outputPer1M: Number(price.outputPer1M) || 0,
+          };
         }
       }
     }
@@ -852,7 +914,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
-    void getAppVersionNative("0.6.1").then((ver) => {
+    void getAppVersionNative("0.7.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1493,10 +1555,104 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
+  function getEffectivePeerReplyPolicy(chatId?: string): PeerReplyContextPolicy {
+    if (chatId && peerReplyPolicyByChat[chatId]) {
+      return peerReplyPolicyByChat[chatId];
+    }
+    const gid = group.value.id;
+    if (chatId && !chatId.startsWith("dm:") && peerReplyPolicyByChat[gid]) {
+      return peerReplyPolicyByChat[gid];
+    }
+    return peerReplyContextPolicy.value;
+  }
+
+  async function setPeerReplyPolicy(
+    targetChatId: string | "global",
+    policy: PeerReplyContextPolicy,
+  ): Promise<void> {
+    if (targetChatId === "global") {
+      peerReplyContextPolicy.value = policy;
+    } else {
+      peerReplyPolicyByChat[targetChatId] = policy;
+    }
+    await saveState();
+    const labelMap: Record<PeerReplyContextPolicy, string> = {
+      compact: "智能跟进（未读全量 + 早期瘦身）",
+      full: "完整原文",
+      latest_only: "仅最近一轮",
+    };
+    showToast(`🧭 已切换他方历史策略：${labelMap[policy]}`);
+  }
+
+  async function setContextBudgetPreset(preset: ContextBudgetPreset): Promise<void> {
+    if (contextBudgetPreset.value === preset) return;
+    contextBudgetPreset.value = preset;
+    await saveState();
+  }
+
+  async function setUsageUnitPrice(modelKey: string, price: UsageUnitPrice): Promise<void> {
+    const cleanKey = modelKey.trim();
+    if (!cleanKey) return;
+    usageUnitPrices[cleanKey] = {
+      inputPer1M: Math.max(0, Number(price.inputPer1M) || 0),
+      cachedInputPer1M: Math.max(0, Number(price.cachedInputPer1M) || 0),
+      outputPer1M: Math.max(0, Number(price.outputPer1M) || 0),
+    };
+    await saveState();
+  }
+
+  function getContextPlanPreview(opts?: {
+    draftMessage?: DraftComposerContextInput;
+    targetBotIds?: string[];
+    overridePeerPolicy?: PeerReplyContextPolicy;
+  }): ContextPlanResult | null {
+    const cid = activeChatId.value;
+    if (!cid) return null;
+    const pool = chatBots.value.filter((b) => b.api);
+    if (pool.length === 0) return null;
+
+    const pickedBot =
+      (opts?.targetBotIds?.length
+        ? pool.find((b) => opts.targetBotIds!.includes(b.id))
+        : undefined) || pool[0];
+    if (!pickedBot?.api) return null;
+
+    const chatPrompt =
+      chatSystemPrompts[cid]?.trim() ||
+      (!cid.startsWith("dm:") ? chatSystemPrompts[group.value.id]?.trim() : "") ||
+      pickedBot.api.systemPrompt?.trim() ||
+      "";
+    const req = requirements.value.find((r) => r.chatId === cid);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const projectBackground =
+      isChatProjectBackgroundEnabled(cid) && proj?.background?.trim() ? proj.background.trim() : "";
+
+    const enabledSkills = skills.value.filter((s) => s.enabled);
+    const skillSystemSection = buildSkillSystemSection({
+      autoIndexSkills: extensionsConfig.value.autoInjectSkillIndex ? enabledSkills : [],
+      activeSkills: [],
+    });
+    const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+
+    return buildContextPlan(messagesByChat[cid] || [], pickedBot.id, cid, {
+      systemPrompt: combinedSystemPrompt || undefined,
+      projectBackground: projectBackground || undefined,
+      shareGroupContext: isGroupContextShared(cid),
+      isPrivate: cid.startsWith("dm:"),
+      peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(cid),
+      budgetPreset: contextBudgetPreset.value,
+      draftMessage: opts?.draftMessage,
+    });
+  }
+
   async function runApiTurn(
     bot: BotConfig,
     chatId: string,
-    opts?: { latestImages?: ApiImageInput[]; activeSkillNames?: string[] },
+    opts?: {
+      latestImages?: ApiImageInput[];
+      activeSkillNames?: string[];
+      overridePeerPolicy?: PeerReplyContextPolicy;
+    },
   ): Promise<void> {
     if (!bot.api) return;
     const key = `${bot.id}:${chatId}`;
@@ -1546,12 +1702,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       });
       const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
 
-      const turns = apiTurns(messagesByChat[chatId] || [], bot.id, chatId, {
+      const plan = buildContextPlan(messagesByChat[chatId] || [], bot.id, chatId, {
         systemPrompt: combinedSystemPrompt || undefined,
         projectBackground: projectBackground || undefined,
         latestImages: opts?.latestImages,
         shareGroupContext: isGroupContextShared(chatId),
+        isPrivate: chatId.startsWith("dm:"),
+        peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(chatId),
+        budgetPreset: contextBudgetPreset.value,
       });
+      const turns = plan.turns;
       let pendingDelta = "";
       let pendingReasoning = "";
       let flushedOnce = false;
@@ -1694,6 +1854,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       stagedProjectFiles?: ProjectFileEntry[];
       activeSkillNames?: string[];
       dispatchMode?: MultiBotDispatchMode;
+      overridePeerPolicy?: PeerReplyContextPolicy;
     },
   ): Promise<boolean> {
     const target = activeTarget.value;
@@ -1931,6 +2092,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           forceLockOverride,
           explicitTargetBotIds: opts?.explicitTargetBotIds,
           dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
+          overridePeerPolicy: opts?.overridePeerPolicy,
           bots: apiBots,
           firstTimeBots,
           crossBotQuote,
@@ -2108,6 +2270,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           await runApiTurn(bot, target.chatId, {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
+            overridePeerPolicy: opts?.overridePeerPolicy,
           });
           return;
         }
@@ -2167,6 +2330,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           const runPromise = runApiTurn(bot, target.chatId, {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
+            overridePeerPolicy: opts?.overridePeerPolicy,
           });
           if (
             openCodeLockTarget &&
@@ -2598,6 +2762,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       externalSendAckBotIds.value = Array.from(ackSet);
       await saveState();
     }
+    if (pending.customAction) {
+      await pending.customAction.run();
+      pending.onConfirmed?.();
+      return;
+    }
     const ok = await sendChatMessage(
       pending.rawText,
       pending.stagedFiles,
@@ -2608,6 +2777,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         stagedProjectFiles: pending.stagedProjectFiles,
         activeSkillNames: pending.activeSkillNames,
         dispatchMode: pending.dispatchMode,
+        overridePeerPolicy: pending.overridePeerPolicy,
       },
     );
     if (ok) {
@@ -2632,6 +2802,363 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       createdAt: new Date().toISOString(),
     });
     showToast("🧹 已开启新上下文，之后提问不会再携带上方历史");
+  }
+
+  async function toggleMessageExcludeFromContext(chatId: string, msgId: string): Promise<void> {
+    const list = messagesByChat[chatId];
+    if (!list) return;
+    const msg = list.find((m) => m.id === msgId);
+    if (!msg || msg.kind === "context_divider") return;
+    msg.excludeFromContext = !msg.excludeFromContext;
+    msg.updatedAt = new Date().toISOString();
+    await persistMessage(msg);
+    showToast(msg.excludeFromContext ? "🚫 该消息已排除出上下文" : "↩ 该消息已恢复带入上下文");
+  }
+
+  async function setMessagesExcludeFromContext(
+    chatId: string,
+    msgIds: string[],
+    exclude: boolean,
+  ): Promise<void> {
+    const list = messagesByChat[chatId];
+    if (!list || msgIds.length === 0) return;
+    const idSet = new Set(msgIds);
+    const now = new Date().toISOString();
+    let changed = 0;
+    for (const msg of list) {
+      if (msg.kind === "context_divider" || !idSet.has(msg.id)) continue;
+      if (Boolean(msg.excludeFromContext) !== exclude) {
+        msg.excludeFromContext = exclude;
+        msg.updatedAt = now;
+        await persistMessage(msg);
+        changed += 1;
+      }
+    }
+    if (changed > 0) {
+      showToast(
+        exclude ? `🚫 已批量排除 ${changed} 条消息出上下文` : `↩ 已批量恢复 ${changed} 条消息到上下文`,
+      );
+    }
+  }
+
+  function openMeetingReportModal(opts?: { chatId?: string; messageIds?: string[] }): void {
+    const cid = opts?.chatId || activeChatId.value;
+    if (!cid) return;
+    meetingReportModalState.value = {
+      open: true,
+      chatId: cid,
+      messageIds: opts?.messageIds && opts.messageIds.length > 0 ? [...opts.messageIds] : undefined,
+    };
+  }
+
+  function closeMeetingReportModal(): void {
+    meetingReportModalState.value = null;
+  }
+
+  function requestOpenGitContext(): void {
+    gitContextTriggerSeq.value += 1;
+  }
+
+  async function generateMeetingReport(params: {
+    chatId: string;
+    writerBotId: string;
+    mode: "meeting_report" | "compact";
+    useAsAnchor: boolean;
+    keepRecentCount: number;
+    messageIds?: string[];
+    confirmedExternal?: boolean;
+  }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
+    const writerBot = bots.value.find((b) => b.id === params.writerBotId);
+    if (!writerBot?.api) {
+      showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+      return { ok: false };
+    }
+    const rt = ensureRuntime(writerBot.id);
+    if (rt.status !== "online") {
+      showToast(rt.lastError || `请先启用并检查 ${writerBot.name} 状态`);
+      return { ok: false };
+    }
+
+    const fullList = (messagesByChat[params.chatId] || []).filter((m) => !m.deletedAt);
+    const { anchorIndex, anchorSummary } = findActiveContextAnchor(fullList);
+    const idFilter =
+      params.messageIds && params.messageIds.length > 0 ? new Set(params.messageIds) : null;
+    const rawRange = idFilter ? fullList : fullList.slice(anchorIndex + 1);
+    const targetMsgs = rawRange.filter(
+      (m) =>
+        m.kind !== "context_divider" &&
+        !m.excludeFromContext &&
+        m.text.trim().length > 0 &&
+        (!idFilter || idFilter.has(m.id)),
+    );
+
+    if (targetMsgs.length === 0 && !anchorSummary) {
+      showToast("当前阶段暂无可汇总的有效对话记录");
+      return { ok: false };
+    }
+
+    const otherBotNames = Array.from(
+      new Set(
+        targetMsgs
+          .filter((m) => m.senderType === "bot" && m.botId && m.botId !== writerBot.id)
+          .map((m) => m.senderName),
+      ),
+    );
+    const firstTime = !externalSendAckBotIds.value.includes(writerBot.id);
+    if (!params.confirmedExternal && (otherBotNames.length > 0 || firstTime)) {
+      const modeLabel = params.mode === "compact" ? "极简压缩摘要" : "6 段式会议报告";
+      const peerNote =
+        otherBotNames.length > 0
+          ? `包含来自 ${otherBotNames.join("、")} 的回复，将发送给 ${writerBot.name} 生成${modeLabel}。`
+          : `将本话题 ${targetMsgs.length} 条记录发送给 ${writerBot.name} 生成${modeLabel}。`;
+      pendingExternalSend.value = {
+        chatId: params.chatId,
+        isGroup: !params.chatId.startsWith("dm:"),
+        rawText: "",
+        stagedFiles: [],
+        forceLockOverride: false,
+        bots: [writerBot],
+        firstTimeBots: firstTime ? [writerBot] : [],
+        customAction: {
+          title: "📋 生成会议报告 / 阶段汇总外发确认",
+          summaryText: `${peerNote} 请确认内容不含敏感凭据或私有密钥。`,
+          run: async () => {
+            await generateMeetingReport({ ...params, confirmedExternal: true });
+          },
+        },
+      };
+      return { ok: false, pendingConfirm: true };
+    }
+
+    const req = requirements.value.find((r) => r.chatId === params.chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const resolvedModel = resolveBotModelForChat(writerBot, params.chatId, proj?.id);
+    const effectiveProfile: ApiProfile = resolvedModel
+      ? { ...writerBot.api, model: resolvedModel.model }
+      : writerBot.api;
+
+    const prompt = buildMeetingReportPrompt({
+      mode: params.mode,
+      topicTitle: req?.title || "当前话题",
+      previousAnchorSummary: idFilter ? undefined : anchorSummary,
+      messages: targetMsgs,
+    });
+
+    generatingMeetingReport.value = true;
+    const requestId = createId("report");
+    try {
+      const result = await requestApiChat(
+        effectiveProfile,
+        [{ role: "user", content: prompt }],
+        requestId,
+        undefined,
+        proj?.workDir?.trim() || undefined,
+        false,
+      );
+      const summary = result.content.trim();
+      if (!summary) {
+        showToast("生成结果为空，请重试或更换模型");
+        return { ok: false };
+      }
+
+      const list = messagesByChat[params.chatId] || (messagesByChat[params.chatId] = []);
+      const keepN =
+        params.useAsAnchor && !idFilter ? Math.max(0, Math.min(2, params.keepRecentCount)) : 0;
+      const insertIdx = keepN > 0 && list.length > keepN ? list.length - keepN : list.length;
+
+      let createdAt = new Date().toISOString();
+      if (insertIdx < list.length) {
+        const nextTs = Date.parse(list[insertIdx].createdAt);
+        if (Number.isFinite(nextTs)) {
+          createdAt = new Date(nextTs - 1).toISOString();
+        }
+      }
+
+      const reportCard: ChatMessage = {
+        id: createId("rep"),
+        kind: "context_divider",
+        chatId: params.chatId,
+        senderType: "system",
+        senderName: "系统",
+        text: `${params.mode === "compact" ? "压缩摘要" : "会议报告"}（涵盖 ${targetMsgs.length} 条消息）`,
+        summary,
+        summaryMode: params.mode,
+        useAsContextAnchor: params.useAsAnchor,
+        compactedCount: targetMsgs.length,
+        compactedByBotId: writerBot.id,
+        compactedAt: new Date().toISOString(),
+        createdAt,
+      };
+
+      list.splice(insertIdx, 0, reportCard);
+      await persistMessage(reportCard);
+      meetingReportModalState.value = null;
+      showToast(
+        params.useAsAnchor
+          ? `✅ 已生成${params.mode === "compact" ? "压缩摘要" : "会议报告"}并设为新上下文锚点`
+          : "✅ 已生成会议报告卡片（未影响原上下文连续窗口）",
+        4200,
+      );
+      return { ok: true };
+    } catch (err) {
+      showToast(
+        `❌ 生成会议报告失败：${err instanceof Error ? err.message : typeof err === "string" ? err : "请求异常"}`,
+        5000,
+      );
+      return { ok: false };
+    } finally {
+      generatingMeetingReport.value = false;
+    }
+  }
+
+  async function toggleReportAnchor(chatId: string, msgId: string): Promise<void> {
+    const list = messagesByChat[chatId];
+    if (!list) return;
+    const msg = list.find((m) => m.id === msgId);
+    if (!msg || msg.kind !== "context_divider") return;
+    msg.useAsContextAnchor = !msg.useAsContextAnchor;
+    msg.updatedAt = new Date().toISOString();
+    await persistMessage(msg);
+    showToast(
+      msg.useAsContextAnchor
+        ? "⚓ 已设为新上下文锚点（后续对话从此处起算并携带报告）"
+        : "↩ 已取消上下文锚点（恢复历史对话连续带入）",
+    );
+  }
+
+  async function updateReportSummary(
+    chatId: string,
+    msgId: string,
+    nextSummary: string,
+  ): Promise<void> {
+    const clean = nextSummary.trim();
+    if (!clean) {
+      showToast("报告正文不能为空");
+      return;
+    }
+    const list = messagesByChat[chatId];
+    if (!list) return;
+    const msg = list.find((m) => m.id === msgId);
+    if (!msg || msg.kind !== "context_divider") return;
+    msg.summary = clean;
+    msg.updatedAt = new Date().toISOString();
+    await persistMessage(msg);
+    showToast("✅ 已更新会议报告内容，后续对话将按修订版执行");
+  }
+
+  function openAppendToProjectBg(chatId: string, content: string): void {
+    const clean = content.trim();
+    if (!clean) return;
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : activeProject.value;
+    if (!proj) {
+      showToast("当前会话未关联工作项目，无法沉淀到项目背景");
+      return;
+    }
+    bgAppendModalState.value = {
+      projectId: proj.id,
+      projectName: proj.name,
+      content: clean,
+    };
+  }
+
+  function closeAppendToProjectBg(): void {
+    bgAppendModalState.value = null;
+  }
+
+  async function confirmAppendToProjectBg(editedContent: string): Promise<void> {
+    const modal = bgAppendModalState.value;
+    if (!modal) return;
+    const clean = editedContent.trim();
+    if (!clean) {
+      showToast("待追加的背景内容不能为空");
+      return;
+    }
+    const proj = projects.value.find((p) => p.id === modal.projectId);
+    bgAppendModalState.value = null;
+    if (!proj) return;
+    proj.background = proj.background.trim() ? `${proj.background.trim()}\n\n${clean}` : clean;
+    proj.updatedAt = new Date().toISOString();
+    await saveState();
+    for (const r of requirements.value) {
+      if (r.projectId === proj.id) {
+        void syncRequirementContext(r.id);
+      }
+    }
+    showToast(`📌 已将会议报告沉淀至项目「${proj.name}」背景`);
+  }
+
+  async function exportTopicToMarkdown(
+    requirementId: string,
+    opts?: { includeReasoning?: boolean; foldLongAttachments?: boolean },
+  ): Promise<void> {
+    const req = requirements.value.find((r) => r.id === requirementId);
+    if (!req) return;
+    const proj = projects.value.find((p) => p.id === req.projectId);
+    try {
+      const msgs = await loadSanitizedTopicMessages(req.chatId);
+      const md = buildMarkdownMinutes({
+        title: req.title,
+        projectName: proj?.name,
+        messages: msgs,
+        includeReasoning: opts?.includeReasoning ?? false,
+        foldLongAttachments: opts?.foldLongAttachments ?? true,
+      });
+      const defaultName = makeExportFileName("mayflower-minutes", req.title).replace(/\.json$/, ".md");
+      const savedPath = await exportMarkdownDocument(defaultName, md, "导出话题为 Markdown 纪要");
+      if (savedPath) {
+        showToast(`✅ 已导出 Markdown 纪要：${savedPath}`, 4200);
+      }
+    } catch (err) {
+      showToast(`❌ 导出 Markdown 失败：${err instanceof Error ? err.message : "写入失败"}`);
+    }
+  }
+
+  async function exportSelectedMessagesToMarkdown(chatId: string, msgIds: string[]): Promise<void> {
+    const idSet = new Set(msgIds);
+    const all = messagesByChat[chatId] || [];
+    const chosen = all.filter((m) => idSet.has(m.id));
+    if (chosen.length === 0) return;
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : activeProject.value;
+    try {
+      const md = buildMarkdownMinutes({
+        title: `${req?.title || "对话片段"}（精选 ${chosen.length} 条）`,
+        projectName: proj?.name,
+        messages: chosen,
+        includeReasoning: false,
+        foldLongAttachments: true,
+      });
+      const defaultName = makeExportFileName("mayflower-selection", req?.title || "notes").replace(
+        /\.json$/,
+        ".md",
+      );
+      const savedPath = await exportMarkdownDocument(defaultName, md, "导出所选消息为 Markdown");
+      if (savedPath) {
+        showToast(`✅ 已导出精选纪要：${savedPath}`, 4200);
+      }
+    } catch (err) {
+      showToast(`❌ 导出 Markdown 失败：${err instanceof Error ? err.message : "写入失败"}`);
+    }
+  }
+
+  async function exportReportToMarkdown(msg: ChatMessage): Promise<void> {
+    if (!msg.summary?.trim()) return;
+    const req = requirements.value.find((r) => r.chatId === msg.chatId);
+    try {
+      const header = `# ${req?.title || "话题"} · 会议报告\n\n- 生成时间：${msg.compactedAt || msg.createdAt}\n- 涵盖消息：${msg.compactedCount ?? "-"} 条\n\n`;
+      const content = `${header}${msg.summary.trim()}\n`;
+      const defaultName = makeExportFileName("mayflower-report", req?.title || "report").replace(
+        /\.json$/,
+        ".md",
+      );
+      const savedPath = await exportMarkdownDocument(defaultName, content, "导出会议报告 (.md)");
+      if (savedPath) {
+        showToast(`✅ 已导出会议报告：${savedPath}`, 4200);
+      }
+    } catch (err) {
+      showToast(`❌ 导出会议报告失败：${err instanceof Error ? err.message : "写入失败"}`);
+    }
   }
 
   async function setChatSystemPrompt(chatId: string, prompt: string): Promise<void> {
@@ -3910,6 +4437,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     activeRequirement,
     activeProject,
     activeMessages,
+    messagesByChat,
     activeProgressList,
     activeCancelPhase,
     groupBots,
@@ -3949,6 +4477,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     groupFolded,
     projectModelOverrides,
     topicModelOverrides,
+    peerReplyContextPolicy,
+    peerReplyPolicyByChat,
+    contextBudgetPreset,
+    usageUnitPrices,
+    meetingReportModalState,
+    bgAppendModalState,
+    generatingMeetingReport,
+    gitContextTriggerSeq,
     modelPickerTriggerSeq,
     composerPrefillText,
     extensionsConfig,
@@ -3992,6 +4528,25 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     confirmPendingExternalSend,
     cancelPendingExternalSend,
     insertContextDivider,
+    toggleMessageExcludeFromContext,
+    setMessagesExcludeFromContext,
+    getEffectivePeerReplyPolicy,
+    setPeerReplyPolicy,
+    setContextBudgetPreset,
+    setUsageUnitPrice,
+    getContextPlanPreview,
+    openMeetingReportModal,
+    closeMeetingReportModal,
+    requestOpenGitContext,
+    generateMeetingReport,
+    toggleReportAnchor,
+    updateReportSummary,
+    openAppendToProjectBg,
+    closeAppendToProjectBg,
+    confirmAppendToProjectBg,
+    exportTopicToMarkdown,
+    exportSelectedMessagesToMarkdown,
+    exportReportToMarkdown,
     setChatSystemPrompt,
     isChatProjectBackgroundEnabled,
     toggleChatProjectBackground,

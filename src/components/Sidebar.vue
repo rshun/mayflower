@@ -3,7 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import type { PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
+import type {
+  BotConfig,
+  PeerReplyContextPolicy,
+  ProjectItem,
+  RequirementItem,
+  RequirementStatus,
+} from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
 import { projectIcon } from "@/utils/icons";
 import { displayBotModeLabel } from "@/services/apiChat";
@@ -234,6 +240,18 @@ async function handleBindProjectDir(proj: ProjectItem): Promise<void> {
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
   await store.bindProjectWorkDir(proj.id);
+}
+
+function peerPolicyShortLabel(pol: PeerReplyContextPolicy): string {
+  if (pol === "full") return "完整原文";
+  if (pol === "latest_only") return "仅最近一轮";
+  return "智能跟进";
+}
+
+function nextPeerPolicy(cur: PeerReplyContextPolicy): PeerReplyContextPolicy {
+  if (cur === "compact") return "full";
+  if (cur === "full") return "latest_only";
+  return "compact";
 }
 
 async function confirmDeleteProject(projectId: string): Promise<void> {
@@ -961,7 +979,45 @@ function statusBadgeLabel(status: RequirementStatus): string {
               {{ store.isGroupContextShared(contextMenu.req.chatId) ? "开" : "关" }}
             </span>
           </button>
+          <button
+            v-if="!contextMenu.isPrivate && store.isGroupContextShared(contextMenu.req.chatId)"
+            type="button"
+            class="mf-context-menu-item"
+            title="点击循环切换：智能跟进 / 完整原文 / 仅最近一轮"
+            @click="
+              void store.setPeerReplyPolicy(
+                contextMenu.req.chatId,
+                nextPeerPolicy(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)),
+              );
+              closeContextMenu();
+            "
+          >
+            <span>🧭 他方历史策略</span>
+            <span class="mf-context-menu-state">
+              {{ peerPolicyShortLabel(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)) }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.selectRequirement(contextMenu.req.id).then(() => store.openMeetingReportModal({ chatId: contextMenu.req.chatId }));
+              closeContextMenu();
+            "
+          >
+            <span>📋 会议报告 / 压缩</span>
+          </button>
           <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.exportTopicToMarkdown(contextMenu.req.id);
+              closeContextMenu();
+            "
+          >
+            <span>📝 导出 Markdown 纪要</span>
+          </button>
           <button
             type="button"
             class="mf-context-menu-item"
@@ -1045,6 +1101,23 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span>🔗 共享群上下文</span>
             <span class="mf-context-menu-state">
               {{ store.shareGroupContextByChat[store.group.id] !== false ? "开" : "关" }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            title="点击循环切换默认他方历史策略：智能跟进 / 完整原文 / 仅最近一轮"
+            @click="
+              void store.setPeerReplyPolicy(
+                'global',
+                nextPeerPolicy(store.peerReplyContextPolicy),
+              );
+              closeContextMenu();
+            "
+          >
+            <span>🧭 他方历史策略</span>
+            <span class="mf-context-menu-state">
+              {{ peerPolicyShortLabel(store.peerReplyContextPolicy) }}
             </span>
           </button>
           <div class="mf-context-menu-sep" />

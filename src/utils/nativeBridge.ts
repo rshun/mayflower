@@ -11,6 +11,7 @@ import type {
   DiscoveredAiProject,
   DiscoveredLocalBot,
   ExtensionsConfig,
+  GitContextSnapshot,
   McpProbeResult,
   McpServerSummary,
   PersistedWorkbenchState,
@@ -20,6 +21,7 @@ import type {
   SearchHit,
   SkillContent,
   SkillSummary,
+  UsageLedgerSummary,
   WindowZoomMetrics,
 } from "@/types/workbench";
 
@@ -229,6 +231,47 @@ export async function readProjectFileNative(
     throw new Error("读取项目本地文件需要 Mayflower 桌面版");
   }
   return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
+}
+
+export async function getGitContextNative(
+  workDir: string,
+  kind: "status" | "diff" | "diff_staged" | "log",
+  logLimit = 10,
+): Promise<GitContextSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("读取 Git 上下文需要 Mayflower 桌面版");
+  }
+  return tauriInvoke<GitContextSnapshot>("get_git_context", {
+    workDir,
+    kind,
+    logLimit,
+  });
+}
+
+export async function getUsageLedgerSummaryNative(rangeDays?: number): Promise<UsageLedgerSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      totals: {
+        requests: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+      },
+      byDay: [],
+      byModel: [],
+      byChannel: [],
+      recordCount: 0,
+      skippedLines: 0,
+      earliestEndedAt: null,
+      latestEndedAt: null,
+    };
+  }
+  return tauriInvoke<UsageLedgerSummary>("get_usage_ledger_summary", {
+    rangeDays: rangeDays ?? null,
+  });
 }
 
 export async function cancelApiChat(requestId: string): Promise<void> {
@@ -486,6 +529,39 @@ export async function exportJsonDocument(
   return defaultFileName;
 }
 
+export async function exportMarkdownDocument(
+  defaultFileName: string,
+  markdownContent: string,
+  title = "导出 Markdown 纪要",
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title,
+      defaultPath: defaultFileName,
+      filters: [{ name: "Markdown 文件", extensions: ["md", "markdown"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    return tauriInvoke<string>("export_markdown_file", {
+      filePath: selected,
+      markdownContent,
+    });
+  }
+
+  const blob = new Blob([markdownContent], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = defaultFileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return defaultFileName;
+}
+
 export async function pickAndReadJsonDocument(
   title = "选择 Mayflower JSON 导入包",
 ): Promise<{ path: string; content: string } | null> {
@@ -660,7 +736,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.6.1"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.7.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -672,7 +748,7 @@ export async function getAppVersionNative(fallback = "0.6.1"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.6.1"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.7.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

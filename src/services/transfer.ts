@@ -500,3 +500,101 @@ export function remapModelOverridesToLocalBots(
   }
   return out;
 }
+
+export function buildMarkdownMinutes(params: {
+  title: string;
+  projectName?: string;
+  messages: ChatMessage[];
+  includeReasoning?: boolean;
+  foldLongAttachments?: boolean;
+  exportedAt?: string;
+}): string {
+  const {
+    title,
+    projectName,
+    messages,
+    includeReasoning = false,
+    foldLongAttachments = true,
+    exportedAt,
+  } = params;
+
+  const lines: string[] = [];
+  lines.push(`# ${title.trim() || "Mayflower 对话研发纪要"}`);
+  lines.push("");
+  if (projectName?.trim()) {
+    lines.push(`- **所属项目**：${projectName.trim()}`);
+  }
+  lines.push(`- **导出时间**：${exportedAt || new Date().toISOString()}`);
+  lines.push(`- **消息总数**：${messages.length}`);
+  lines.push("");
+  lines.push("---");
+  lines.push("");
+
+  for (const msg of messages) {
+    if (msg.deletedAt) continue;
+
+    if (msg.kind === "context_divider") {
+      if (msg.summary?.trim()) {
+        lines.push(`## 📋 ${msg.text || "阶段会议报告"}${msg.useAsContextAnchor ? "（当前上下文锚点）" : ""}`);
+        lines.push("");
+        lines.push(msg.summary.trim());
+        lines.push("");
+        lines.push("---");
+        lines.push("");
+      } else {
+        lines.push(`> 🧹 ${msg.text || "新上下文分隔线"}`);
+        lines.push("");
+      }
+      continue;
+    }
+
+    const roleTag = msg.senderType === "user" ? "👤" : "🤖";
+    const exclTag = msg.excludeFromContext ? " `已排除出上下文`" : "";
+    const modelTag = msg.modelName ? ` · \`${msg.modelName}\`` : "";
+    lines.push(`### ${roleTag} ${msg.senderName}${modelTag}${exclTag}`);
+    lines.push(`<sub>${msg.createdAt}</sub>`);
+    lines.push("");
+
+    if (msg.replyTo?.excerpt) {
+      const q = msg.replyTo.excerpt.replace(/\r?\n/g, " ");
+      lines.push(`> 引用 **${msg.replyTo.senderName}**：${q}`);
+      lines.push("");
+    }
+
+    if (includeReasoning && msg.reasoning?.trim()) {
+      lines.push("<details>");
+      lines.push(`<summary>💭 思考过程（${msg.reasoning.trim().length} 字）</summary>`);
+      lines.push("");
+      lines.push(msg.reasoning.trim());
+      lines.push("");
+      lines.push("</details>");
+      lines.push("");
+    }
+
+    let body = (msg.text || "").replace(/\r\n/g, "\n").trim();
+    if (foldLongAttachments && body.includes("附件文件 `")) {
+      body = body.replace(
+        /附件文件 `([^`\n]+)` 内容如下：\n(`{3,})[^\n]*\n([\s\S]*?)\n\2/g,
+        (_m, fname: string, fence: string, inner: string) => {
+          const lineCount = inner.split("\n").length;
+          if (lineCount <= 20) return _m;
+          return `<details>\n<summary>📄 附件 \`${fname}\`（共 ${lineCount} 行）</summary>\n\n${fence}\n${inner}\n${fence}\n\n</details>`;
+        },
+      );
+    }
+    if (body) {
+      lines.push(body);
+      lines.push("");
+    }
+
+    if (msg.attachments && msg.attachments.length > 0) {
+      const attList = msg.attachments
+        .map((a) => `\`${a.name}\` (${a.size} B)`)
+        .join("、");
+      lines.push(`- 📎 附件：${attList}`);
+      lines.push("");
+    }
+  }
+
+  return `${lines.join("\n").replace(/\r\n/g, "\n").trimEnd()}\n`;
+}

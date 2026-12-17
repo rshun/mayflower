@@ -7,6 +7,67 @@ export type ThemeMode = "light" | "dark" | "system";
 export type ColorPalette = "ocean" | "emerald" | "amber" | "rose" | "violet" | "graphite";
 export type UiZoomMode = "auto" | "manual";
 export type MultiBotDispatchMode = "sequential" | "parallel";
+export type PeerReplyContextPolicy = "full" | "compact" | "latest_only";
+export type ContextBudgetPreset = "compact" | "standard" | "large" | "max";
+
+export interface UsageUnitPrice {
+  inputPer1M: number;
+  cachedInputPer1M: number;
+  outputPer1M: number;
+}
+
+export interface UsageTotals {
+  requests: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+}
+
+export interface UsageDailyBucket {
+  date: string;
+  totals: UsageTotals;
+}
+
+export interface UsageModelBucket {
+  provider: string;
+  model: string;
+  channel: string;
+  totals: UsageTotals;
+}
+
+export interface UsageChannelBucket {
+  channel: string;
+  totals: UsageTotals;
+}
+
+export interface UsageLedgerSummary {
+  totals: UsageTotals;
+  byDay: UsageDailyBucket[];
+  byModel: UsageModelBucket[];
+  byChannel: UsageChannelBucket[];
+  recordCount: number;
+  skippedLines: number;
+  earliestEndedAt?: string | null;
+  latestEndedAt?: string | null;
+}
+
+export interface GitContextFileItem {
+  relPath: string;
+  content: string;
+  charCount: number;
+}
+
+export interface GitContextSnapshot {
+  kind: "status" | "diff" | "diff_staged" | "log";
+  branch: string;
+  files: GitContextFileItem[];
+  rawSummary: string;
+  totalChars: number;
+  filteredSensitiveCount: number;
+}
 
 export interface WindowZoomMetrics {
   maximized: boolean;
@@ -272,6 +333,7 @@ export interface ReplyQuote {
   messageId: string;
   senderName: string;
   excerpt: string;
+  quoteOnly?: boolean;
 }
 
 export interface ChatMessage {
@@ -367,6 +429,10 @@ export interface PersistedWorkbenchState {
   messageFontSize?: number;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  peerReplyContextPolicy?: PeerReplyContextPolicy;
+  peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
+  contextBudgetPreset?: ContextBudgetPreset;
+  usageUnitPrices?: Record<string, UsageUnitPrice>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

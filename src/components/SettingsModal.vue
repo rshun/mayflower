@@ -7,15 +7,21 @@ import type {
   McpServerSummary,
   McpSourceEntry,
   ThemeMode,
+  UsageLedgerSummary,
+  UsageTotals,
 } from "@/types/workbench";
 import { THEME_PALETTES } from "@/utils/icons";
-import { pickLocalDirectory, pickMcpConfigFileNative } from "@/utils/nativeBridge";
+import {
+  getUsageLedgerSummaryNative,
+  pickLocalDirectory,
+  pickMcpConfigFileNative,
+} from "@/utils/nativeBridge";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
-const activeTab = ref<"general" | "skills" | "mcp">("general");
+const activeTab = ref<"general" | "skills" | "mcp" | "usage">("general");
 const newSkillsDirInput = ref("");
 const skillSearch = ref("");
 const customMcpPathInput = ref("");
@@ -25,6 +31,16 @@ const probingServer = reactive<Record<string, boolean>>({});
 const expandedMcpTools = reactive<Record<string, boolean>>({});
 const zoomPercentDraft = ref<string>("100");
 const fontSizeDraft = ref<string>("14");
+
+// Usage stats tab state (FR-OBS-01)
+const usageRangeDays = ref<number | undefined>(30);
+const loadingUsage = ref(false);
+const usageError = ref("");
+const usageSummary = ref<UsageLedgerSummary | null>(null);
+const priceDraftModel = ref("");
+const priceDraftInput = ref("0");
+const priceDraftCached = ref("0");
+const priceDraftOutput = ref("0");
 
 const filteredSkills = computed(() => {
   const q = skillSearch.value.trim().toLowerCase();
@@ -85,6 +101,81 @@ const groupedMcpServers = computed(() => {
 
 const hasMcpConflicts = computed(() => store.mcpServers.some((s) => s.conflict));
 
+async function refreshUsageSummary(days = usageRangeDays.value): Promise<void> {
+  usageRangeDays.value = days;
+  loadingUsage.value = true;
+  usageError.value = "";
+  try {
+    usageSummary.value = await getUsageLedgerSummaryNative(days);
+  } catch (err) {
+    usageError.value = err instanceof Error ? err.message : typeof err === "string" ? err : "读取用量失败";
+  } finally {
+    loadingUsage.value = false;
+  }
+}
+
+function estimateBucketCost(model: string, totals: UsageTotals): number {
+  const price = store.usageUnitPrices[model];
+  if (!price) return 0;
+  return (
+    (totals.inputTokens / 1_000_000) * (price.inputPer1M || 0) +
+    (totals.cachedInputTokens / 1_000_000) * (price.cachedInputPer1M || 0) +
+    (totals.outputTokens / 1_000_000) * (price.outputPer1M || 0)
+  );
+}
+
+const totalEstimatedCost = computed(() => {
+  if (!usageSummary.value) return 0;
+  return usageSummary.value.byModel.reduce(
+    (sum, b) => sum + estimateBucketCost(b.model, b.totals),
+    0,
+  );
+});
+
+const usageCacheHitRate = computed(() => {
+  const t = usageSummary.value?.totals;
+  if (!t) return 0;
+  const totalIn = t.inputTokens + t.cachedInputTokens;
+  return totalIn > 0 ? Math.round((t.cachedInputTokens / totalIn) * 100) : 0;
+});
+
+const maxDailyTokens = computed(() => {
+  if (!usageSummary.value || usageSummary.value.byDay.length === 0) return 1;
+  return Math.max(1, ...usageSummary.value.byDay.map((d) => d.totals.totalTokens));
+});
+
+function formatCompactNum(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function channelDisplayName(ch: string): string {
+  if (ch === "direct_api") return "API 直连";
+  if (ch === "subscription") return "本机 CLI 订阅";
+  if (ch === "litellm") return "LiteLLM 代理";
+  return "其他";
+}
+
+function startEditModelPrice(model: string): void {
+  priceDraftModel.value = model;
+  const cur = store.usageUnitPrices[model];
+  priceDraftInput.value = String(cur?.inputPer1M ?? 0);
+  priceDraftCached.value = String(cur?.cachedInputPer1M ?? 0);
+  priceDraftOutput.value = String(cur?.outputPer1M ?? 0);
+}
+
+async function saveModelPrice(): Promise<void> {
+  if (!priceDraftModel.value.trim()) return;
+  await store.setUsageUnitPrice(priceDraftModel.value, {
+    inputPer1M: Number(priceDraftInput.value) || 0,
+    cachedInputPer1M: Number(priceDraftCached.value) || 0,
+    outputPer1M: Number(priceDraftOutput.value) || 0,
+  });
+  store.showToast(`已保存模型「${priceDraftModel.value}」单价配置`);
+  priceDraftModel.value = "";
+}
+
 watch(
   () => props.open,
   (isOpen) => {
@@ -92,9 +183,18 @@ watch(
       zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
       fontSizeDraft.value = String(store.messageFontSize);
       void store.refreshExtensions(store.activeProject?.workDir);
+      if (activeTab.value === "usage") {
+        void refreshUsageSummary();
+      }
     }
   },
 );
+
+watch(activeTab, (tab) => {
+  if (tab === "usage" && props.open) {
+    void refreshUsageSummary();
+  }
+});
 
 watch(
   () => store.effectiveUiZoom,
@@ -351,6 +451,14 @@ onBeforeUnmount(() => {
           @click="activeTab = 'mcp'"
         >
           🔌 MCP ({{ store.mcpServers.filter((s) => s.enabled && !s.configError).length }})
+        </button>
+        <button
+          type="button"
+          class="mf-settings-tab"
+          :class="{ active: activeTab === 'usage' }"
+          @click="activeTab = 'usage'"
+        >
+          📊 用量统计
         </button>
       </div>
 
@@ -701,7 +809,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tab 3: MCP -->
-      <div v-else class="mf-modal-body mf-settings-body">
+      <div v-else-if="activeTab === 'mcp'" class="mf-modal-body mf-settings-body">
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
@@ -954,6 +1062,169 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="mf-muted">
             已启用来源中暂未发现 MCP 服务。可在上方快速关联 Gemini / Codex / Claude / OpenCode，或打开 Mayflower 默认 <code>mcp_config.json</code> 添加配置。
+          </div>
+        </section>
+      </div>
+
+      <!-- Tab 4: Usage Ledger Analytics (FR-OBS-01) -->
+      <div v-else class="mf-modal-body mf-settings-body">
+        <section class="mf-settings-section">
+          <div class="mf-settings-row">
+            <div>
+              <div class="mf-settings-section-title">Token 与费用统计（只读本地 usage_ledger.jsonl）</div>
+              <div class="mf-muted">
+                纯本地离线聚合，零外部联网；支持维护单价估算账单
+              </div>
+            </div>
+            <div class="mf-settings-actions-inline">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: usageRangeDays === 1 }"
+                @click="refreshUsageSummary(1)"
+              >
+                近 24 小时
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: usageRangeDays === 7 }"
+                @click="refreshUsageSummary(7)"
+              >
+                近 7 天
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: usageRangeDays === 30 }"
+                @click="refreshUsageSummary(30)"
+              >
+                近 30 天
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: usageRangeDays === undefined }"
+                @click="refreshUsageSummary(undefined)"
+              >
+                全部
+              </button>
+            </div>
+          </div>
+
+          <div v-if="loadingUsage" class="mf-muted" style="margin-top: 8px">正在统计本地用量账本…</div>
+          <div v-else-if="usageError" class="mf-model-popover-err" style="margin-top: 8px">
+            {{ usageError }}
+          </div>
+          <template v-else-if="usageSummary">
+            <div class="mf-usage-kpi-grid">
+              <div class="mf-usage-kpi-card">
+                <div class="mf-usage-kpi-label">请求次数</div>
+                <div class="mf-usage-kpi-val">{{ usageSummary.totals.requests }}</div>
+                <div class="mf-muted">{{ usageSummary.recordCount }} 条有效记录</div>
+              </div>
+              <div class="mf-usage-kpi-card">
+                <div class="mf-usage-kpi-label">未命中新输入</div>
+                <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.inputTokens) }}</div>
+                <div class="mf-muted">缓存命中 {{ formatCompactNum(usageSummary.totals.cachedInputTokens) }} ({{ usageCacheHitRate }}%)</div>
+              </div>
+              <div class="mf-usage-kpi-card">
+                <div class="mf-usage-kpi-label">输出（含推理）</div>
+                <div class="mf-usage-kpi-val">{{ formatCompactNum(usageSummary.totals.outputTokens) }}</div>
+                <div class="mf-muted">推理 {{ formatCompactNum(usageSummary.totals.reasoningTokens) }} tok</div>
+              </div>
+              <div class="mf-usage-kpi-card">
+                <div class="mf-usage-kpi-label">估算账单（按自设单价）</div>
+                <div class="mf-usage-kpi-val">${{ totalEstimatedCost.toFixed(4) }}</div>
+                <div class="mf-muted">总计 {{ formatCompactNum(usageSummary.totals.totalTokens) }} tok</div>
+              </div>
+            </div>
+
+            <div v-if="usageSummary.byChannel.length > 0" class="mf-ext-presets" style="margin-top: 8px">
+              <span class="mf-muted">渠道分布：</span>
+              <span
+                v-for="ch in usageSummary.byChannel"
+                :key="ch.channel"
+                class="mf-ext-scope-badge"
+              >
+                {{ channelDisplayName(ch.channel) }} · {{ ch.totals.requests }} 次 · {{ formatCompactNum(ch.totals.totalTokens) }} tok
+              </span>
+            </div>
+          </template>
+        </section>
+
+        <section v-if="usageSummary && usageSummary.byDay.length > 0" class="mf-settings-section">
+          <div class="mf-settings-section-title">按日消耗趋势</div>
+          <div class="mf-usage-day-list">
+            <div v-for="d in usageSummary.byDay.slice(-14)" :key="d.date" class="mf-usage-day-row">
+              <code class="mf-usage-day-label">{{ d.date }}</code>
+              <div class="mf-usage-bar-track">
+                <div
+                  class="mf-usage-bar-fill"
+                  :style="{ width: `${Math.max(4, Math.round((d.totals.totalTokens / maxDailyTokens) * 100))}%` }"
+                />
+              </div>
+              <span class="mf-muted" style="min-width: 96px; text-align: right">
+                {{ formatCompactNum(d.totals.totalTokens) }} tok ({{ d.totals.requests }})
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="usageSummary" class="mf-settings-section">
+          <div class="mf-label-row">
+            <div class="mf-settings-section-title">按 Provider / 模型明细（可设本地单价估算美元账单）</div>
+            <span v-if="usageSummary.skippedLines > 0" class="mf-muted">
+              已容错跳过 {{ usageSummary.skippedLines }} 条异常行
+            </span>
+          </div>
+
+          <div v-if="priceDraftModel" class="mf-usage-price-editor">
+            <div class="mf-settings-section-title">设置模型单价（美元 / 1M tokens）：<code>{{ priceDraftModel }}</code></div>
+            <div class="mf-inline-row" style="margin-top: 6px">
+              <label class="mf-muted">新输入 <input v-model="priceDraftInput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <label class="mf-muted">缓存命中 <input v-model="priceDraftCached" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <label class="mf-muted">输出 <input v-model="priceDraftOutput" type="number" step="0.01" class="mf-input mf-usage-price-input" /></label>
+              <button type="button" class="mf-mini-btn primary" @click="saveModelPrice">保存单价</button>
+              <button type="button" class="mf-mini-btn" @click="priceDraftModel = ''">取消</button>
+            </div>
+          </div>
+
+          <div v-if="usageSummary.byModel.length > 0" class="mf-usage-table-wrap">
+            <table class="mf-usage-table">
+              <thead>
+                <tr>
+                  <th>Provider / 模型</th>
+                  <th>渠道</th>
+                  <th>请求</th>
+                  <th>输入 / 缓存</th>
+                  <th>输出 / 推理</th>
+                  <th>估费</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in usageSummary.byModel" :key="`${row.provider}:${row.model}:${row.channel}`">
+                  <td>
+                    <strong>{{ row.provider }}</strong>
+                    <div class="mf-muted"><code>{{ row.model }}</code></div>
+                  </td>
+                  <td>{{ channelDisplayName(row.channel) }}</td>
+                  <td>{{ row.totals.requests }}</td>
+                  <td>{{ formatCompactNum(row.totals.inputTokens) }} / {{ formatCompactNum(row.totals.cachedInputTokens) }}</td>
+                  <td>{{ formatCompactNum(row.totals.outputTokens) }} / {{ formatCompactNum(row.totals.reasoningTokens) }}</td>
+                  <td>${{ estimateBucketCost(row.model, row.totals).toFixed(4) }}</td>
+                  <td>
+                    <button type="button" class="mf-mini-btn" @click="startEditModelPrice(row.model)">
+                      设单价
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="mf-muted">
+            当前时间范围内暂无 Token 用量记录（在对话使用 API 或 OpenCode / Antigravity 后会自动写入本地账本）。
           </div>
         </section>
       </div>

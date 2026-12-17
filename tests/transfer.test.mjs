@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildBotHandleLookup,
+  buildMarkdownMinutes,
   buildProjectExportV2,
   buildTopicExportV1,
   dedupeProjectName,
@@ -272,4 +273,38 @@ test("dedupe helpers and invalid JSON rejection work as expected", () => {
   assert.throws(() => parseTransferBundle(""), /为空/);
   assert.throws(() => parseTransferBundle("{bad"), /解析失败/);
   assert.throws(() => parseTransferBundle('{"schema":"unknown.v9"}'), /不支持的导出包版本/);
+});
+
+test("buildMarkdownMinutes exports readable Markdown with reasoning toggle and long attachment folding", () => {
+  const longBody = Array.from({ length: 26 }, (_, i) => `line ${i + 1}`).join("\n");
+  const md = buildMarkdownMinutes({
+    title: "发布评审纪要",
+    projectName: "Mayflower",
+    includeReasoning: false,
+    foldLongAttachments: true,
+    messages: [
+      {
+        id: "m1",
+        chatId: "c1",
+        senderType: "user",
+        senderName: "我",
+        text: `请审阅：\n附件文件 \`src/app.ts\` 内容如下：\n\`\`\`ts\n${longBody}\n\`\`\``,
+        createdAt: "2026-12-17T01:00:00Z",
+      },
+      {
+        id: "m2",
+        chatId: "c1",
+        senderType: "bot",
+        senderName: "Codex",
+        modelName: "gpt-5",
+        reasoning: "SECRET_HIDDEN_REASONING",
+        text: "审查通过",
+        createdAt: "2026-12-17T01:01:00Z",
+      },
+    ],
+  });
+  assert.ok(md.startsWith("# 发布评审纪要"));
+  assert.ok(md.includes("<summary>📄 附件 `src/app.ts`（共 26 行）</summary>"));
+  assert.equal(md.includes("SECRET_HIDDEN_REASONING"), false);
+  assert.ok(md.includes("审查通过"));
 });

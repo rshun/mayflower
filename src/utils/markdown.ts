@@ -1,6 +1,10 @@
 import { Marked } from "marked";
 import hljs from "highlight.js";
 import DOMPurify from "dompurify";
+import {
+  extractMathPlaceholders,
+  restoreMathPlaceholders,
+} from "@/services/markdownRich";
 
 function escapeHtml(raw: string): string {
   return raw
@@ -21,6 +25,10 @@ function createMarked(autoHighlight: boolean): Marked {
     renderer: {
       code({ text, lang }: { text: string; lang?: string }) {
         const normalizedLang = (lang || "").trim().toLowerCase();
+        const encoded = encodeURIComponent(text);
+        if (autoHighlight && normalizedLang === "mermaid") {
+          return `<div class="mf-code-block mf-mermaid-block" data-mermaid="${encoded}"><div class="mf-code-header"><span class="mf-code-lang">mermaid</span><div class="mf-mermaid-header-actions"><button type="button" class="mf-copy-btn mf-mermaid-toggle-btn" data-mermaid-toggle="1">源码</button><button type="button" class="mf-copy-btn" data-code="${encoded}">复制</button></div></div><div class="mf-mermaid-canvas"><div class="mf-mermaid-loading">正在渲染 Mermaid 图表…</div></div><pre class="mf-mermaid-source" hidden><code class="hljs language-mermaid">${escapeHtml(text)}</code></pre></div>`;
+        }
         let highlighted = "";
         let displayLang = normalizedLang || "text";
         if (normalizedLang && hljs.getLanguage(normalizedLang)) {
@@ -34,7 +42,6 @@ function createMarked(autoHighlight: boolean): Marked {
         } else {
           highlighted = escapeHtml(text);
         }
-        const encoded = encodeURIComponent(text);
         return `<div class="mf-code-block"><div class="mf-code-header"><span class="mf-code-lang">${escapeHtml(displayLang)}</span><button type="button" class="mf-copy-btn" data-code="${encoded}">复制</button></div><pre><code class="hljs language-${escapeHtml(displayLang)}">${highlighted}</code></pre></div>`;
       },
       link({ href, title, text }: { href: string; title?: string | null; text: string }) {
@@ -53,9 +60,21 @@ export function renderMarkdown(source: string): string {
   const input = source || "";
   const cached = markdownCache.get(input);
   if (cached !== undefined) return cached;
-  const html = markedInstance.parse(input, { async: false }) as string;
-  const clean = DOMPurify.sanitize(html, {
-    ADD_ATTR: ["target", "rel", "data-code"],
+  const { text: tokenized, tokens, markerPrefix } = extractMathPlaceholders(input);
+  const parsedHtml = markedInstance.parse(tokenized, { async: false }) as string;
+  const restoredHtml =
+    tokens.length > 0 ? restoreMathPlaceholders(parsedHtml, tokens, markerPrefix) : parsedHtml;
+  const clean = DOMPurify.sanitize(restoredHtml, {
+    ADD_ATTR: [
+      "target",
+      "rel",
+      "data-code",
+      "data-mermaid",
+      "data-mermaid-toggle",
+      "data-math",
+      "data-display",
+      "hidden",
+    ],
   });
   if (markdownCache.size >= MAX_MARKDOWN_CACHE) {
     const oldestKey = markdownCache.keys().next().value;
@@ -70,6 +89,203 @@ export function renderStreamingMarkdown(source: string): string {
   return DOMPurify.sanitize(html, {
     ADD_ATTR: ["target", "rel", "data-code"],
   });
+}
+
+type KatexApi = {
+  renderToString: (
+    expression: string,
+    options?: {
+      displayMode?: boolean;
+      throwOnError?: boolean;
+      strict?: boolean | "ignore" | "warn" | "error";
+      trust?: boolean;
+      maxExpand?: number;
+    },
+  ) => string;
+};
+
+type MermaidApi = {
+  initialize: (config: {
+    startOnLoad?: boolean;
+    securityLevel?: "strict" | "loose" | "antiscript" | "sandbox";
+    theme?: "default" | "base" | "dark" | "forest" | "neutral" | "null";
+    suppressErrorRendering?: boolean;
+  }) => void;
+  render: (id: string, text: string) => Promise<{ svg: string }>;
+};
+
+let katexLoader: Promise<KatexApi> | null = null;
+let mermaidLoader: Promise<MermaidApi> | null = null;
+let mermaidQueue: Promise<void> = Promise.resolve();
+let mermaidRenderSeq = 0;
+
+function loadKatex(): Promise<KatexApi> {
+  if (!katexLoader) {
+    katexLoader = Promise.all([
+      import("katex"),
+      import("katex/dist/katex.min.css"),
+    ])
+      .then(([mod]) => {
+        const candidate = (mod as unknown as { default?: KatexApi }).default ?? (mod as unknown as KatexApi);
+        return candidate;
+      })
+      .catch((err) => {
+        katexLoader = null;
+        throw err;
+      });
+  }
+  return katexLoader;
+}
+
+function loadMermaid(): Promise<MermaidApi> {
+  if (!mermaidLoader) {
+    mermaidLoader = import("mermaid")
+      .then((mod) => {
+        const candidate = (mod as unknown as { default?: MermaidApi }).default ?? (mod as unknown as MermaidApi);
+        return candidate;
+      })
+      .catch((err) => {
+        mermaidLoader = null;
+        throw err;
+      });
+  }
+  return mermaidLoader;
+}
+
+function resolveActiveMermaidTheme(): "dark" | "default" {
+  if (typeof document === "undefined") return "default";
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
+}
+
+/**
+ * Lazily loads KaTeX / Mermaid on demand and hydrates finalized message nodes
+ * inside the provided container. Streaming containers use renderStreamingMarkdown()
+ * and never contain [data-math] or [data-mermaid] placeholders.
+ */
+export async function hydrateRichMarkdown(container: HTMLElement | null): Promise<void> {
+  if (!container || typeof document === "undefined") return;
+
+  const mathNodes = Array.from(
+    container.querySelectorAll<HTMLElement>("[data-math]:not([data-math-rendered='1'])"),
+  );
+  if (mathNodes.length > 0) {
+    try {
+      const katex = await loadKatex();
+      for (const node of mathNodes) {
+        if (!node.isConnected || node.getAttribute("data-math-rendered") === "1") continue;
+        const encoded = node.getAttribute("data-math") || "";
+        const displayMode = node.getAttribute("data-display") === "1";
+        let expr = "";
+        try {
+          expr = decodeURIComponent(encoded);
+        } catch {
+          expr = encoded;
+        }
+        try {
+          const rendered = katex.renderToString(expr, {
+            displayMode,
+            throwOnError: false,
+            strict: "ignore",
+            trust: false,
+            maxExpand: 1000,
+          });
+          const clean = DOMPurify.sanitize(rendered, {
+            USE_PROFILES: { html: true, mathMl: true },
+            FORBID_TAGS: ["script", "iframe", "object", "embed"],
+          });
+          node.innerHTML = clean;
+          node.setAttribute("data-math-rendered", "1");
+        } catch {
+          node.setAttribute("data-math-rendered", "err");
+        }
+      }
+    } catch {
+      // Keep readable source fallback if KaTeX fails to load
+    }
+  }
+
+  const theme = resolveActiveMermaidTheme();
+  const mermaidBlocks = Array.from(
+    container.querySelectorAll<HTMLElement>(".mf-mermaid-block[data-mermaid]"),
+  ).filter((block) => block.getAttribute("data-mermaid-theme") !== theme);
+
+  if (mermaidBlocks.length === 0) return;
+
+  let mermaid: MermaidApi;
+  try {
+    mermaid = await loadMermaid();
+  } catch {
+    return;
+  }
+
+  for (const block of mermaidBlocks) {
+    mermaidQueue = mermaidQueue.then(async () => {
+      if (!block.isConnected) return;
+      const latestTheme = resolveActiveMermaidTheme();
+      if (block.getAttribute("data-mermaid-theme") === latestTheme) return;
+
+      const canvas = block.querySelector<HTMLElement>(".mf-mermaid-canvas");
+      const sourcePre = block.querySelector<HTMLElement>(".mf-mermaid-source");
+      const toggleBtn = block.querySelector<HTMLElement>(".mf-mermaid-toggle-btn");
+      if (!canvas) return;
+
+      const encoded = block.getAttribute("data-mermaid") || "";
+      let code = "";
+      try {
+        code = decodeURIComponent(encoded);
+      } catch {
+        code = encoded;
+      }
+
+      const renderId = `mf-mmd-${++mermaidRenderSeq}`;
+      try {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: latestTheme,
+          suppressErrorRendering: true,
+        });
+        const { svg } = await mermaid.render(renderId, code);
+        const cleanSvg = DOMPurify.sanitize(svg, {
+          USE_PROFILES: { svg: true, svgFilters: true, html: true },
+          ADD_TAGS: ["foreignObject"],
+          FORBID_TAGS: ["script", "iframe", "object", "embed"],
+        });
+        if (!block.isConnected) return;
+        canvas.innerHTML = cleanSvg;
+        block.setAttribute("data-mermaid-theme", latestTheme);
+        block.removeAttribute("data-mermaid-error");
+      } catch (err) {
+        document.getElementById(renderId)?.remove();
+        document.getElementById(`d${renderId}`)?.remove();
+        if (!block.isConnected) return;
+        const msg = err instanceof Error ? err.message : String(err || "语法解析失败");
+        canvas.innerHTML = `<div class="mf-mermaid-error">⚠ Mermaid 渲染失败：${escapeHtml(msg.slice(0, 220))}</div>`;
+        block.setAttribute("data-mermaid-theme", latestTheme);
+        block.setAttribute("data-mermaid-error", "1");
+        if (sourcePre) {
+          sourcePre.hidden = false;
+          canvas.hidden = true;
+        }
+        if (toggleBtn) {
+          toggleBtn.textContent = "图表";
+        }
+      }
+    });
+  }
+  await mermaidQueue;
+}
+
+export function toggleMermaidSource(btn: HTMLElement): void {
+  const block = btn.closest(".mf-mermaid-block");
+  if (!block) return;
+  const canvas = block.querySelector<HTMLElement>(".mf-mermaid-canvas");
+  const sourcePre = block.querySelector<HTMLElement>(".mf-mermaid-source");
+  if (!canvas || !sourcePre) return;
+  const showingSource = !sourcePre.hidden;
+  sourcePre.hidden = showingSource;
+  canvas.hidden = !showingSource;
+  btn.textContent = showingSource ? "源码" : "图表";
 }
 
 export async function copyCodeFromButton(btn: HTMLElement): Promise<void> {

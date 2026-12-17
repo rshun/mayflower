@@ -292,6 +292,29 @@ fn export_json_file(file_path: String, json_content: String) -> Result<String, S
 }
 
 #[tauri::command]
+fn export_markdown_file(file_path: String, markdown_content: String) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("file_path must not be empty".to_string());
+    }
+    let mut target = PathBuf::from(trimmed);
+    let is_md = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+        .unwrap_or(false);
+    if !is_md {
+        target.set_extension("md");
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create export directory: {e}"))?;
+    }
+    std::fs::write(&target, markdown_content.as_bytes())
+        .map_err(|e| format!("write markdown export: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn discover_local_bots() -> Result<Vec<DiscoveredLocalBot>, String> {
     let manifest_path = discovery::default_manifest_path();
     discovery::discover_bots_from_manifest(&manifest_path)
@@ -458,6 +481,7 @@ pub fn run() {
             open_project_file,
             save_and_open_attachment,
             export_json_file,
+            export_markdown_file,
             read_json_file,
             discover_local_bots,
             start_local_bot,
@@ -473,6 +497,7 @@ pub fn run() {
             set_webview_zoom,
             project_files::list_project_files,
             project_files::read_project_file,
+            project_files::get_git_context,
             extensions::get_extensions_config,
             extensions::save_extensions_config,
             extensions::detect_common_extension_paths,
@@ -481,7 +506,8 @@ pub fn run() {
             extensions::list_mcp_servers,
             extensions::probe_mcp_server,
             extensions::open_extension_path,
-            usage_ledger::record_bot_usage
+            usage_ledger::record_bot_usage,
+            usage_ledger::get_usage_ledger_summary
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");
@@ -522,5 +548,20 @@ mod tests {
 
         let _ = std::fs::remove_file(&json_path);
         let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn export_markdown_file_enforces_md_extension_and_writes_utf8() {
+        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let base_path = out_dir.join(format!("md_export_{}", std::process::id()));
+        let saved = export_markdown_file(
+            base_path.to_string_lossy().to_string(),
+            "# 会议纪要\n\n- 结论\n".to_string(),
+        )
+        .expect("export md");
+        assert!(saved.ends_with(".md"));
+        let read_back = std::fs::read_to_string(&saved).expect("read md");
+        assert_eq!(read_back, "# 会议纪要\n\n- 结论\n");
+        let _ = std::fs::remove_file(&saved);
     }
 }

@@ -208,7 +208,7 @@ fn prepare_direct_images(
 }
 
 fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
-    if messages.is_empty() || messages.len() > 22 {
+    if messages.is_empty() || messages.len() > 101 {
         return Err("直连对话过长或格式无效，请缩短消息或新建上下文".into());
     }
     let mut chat_count = 0usize;
@@ -226,7 +226,7 @@ fn validate_direct_turns(messages: &[Turn]) -> Result<(), String> {
         }
     }
     if chat_count == 0
-        || chat_count > 21
+        || chat_count > 100
         || messages.last().is_none_or(|m| m.role != "user")
         || json!(messages).to_string().len() > 512 * 1024
     {
@@ -1566,6 +1566,38 @@ mod tests {
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
+
+        // Verify relaxed turn count (40 chat turns + 1 system ok; 101 chat turns rejected)
+        let mut turns_40 = vec![Turn {
+            role: "system".into(),
+            content: "sys".into(),
+            images: vec![],
+        }];
+        for i in 0..40 {
+            turns_40.push(Turn {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: format!("msg {i}"),
+                images: vec![],
+            });
+        }
+        if turns_40.last().unwrap().role != "user" {
+            turns_40.push(Turn {
+                role: "user".into(),
+                content: "final".into(),
+                images: vec![],
+            });
+        }
+        assert!(validate_direct_turns(&turns_40).is_ok());
+
+        let mut turns_101 = Vec::new();
+        for i in 0..101 {
+            turns_101.push(Turn {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                content: format!("m{i}"),
+                images: vec![],
+            });
+        }
+        assert!(validate_direct_turns(&turns_101).is_err());
     }
 
     #[test]
