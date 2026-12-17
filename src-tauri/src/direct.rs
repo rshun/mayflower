@@ -31,6 +31,35 @@ pub(super) fn sanitize_model(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_owned()))
 }
 
+pub(super) fn sanitize_direct_mode(
+    provider: &str,
+    raw: Option<&str>,
+) -> Result<&'static str, String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    match trimmed {
+        "" | "plan" => Ok("plan"),
+        "build" => {
+            if provider == "opencode" {
+                Ok("build")
+            } else {
+                Err("仅 OpenCode 直连支持 build 可写模式".into())
+            }
+        }
+        _ => Err("直连执行模式无效（仅允许 plan 或 build）".into()),
+    }
+}
+
+fn validate_direct_mode_work_dir(
+    provider: &str,
+    direct_mode: &str,
+    bound_work_dir: Option<&Path>,
+) -> Result<(), String> {
+    if provider == "opencode" && direct_mode == "build" && bound_work_dir.is_none() {
+        return Err("OpenCode 可写模式（build）要求当前话题所属项目已绑定有效工作目录".into());
+    }
+    Ok(())
+}
+
 fn is_allowed_env_for_provider(provider: &str, upper_name: &str) -> bool {
     let prefixes: &[&str] = match provider {
         "codex" => &["OPENAI_", "CODEX_"],
@@ -211,6 +240,7 @@ struct DirectRunOptions<'a> {
     model: Option<&'a str>,
     images: &'a [PathBuf],
     strict_readonly_fallback: bool,
+    direct_mode: &'a str,
 }
 
 fn build_direct_prompt(
@@ -470,7 +500,8 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             cmd.arg("-p");
         }
         "opencode" => {
-            cmd.args(["run", "--format", "json", "--agent", "plan"])
+            let agent_mode = sanitize_direct_mode("opencode", Some(opts.direct_mode))?;
+            cmd.args(["run", "--format", "json", "--agent", agent_mode])
                 .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
             if opts.v2 {
                 cmd.arg("--standalone");
@@ -482,6 +513,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
         _ => return Err("未知 CLI".into()),
     }
     scrub_foreign_env(cmd, provider);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1065,10 +1097,84 @@ fn parse_opencode_models(raw: &str) -> Vec<String> {
     out
 }
 
+const MAX_CODEX_MODELS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CODEX_MODELS_COUNT: usize = 200;
+
+fn codex_models_cache_path() -> Option<PathBuf> {
+    if let Some(codex_home) = env::var_os("CODEX_HOME") {
+        let p = PathBuf::from(codex_home);
+        if p.is_absolute() {
+            return Some(p.join("models_cache.json"));
+        }
+    }
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let p = PathBuf::from(home);
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    Some(p.join(".codex").join("models_cache.json"))
+}
+
+fn parse_codex_models_cache(raw: &str) -> Result<Vec<String>, String> {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let root: Value =
+        serde_json::from_str(clean).map_err(|_| "Codex 本地模型缓存 JSON 解析失败".to_string())?;
+    let Some(items) = root.get("models").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut ranked: Vec<(i64, usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let visible = match item.get("visibility").and_then(Value::as_str) {
+            Some(v) => v.trim().eq_ignore_ascii_case("list"),
+            None => true,
+        };
+        if !visible {
+            continue;
+        }
+        let raw_slug = item.get("slug").and_then(Value::as_str).unwrap_or_default();
+        let Ok(Some(slug)) = sanitize_model(raw_slug) else {
+            continue;
+        };
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        ranked.push((priority, idx, slug));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, _, slug) in ranked {
+        push_unique(&mut out, &mut seen, &slug);
+        if out.len() >= MAX_CODEX_MODELS_COUNT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn list_codex_models_from_cache() -> Result<Vec<String>, String> {
+    let Some(path) = codex_models_cache_path() else {
+        return Ok(Vec::new());
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_file() {
+        return Ok(Vec::new());
+    }
+    if meta.len() > MAX_CODEX_MODELS_CACHE_BYTES {
+        return Err("Codex 本地模型缓存体积过大，已跳过读取".into());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| "读取 Codex 本地模型缓存失败，请检查文件权限".to_string())?;
+    parse_codex_models_cache(&raw)
+}
+
 pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
     let bin = executable(provider)?;
     if provider == "codex" {
-        return Ok(Vec::new());
+        return list_codex_models_from_cache();
     }
     let cwd = cli_work_dir(provider)?;
     let mut cmd = Command::new(bin);
@@ -1202,9 +1308,11 @@ pub(super) fn run(
     validate_direct_turns(messages)?;
     let provider = profile.provider.as_str();
     let model = sanitize_model(&profile.model)?;
+    let direct_mode = sanitize_direct_mode(provider, profile.direct_mode.as_deref())?;
     let bin = executable(provider)?;
     let temp_dir = cli_work_dir(provider)?;
     let bound_work_dir = resolve_exec_work_dir(work_dir);
+    validate_direct_mode_work_dir(provider, direct_mode, bound_work_dir.as_deref())?;
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
@@ -1213,6 +1321,7 @@ pub(super) fn run(
         model: model.as_deref(),
         images: &temp_images.0,
         strict_readonly_fallback: false,
+        direct_mode,
     };
     match execute_direct_attempt(
         &bin,
@@ -1242,6 +1351,7 @@ pub(super) fn run(
                 model: model.as_deref(),
                 images: &temp_images.0,
                 strict_readonly_fallback: true,
+                direct_mode: "plan",
             };
             match execute_direct_attempt(
                 &bin,
@@ -1295,6 +1405,7 @@ mod tests {
                     model: Some("demo-model"),
                     images: &[],
                     strict_readonly_fallback: fallback,
+                    direct_mode: "plan",
                 };
                 configure(&mut cmd, name, &opts).unwrap();
                 let args = cmd
@@ -1332,6 +1443,7 @@ mod tests {
                 model: None,
                 images: &img_list,
                 strict_readonly_fallback: false,
+                direct_mode: "plan",
             },
         )
         .unwrap();
@@ -1350,6 +1462,7 @@ mod tests {
                 model: None,
                 images: &[],
                 strict_readonly_fallback: false,
+                direct_mode: "plan",
             },
         )
         .unwrap();
@@ -1360,6 +1473,37 @@ mod tests {
         assert!(v2_args.contains(&"--standalone"));
         assert!(!v2_args.contains(&"-m"));
         assert!(executable("cmd").is_err());
+
+        assert_eq!(sanitize_direct_mode("opencode", None).unwrap(), "plan");
+        assert_eq!(
+            sanitize_direct_mode("opencode", Some("build")).unwrap(),
+            "build"
+        );
+        assert!(sanitize_direct_mode("opencode", Some("admin")).is_err());
+        assert!(sanitize_direct_mode("codex", Some("build")).is_err());
+        assert!(validate_direct_mode_work_dir("opencode", "build", None).is_err());
+        assert!(
+            validate_direct_mode_work_dir("opencode", "build", Some(Path::new("."))).is_ok()
+        );
+
+        let mut oc_build = Command::new("unused");
+        configure(
+            &mut oc_build,
+            "opencode",
+            &DirectRunOptions {
+                v2: true,
+                model: None,
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "build",
+            },
+        )
+        .unwrap();
+        let oc_build_args = oc_build
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(oc_build_args.windows(2).any(|w| w == ["--agent", "build"]));
     }
 
     #[test]
@@ -1492,6 +1636,26 @@ mod tests {
             parse_opencode_models(oc_raw),
             vec!["openai/gpt-5", "anthropic/claude-sonnet-4"]
         );
+    }
+
+    #[test]
+    fn parses_codex_models_cache_by_visibility_and_priority() {
+        let bom_raw = "\u{feff}{\"models\":[
+            {\"slug\":\"gpt-5-low\",\"visibility\":\"list\",\"priority\":10},
+            {\"slug\":\"internal-hidden\",\"visibility\":\"hide\",\"priority\":0},
+            {\"slug\":\"gpt-5-top\",\"visibility\":\"LIST\",\"priority\":1},
+            {\"slug\":\"--bad-flag\",\"visibility\":\"list\",\"priority\":0},
+            {\"slug\":\"gpt-5-top\",\"visibility\":\"list\",\"priority\":2},
+            {\"slug\":\"gpt-5-default\"}
+        ]}";
+        assert_eq!(
+            parse_codex_models_cache(bom_raw).unwrap(),
+            vec!["gpt-5-top", "gpt-5-low", "gpt-5-default"]
+        );
+        assert!(parse_codex_models_cache("{\"models\":[]}")
+            .unwrap()
+            .is_empty());
+        assert!(parse_codex_models_cache("{invalid").is_err());
     }
 
     #[test]

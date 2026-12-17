@@ -88,6 +88,7 @@ export interface ApiProfile {
   baseUrl?: string;
   cachedModels?: string[];
   systemPrompt?: string;
+  directMode?: "plan" | "build";
 }
 
 export interface BotConfig {
@@ -347,6 +348,8 @@ export interface PersistedWorkbenchState {
   shareGroupContextByChat?: Record<string, boolean>;
   multiBotDispatchMode?: MultiBotDispatchMode;
   dmGroupFolded?: boolean;
+  groupFolded?: boolean;
+  messageFontSize?: number;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
   bots: BotConfig[];

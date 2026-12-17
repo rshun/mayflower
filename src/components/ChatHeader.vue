@@ -34,6 +34,16 @@ const groupRefreshing = reactive<Record<string, boolean>>({});
 const groupPickerErrors = reactive<Record<string, string>>({});
 
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
+const activeBotIsOpenCodeBuild = computed(
+  () =>
+    activeApiBot.value?.api?.provider === "opencode" &&
+    activeApiBot.value.api.directMode === "build",
+);
+const groupOpenCodeBuildBots = computed(() =>
+  groupApiBots.value.filter(
+    (b) => b.api.provider === "opencode" && b.api.directMode === "build",
+  ),
+);
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
 const activeResolvedModel = computed(() => {
@@ -233,9 +243,12 @@ async function refreshActiveBotModels(): Promise<void> {
     const models = await listApiModels(bot.api);
     await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
-      modelPickerError.value = isDirect(bot.api.provider)
-        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-        : "接口未返回可用模型列表，请手动输入模型 ID";
+      modelPickerError.value =
+        bot.api.provider === "codex"
+          ? "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先运行一次 codex 或手动输入"
+          : isDirect(bot.api.provider)
+            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+            : "接口未返回可用模型列表，请手动输入模型 ID";
     }
   } catch (err) {
     modelPickerError.value = err instanceof Error ? err.message : String(err);
@@ -281,9 +294,12 @@ async function refreshGroupBotModels(bot: BotConfig): Promise<void> {
     const models = await listApiModels(bot.api);
     await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
-      groupPickerErrors[bot.id] = isDirect(bot.api.provider)
-        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-        : "未返回模型列表，请手动输入";
+      groupPickerErrors[bot.id] =
+        bot.api.provider === "codex"
+          ? "未找到本机 Codex 模型缓存，请先运行一次 codex 或手动输入"
+          : isDirect(bot.api.provider)
+            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+            : "未返回模型列表，请手动输入";
     }
   } catch (err) {
     groupPickerErrors[bot.id] = err instanceof Error ? err.message : String(err);
@@ -343,7 +359,6 @@ onBeforeUnmount(() => {
               <div class="mf-model-popover-head">
                 <span>切换模型</span>
                 <button
-                  v-if="store.activeBot.api.provider !== 'codex'"
                   type="button"
                   class="mf-mini-btn"
                   :disabled="refreshingModels"
@@ -390,10 +405,13 @@ onBeforeUnmount(() => {
           <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
         <div v-if="store.activeBot.api" class="mf-header-sub">
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
           {{
-            isDirect(store.activeBot.api.provider)
-              ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
-              : "文字与所选附件会发送至模型服务商，可能产生费用"
+            activeBotIsOpenCodeBuild
+              ? "OpenCode 将在已绑定的项目目录中运行（受项目写锁与 CLI 权限控制）"
+              : isDirect(store.activeBot.api.provider)
+                ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
+                : "文字与所选附件会发送至模型服务商，可能产生费用"
           }}
         </div>
         <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
@@ -452,7 +470,6 @@ onBeforeUnmount(() => {
                     ↩ 恢复继承
                   </button>
                   <button
-                    v-if="store.activeBot.api.provider !== 'codex'"
                     type="button"
                     class="mf-mini-btn"
                     :disabled="refreshingModels"
@@ -541,7 +558,6 @@ onBeforeUnmount(() => {
                         ↩ 继承
                       </button>
                       <button
-                        v-if="gb.api.provider !== 'codex'"
                         type="button"
                         class="mf-mini-btn"
                         :disabled="groupRefreshing[gb.id]"
@@ -605,9 +621,15 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
           <span>
             {{ displayBotModeLabel(store.activeBot.api) }} ·
             {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话
+          </span>
+        </div>
+        <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
+          <span class="mf-writable-badge">
+            ⚠ 可写模式 (build): {{ groupOpenCodeBuildBots.map((b) => b.name).join("、") }}
           </span>
         </div>
       </template>

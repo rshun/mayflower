@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import IconPickerPopover from "@/components/IconPickerPopover.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ApiProfile, BotConfig } from "@/types/workbench";
 import {
@@ -36,6 +37,7 @@ const enabled = ref(true);
 const testResult = ref<string | null>(null);
 const testing = ref(false);
 const fetchingModels = ref(false);
+const avatarPickerOpen = ref(false);
 
 const mode = ref<"local" | ApiProfile["provider"]>("local");
 const direct = computed(() => isDirect(mode.value));
@@ -52,6 +54,9 @@ const model = ref("");
 const handle = ref("");
 const candidateModels = ref<string[]>([]);
 const systemPrompt = ref("");
+const directMode = ref<"plan" | "build">("plan");
+const initialDirectMode = ref<"plan" | "build">("plan");
+const buildModeConfirmed = ref(false);
 
 const baseUrlChangedWithSavedSecret = computed(
   () =>
@@ -72,6 +77,7 @@ const profile = computed<ApiProfile | undefined>(() => {
       handle: handle.value.trim().toLowerCase(),
       cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
       systemPrompt: systemPrompt.value.trim() || undefined,
+      directMode: mode.value === "opencode" ? directMode.value : undefined,
     };
   }
   return {
@@ -89,10 +95,14 @@ const profile = computed<ApiProfile | undefined>(() => {
 
 function applyPreset(): void {
   testResult.value = null;
+  avatarPickerOpen.value = false;
   candidateModels.value = [];
   secretInput.value = "";
   urlChangeConfirmed.value = false;
   systemPrompt.value = "";
+  directMode.value = "plan";
+  initialDirectMode.value = "plan";
+  buildModeConfirmed.value = false;
   if (isDirect(mode.value)) {
     const directAppearances: Record<string, { avatar: string; color: string }> = {
       codex: { avatar: "⚡", color: "#10a37f" },
@@ -147,8 +157,10 @@ watch(
       }
       tempSecretWritten.value = false;
       secretInput.value = "";
+      avatarPickerOpen.value = false;
       return;
     }
+    avatarPickerOpen.value = false;
     testResult.value = null;
     secretInput.value = "";
     tempSecretWritten.value = false;
@@ -167,6 +179,11 @@ watch(
     handle.value = api?.handle ?? "";
     candidateModels.value = api?.cachedModels ? [...api.cachedModels] : [];
     systemPrompt.value = api?.systemPrompt ?? "";
+    const loadedMode: "plan" | "build" =
+      api?.provider === "opencode" && api.directMode === "build" ? "build" : "plan";
+    directMode.value = loadedMode;
+    initialDirectMode.value = loadedMode;
+    buildModeConfirmed.value = loadedMode === "build";
 
     if (props.editingBot) {
       name.value = props.editingBot.name;
@@ -240,9 +257,14 @@ async function handleFetchModels(): Promise<void> {
     const models = await listApiModels(profile.value);
     candidateModels.value = models;
     if (models.length === 0) {
-      testResult.value = direct.value
-        ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
-        : "接口未返回可用模型，请手动输入模型 ID";
+      if (mode.value === "codex") {
+        testResult.value =
+          "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先在终端运行一次 codex 或手动填写模型 ID";
+      } else {
+        testResult.value = direct.value
+          ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
+          : "接口未返回可用模型，请手动输入模型 ID";
+      }
     } else {
       if (!direct.value && !model.value.trim()) {
         model.value = models[0];
@@ -292,6 +314,15 @@ async function handleSubmit(): Promise<void> {
     return;
   }
   if (profile.value) {
+    if (
+      profile.value.provider === "opencode" &&
+      profile.value.directMode === "build" &&
+      initialDirectMode.value !== "build" &&
+      !buildModeConfirmed.value
+    ) {
+      testResult.value = "首次启用 OpenCode 可写模式（build）前，请先勾选下方的安全确认框";
+      return;
+    }
     if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
       testResult.value = "接口地址已变更，请先勾选下方安全确认框以防止密钥误发";
       return;
@@ -358,7 +389,25 @@ async function handleDelete(): Promise<void> {
         <div class="mf-field-grid">
           <div class="mf-field">
             <label>头像 Emoji</label>
-            <input v-model="avatar" type="text" class="mf-input" maxlength="4" />
+            <div class="mf-avatar-field-row">
+              <button
+                type="button"
+                class="mf-avatar-pick-btn"
+                title="点击从图标库选择头像"
+                :aria-expanded="avatarPickerOpen"
+                @click="avatarPickerOpen = !avatarPickerOpen"
+              >
+                <span>{{ avatar.trim() || "🤖" }}</span>
+                <span class="mf-avatar-pick-caret">▾</span>
+              </button>
+              <input
+                v-model="avatar"
+                type="text"
+                class="mf-input mf-avatar-input"
+                maxlength="4"
+                placeholder="🤖"
+              />
+            </div>
           </div>
           <div class="mf-field">
             <label>主题色</label>
@@ -374,6 +423,20 @@ async function handleDelete(): Promise<void> {
           </div>
         </div>
 
+        <IconPickerPopover
+          v-if="avatarPickerOpen"
+          title="选择 Bot 头像"
+          :selected="avatar"
+          default-category="dev"
+          @select="
+            (ic) => {
+              avatar = ic;
+              avatarPickerOpen = false;
+            }
+          "
+          @close="avatarPickerOpen = false"
+        />
+
         <!-- Direct CLI Mode -->
         <template v-if="direct">
           <div class="mf-field">
@@ -386,7 +449,6 @@ async function handleDelete(): Promise<void> {
                 placeholder="留空则沿用本机 CLI 默认模型"
               />
               <button
-                v-if="mode !== 'codex'"
                 type="button"
                 class="mf-mini-btn"
                 :disabled="fetchingModels"
@@ -406,9 +468,46 @@ async function handleDelete(): Promise<void> {
             </select>
           </div>
 
+          <div v-if="mode === 'opencode'" class="mf-field">
+            <label>OpenCode 执行模式</label>
+            <div class="mf-segmented-row">
+              <button
+                type="button"
+                class="mf-seg-btn"
+                :class="{ active: directMode === 'plan' }"
+                @click="directMode = 'plan'"
+              >
+                🔒 plan（只读规划，默认）
+              </button>
+              <button
+                type="button"
+                class="mf-seg-btn"
+                :class="{ active: directMode === 'build' }"
+                @click="directMode = 'build'"
+              >
+                ⚠ build（可写执行）
+              </button>
+            </div>
+            <div
+              v-if="directMode === 'build' && initialDirectMode !== 'build'"
+              class="mf-danger-confirm-box"
+              style="margin-top: 6px"
+            >
+              <label class="mf-checkbox-line">
+                <input v-model="buildModeConfirmed" type="checkbox" />
+                <span>我确认允许 OpenCode 在已绑定项目工作目录内执行修改操作（受项目并发写锁与本机 CLI 审批边界约束）</span>
+              </label>
+            </div>
+          </div>
+
           <div class="mf-ops-hint-box">
             请先在本机官方 CLI 登录。私聊直接发送，群聊仅在 @点名时发送。
-            Mayflower 以只读 / Plan 边界调用 CLI（若话题绑定了项目目录则在该目录只读运行，否则在独立空目录运行），<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限），也支持通过 <code>@</code> 读取当前目录文件。
+            <template v-if="mode === 'opencode' && directMode === 'build'">
+              当前已选 <strong>build 可写模式</strong>：仅可在已绑定项目目录的话题中使用，发送时自动申请项目写锁，并严格遵循本机 OpenCode 自身权限审批。
+            </template>
+            <template v-else>
+              Mayflower 以只读 / Plan 边界调用 CLI（若话题绑定了项目目录则在该目录只读运行，否则在独立空目录运行），<strong>允许按本机 CLI 全局配置复用 Skill / MCP</strong>（但不绑定项目写权限），也支持通过 <code>@</code> 读取当前目录文件。
+            </template>
             发送内容含文字、引用及本话题近期对话，可能联网、保存记录或消耗额度；请仅使用本人获授权的账号、模型和扩展，并遵守对应服务商条款。
           </div>
         </template>

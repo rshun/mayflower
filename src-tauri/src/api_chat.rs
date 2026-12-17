@@ -33,6 +33,8 @@ pub struct ApiProfile {
     base_url: Option<String>,
     #[serde(default)]
     channel: Option<String>,
+    #[serde(default)]
+    pub(crate) direct_mode: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -351,6 +353,7 @@ fn curl_command(url: &str, key_env: &str, stream: bool) -> Result<Command, Strin
 pub fn check_api_profile(state: State<'_, AppState>, profile: ApiProfile) -> Result<(), String> {
     if direct::supported(&profile.provider) {
         direct::sanitize_model(&profile.model)?;
+        direct::sanitize_direct_mode(&profile.provider, profile.direct_mode.as_deref())?;
         return direct::executable(&profile.provider).map(|_| ());
     }
     resolve_base_and_key(&profile, Some(&state.data_dir), true).map(|_| ())
@@ -1368,6 +1371,7 @@ mod tests {
             secret_id: None,
             base_url: None,
             channel: None,
+            direct_mode: None,
         };
         let turns = vec![
             Turn {
@@ -1412,6 +1416,7 @@ mod tests {
             secret_id: None,
             base_url: None,
             channel: None,
+            direct_mode: None,
         };
         let res2 = send(
             profile2,
@@ -1538,6 +1543,7 @@ mod tests {
             secret_id: Some("sec_compat_1".into()),
             base_url: Some("https://api.example.com/v1".into()),
             channel: None,
+            direct_mode: None,
         };
         let (base, key) = resolve_base_and_key(&profile, Some(&dir), true).unwrap();
         assert_eq!(base, "https://api.example.com/v1");
@@ -1767,6 +1773,7 @@ mod tests {
             secret_id: None,
             base_url: None,
             channel: None,
+            direct_mode: None,
         };
         let ledger_dir = std::env::temp_dir().join(format!(
             "mayflower_api_mcp_ledger_test_{}",
@@ -1889,6 +1896,7 @@ mod tests {
             secret_id: None,
             base_url: Some("http://127.0.0.1:4000/v1".into()),
             channel: None,
+            direct_mode: None,
         };
         let res = send_with_mcp(
             profile,

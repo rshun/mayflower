@@ -18,6 +18,7 @@ import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue"
 import QuickSwitchModal from "@/components/QuickSwitchModal.vue";
 import SettingsModal from "@/components/SettingsModal.vue";
 import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
+import AppContextMenu from "@/components/AppContextMenu.vue";
 
 const store = useWorkbenchStore();
 
@@ -103,7 +104,11 @@ onBeforeUnmount(() => {
 
       <div class="mf-workspace-body">
         <div class="mf-chat-column">
-          <MessageList />
+          <MessageList
+            @open-bot-modal="openBotModal()"
+            @open-project-modal="openProjectModal()"
+            @open-import-projects="importModalOpen = true"
+          />
           <Composer />
         </div>
         <SearchDrawer :open="searchOpen" @close="searchOpen = false" />
@@ -146,5 +151,6 @@ onBeforeUnmount(() => {
     />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
+    <AppContextMenu />
   </div>
 </template>

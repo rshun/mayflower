@@ -134,7 +134,11 @@ async function refreshProjectBotModels(bot: BotConfig): Promise<void> {
     const models = await listApiModels(bot.api);
     await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
-      store.showToast("未返回可用模型列表，可手动输入模型 ID");
+      store.showToast(
+        bot.api.provider === "codex"
+          ? "未找到本机 Codex 模型缓存，请先运行一次 codex 或手动输入模型 ID"
+          : "未返回可用模型列表，可手动输入模型 ID",
+      );
     }
   } catch (err) {
     store.showToast(err instanceof Error ? err.message : String(err));
@@ -331,7 +335,6 @@ async function handleSave(): Promise<void> {
                       :placeholder="isDirect(bot.api!.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
                     />
                     <button
-                      v-if="bot.api!.provider !== 'codex'"
                       type="button"
                       class="mf-mini-btn"
                       :disabled="refreshingBotModels[bot.id]"

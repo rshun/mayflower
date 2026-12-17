@@ -1,6 +1,6 @@
 [package]
 name = "mayflower"
-version = "0.5.1"
+version = "0.6.0"
 description = "Cross-platform multi-bot desktop workbench for agent-bot"
 authors = ["mayflower"]
 edition = "2021"

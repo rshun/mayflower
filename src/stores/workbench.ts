@@ -4,7 +4,9 @@ import {
   apiTurns,
   buildAttachmentTextBlock,
   buildSkillSystemSection,
+  clampMessageFontSize,
   clampUiZoom,
+  clampUiZoomPercent,
   computeAutoZoom,
   displayBotModelLabel,
   extractAtFileMentions,
@@ -230,79 +232,26 @@ function defaultAppearanceForEngine(
 }
 
 function createInitialState(): PersistedWorkbenchState {
-  const now = new Date().toISOString();
-  const codexId = "bot_codex";
-  const agyId = "bot_antigravity";
-  const projId = "proj_default";
-  const reqId = "req_initial";
   return {
     themeMode: "system",
     colorPalette: "ocean",
+    uiZoomMode: "auto",
+    uiZoomScale: 1.0,
     desktopNotifications: false,
-    bots: [
-      {
-        id: codexId,
-        name: "Codex",
-        avatar: "⚡",
-        color: "#10a37f",
-        host: "127.0.0.1",
-        port: 18791,
-        token: "your_codex_desktop_token_here",
-        enabled: false,
-      },
-      {
-        id: agyId,
-        name: "Antigravity",
-        avatar: "🚀",
-        color: "#4f8cff",
-        host: "127.0.0.1",
-        port: 18792,
-        token: "your_antigravity_desktop_token_here",
-        enabled: false,
-      },
-    ],
+    groupFolded: true,
+    messageFontSize: 14,
+    bots: [],
     group: {
       id: "default",
-      name: "默认群组",
-      botIds: [codexId, agyId],
+      name: "群聊",
+      botIds: [],
       mode: "mention",
       maxTurns: 4,
     },
-    projects: [
-      {
-        id: projId,
-        groupId: "default",
-        name: "默认工作项目",
-        icon: "🧭",
-        workDir: "",
-        background: "在此填写项目技术栈、目录规范与背景说明，本项目下所有“话题”自动继承。",
-        writeDirs: [],
-        archived: false,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-    requirements: [
-      {
-        id: reqId,
-        projectId: projId,
-        groupId: "default",
-        title: "话题 A",
-        icon: "💬",
-        status: "active",
-        chatId: requirementChatId("default", projId, reqId),
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
+    projects: [],
+    requirements: [],
     unreadByChat: {},
-    activeTarget: {
-      kind: "requirement",
-      groupId: "default",
-      projectId: projId,
-      requirementId: reqId,
-      chatId: requirementChatId("default", projId, reqId),
-    },
+    activeTarget: null,
   };
 }
 
@@ -341,7 +290,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const botRuntime = reactive<Record<string, BotRuntimeState>>({});
   const group = ref<DefaultGroupConfig>({
     id: "default",
-    name: "默认群组",
+    name: "群聊",
     botIds: [],
     mode: "mention",
     maxTurns: 4,
@@ -366,7 +315,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.5.1");
+  const appVersion = ref<string>("0.6.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -382,6 +331,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const shareGroupContextByChat = reactive<Record<string, boolean>>({});
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
+  const groupFolded = ref<boolean>(true);
+  const messageFontSize = ref<number>(14);
   const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const modelPickerTriggerSeq = ref<number>(0);
@@ -399,6 +350,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
+  const openCodeLockRefs = new Map<string, number>();
   const staleSessionHealAt = new Map<string, number>();
   const connections = new Map<string, BotConnection>();
   let initialized = false;
@@ -520,6 +472,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await syncUiZoom();
     await saveState();
     showToast(`🔍 界面缩放已恢复自动适配（当前 ${Math.round(effectiveUiZoom.value * 100)}%）`, 2000);
+  }
+
+  function applyMessageFontSizeToDom(): void {
+    if (typeof document === "undefined") return;
+    document.documentElement.style.setProperty("--mf-msg-font-size", `${messageFontSize.value}px`);
+  }
+
+  async function setManualUiZoomPercent(percent: number): Promise<void> {
+    const clampedPct = clampUiZoomPercent(percent);
+    uiZoomMode.value = "manual";
+    uiZoomScale.value = clampedPct / 100;
+    await syncUiZoom();
+    await saveState();
+    showToast(`🔍 界面缩放：${Math.round(effectiveUiZoom.value * 100)}%（Ctrl+0 恢复自动）`, 1800);
+  }
+
+  async function setMessageFontSize(px: number): Promise<void> {
+    const next = clampMessageFontSize(px);
+    if (messageFontSize.value === next) {
+      applyMessageFontSizeToDom();
+      return;
+    }
+    messageFontSize.value = next;
+    applyMessageFontSizeToDom();
+    await saveState();
+    showToast(`🔤 正文字号已设为 ${next}px`, 1600);
   }
 
   async function setDesktopNotifications(enabled: boolean): Promise<void> {
@@ -665,6 +643,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       shareGroupContextByChat: { ...shareGroupContextByChat },
       multiBotDispatchMode: multiBotDispatchMode.value,
       dmGroupFolded: dmGroupFolded.value,
+      groupFolded: groupFolded.value,
+      messageFontSize: messageFontSize.value,
       projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
       topicModelOverrides: JSON.parse(JSON.stringify(topicModelOverrides)),
       bots: snapshotBots,
@@ -730,6 +710,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
+    groupFolded.value = loaded.groupFolded !== false;
+    messageFontSize.value = clampMessageFontSize(loaded.messageFontSize ?? 14);
+    applyMessageFontSizeToDom();
     if (loaded.projectModelOverrides) {
       for (const [projId, map] of Object.entries(loaded.projectModelOverrides)) {
         if (map && typeof map === "object") {
@@ -783,7 +766,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         await saveState();
       }
     }
-    group.value = { ...loaded.group, mode: "mention" };
+    group.value = {
+      ...loaded.group,
+      name: !loaded.group.name || loaded.group.name === "默认群组" ? "群聊" : loaded.group.name,
+      mode: "mention",
+    };
     projects.value = loaded.projects.map((p) => ({
       ...p,
       icon: p.icon || "📁",
@@ -840,7 +827,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     // Resolve runtime app version & schedule silent startup + periodic update checks (if enabled)
     void refreshExtensions(activeProject.value?.workDir);
-    void getAppVersionNative("0.5.1").then((ver) => {
+    void getAppVersionNative("0.6.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1725,6 +1712,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
 
+    const openCodeBuildBots = apiBots.filter(
+      (b) => b.api?.provider === "opencode" && b.api.directMode === "build",
+    );
+    if (openCodeBuildBots.length > 0) {
+      if (target.kind !== "requirement" || !activeProject.value?.workDir?.trim()) {
+        showToast(
+          "OpenCode 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回 plan 模式",
+          4500,
+        );
+        return false;
+      }
+    }
+
     // Parse staged files & @-referenced project files for API / Direct CLI bots before confirmation prompt
     const apiImages: ApiImageInput[] = [];
     const apiImageCards: AttachmentMeta[] = [];
@@ -1943,6 +1943,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     // Project-level write lock check for concurrent requirements in the same project
+    let openCodeLockTarget: { projectId: string; requirementId: string } | null = null;
     if (target.kind === "requirement") {
       const proj = activeProject.value;
       const req = activeRequirement.value;
@@ -1957,7 +1958,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast("项目上下文同步失败，请检查 Bot 连接与目录设置。消息未发送。");
         return false;
       }
-      if (localBots.length && proj.writeDirs.length > 0) {
+      const localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
+      const openCodeNeedsLock = openCodeBuildBots.length > 0;
+      if (localNeedsLock || openCodeNeedsLock) {
         const res = await acquireProjectWriteLock(proj.id, req.id, req.title, forceLockOverride);
         if (!res.acquired && res.holder) {
           projectLocks[proj.id] = res.holder;
@@ -1969,8 +1972,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           projectLocks[proj.id] = res.holder;
         }
         lockConflictNotice.value = null;
+        if (openCodeNeedsLock && !localNeedsLock) {
+          const lockKey = `${proj.id}:${req.id}`;
+          openCodeLockRefs.set(lockKey, (openCodeLockRefs.get(lockKey) ?? 0) + 1);
+          openCodeLockTarget = { projectId: proj.id, requirementId: req.id };
+        }
       }
     }
+
+    const releaseOpenCodeBuildLock = async (lockTarget: { projectId: string; requirementId: string } | null) => {
+      if (!lockTarget) return;
+      const lockKey = `${lockTarget.projectId}:${lockTarget.requirementId}`;
+      const next = (openCodeLockRefs.get(lockKey) ?? 1) - 1;
+      if (next > 0) {
+        openCodeLockRefs.set(lockKey, next);
+        return;
+      }
+      openCodeLockRefs.delete(lockKey);
+      if (projectLocks[lockTarget.projectId]?.requirement_id === lockTarget.requirementId) {
+        delete projectLocks[lockTarget.projectId];
+      }
+      try {
+        await releaseProjectWriteLock(lockTarget.projectId, lockTarget.requirementId);
+      } catch {
+        // Ignore release errors when app closes or lock already moved
+      }
+    };
 
     const messageId = createId("umsg");
     if (activeChatId.value === target.chatId) replyDraft.value = null;
@@ -2102,18 +2129,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           if (sequentialQueues.get(target.chatId) === queueState) {
             sequentialQueues.delete(target.chatId);
           }
+          await releaseOpenCodeBuildLock(openCodeLockTarget);
         }
       })();
       return true;
     }
 
+    const trackedBuildPromises: Array<Promise<void>> = [];
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
         if (bot.api) {
-          void runApiTurn(bot, target.chatId, {
+          const runPromise = runApiTurn(bot, target.chatId, {
             latestImages: apiImages.length > 0 ? apiImages : undefined,
             activeSkillNames: opts?.activeSkillNames,
           });
+          if (
+            openCodeLockTarget &&
+            bot.api.provider === "opencode" &&
+            bot.api.directMode === "build"
+          ) {
+            trackedBuildPromises.push(runPromise);
+          }
           return;
         }
         const conn = connections.get(bot.id);
@@ -2131,6 +2167,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         });
       }),
     );
+
+    if (openCodeLockTarget) {
+      const targetLock = openCodeLockTarget;
+      void Promise.allSettled(trackedBuildPromises).finally(() => {
+        void releaseOpenCodeBuildLock(targetLock);
+      });
+    }
 
     const failed = results.filter((r) => r.status === "rejected");
     if (failed.length === onlineBots.length) {
@@ -2642,7 +2685,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     await saveState();
-    showToast(next ? "📎 默认群组已开启：所有群组话题自动带入项目背景" : "默认群组已关闭：不再自动带入项目背景");
+    showToast(next ? "📎 群聊已开启：所有群组话题自动带入项目背景" : "群聊已关闭：不再自动带入项目背景");
   }
 
   async function toggleGroupShareContext(): Promise<void> {
@@ -2657,8 +2700,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
     showToast(
       next
-        ? "🔗 默认群组已开启：群聊话题共享各 Bot 讨论与文档"
-        : "🔒 默认群组已关闭：群聊话题严格隔离各 Bot 历史",
+        ? "🔗 群聊已开启：群聊话题共享各 Bot 讨论与文档"
+        : "🔒 群聊已关闭：群聊话题严格隔离各 Bot 历史",
     );
   }
 
@@ -2672,7 +2715,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projects.value.find((p) => p.groupId === gid && !p.archived) ||
       projects.value.find((p) => p.groupId === gid);
     if (!targetProj) {
-      showToast("默认群组下暂无可导出的工作项目");
+      showToast("群聊下暂无可导出的工作项目");
       return;
     }
     await exportProjectToJson(targetProj.id);
@@ -2692,6 +2735,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function toggleDmGroupFolded(): Promise<void> {
     dmGroupFolded.value = !dmGroupFolded.value;
+    await saveState();
+  }
+
+  async function toggleGroupFolded(): Promise<void> {
+    groupFolded.value = !groupFolded.value;
+    await saveState();
+  }
+
+  async function setGroupFolded(folded: boolean): Promise<void> {
+    if (groupFolded.value === folded) return;
+    groupFolded.value = folded;
     await saveState();
   }
 
@@ -2934,6 +2988,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         updatedAt: now,
       };
       projects.value.push(saved);
+      if (saved.groupId === group.value.id) {
+        groupFolded.value = false;
+      }
       // Create an initial topic automatically for convenience
       const initialReq = await createRequirement(saved.id, "默认话题", "💬");
       await selectRequirement(initialReq.id);
@@ -3223,6 +3280,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     if (importedCount > 0) {
+      if (projectScope.value === group.value.id) {
+        groupFolded.value = false;
+      }
       await saveState();
       if (lastCreatedReqId) {
         await selectRequirement(lastCreatedReqId);
@@ -3448,6 +3508,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     uiZoomMode,
     uiZoomScale,
     effectiveUiZoom,
+    messageFontSize,
     desktopNotifications,
     resolvedTheme,
     bots,
@@ -3498,6 +3559,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     shareGroupContextByChat,
     multiBotDispatchMode,
     dmGroupFolded,
+    groupFolded,
     projectModelOverrides,
     topicModelOverrides,
     modelPickerTriggerSeq,
@@ -3516,11 +3578,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     syncUiZoom,
     adjustUiZoom,
     resetUiZoomAuto,
+    setManualUiZoomPercent,
+    setMessageFontSize,
     setDesktopNotifications,
     toggleDesktopNotifications,
     toggleAutoCheckUpdates,
     setMultiBotDispatchMode,
     toggleDmGroupFolded,
+    toggleGroupFolded,
+    setGroupFolded,
     syncAllConnections,
     selectDM,
     selectRequirement,
