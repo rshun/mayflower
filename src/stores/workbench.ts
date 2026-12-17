@@ -1312,8 +1312,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       list.push(msg);
     }
     await persistMessage(msg);
-    const handleMap = buildBotHandleLookup(bots.value);
-    const sanitized = sanitizeMessageForSync(msg, handleMap);
+    const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
+    const sanitized = sanitizeMessageForSync(msg, handleByBotId);
     enqueueSyncOp({
       schema: "mayflower.sync_op.v1",
       opId: createId("sop"),
@@ -3118,7 +3118,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         op: "upsert_message",
         targetId: reportCard.id,
         chatId: reportCard.chatId,
-        message: sanitizeMessageForSync(reportCard, buildBotHandleLookup(bots.value)),
+        message: sanitizeMessageForSync(
+          reportCard,
+          buildBotHandleLookup(bots.value, botRuntime).handleByBotId,
+        ),
       });
       meetingReportModalState.value = null;
       showToast(
