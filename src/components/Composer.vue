@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { useI18n } from "@/i18n";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
@@ -162,6 +163,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
 ];
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const composerWrapRef = ref<HTMLElement | null>(null);
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -1096,7 +1098,7 @@ onBeforeUnmount(() => {
     <!-- Reply Quote Bar -->
     <div v-if="store.replyDraft" class="mf-reply-bar">
       <div class="mf-reply-bar-body">
-        <span class="mf-reply-bar-label">引用 {{ store.replyDraft.senderName }}：</span>
+        <span class="mf-reply-bar-label">{{ t("composer.quotePrefix", { name: store.replyDraft.senderName }) }}</span>
         <span class="mf-reply-bar-text">{{ store.replyDraft.excerpt }}</span>
       </div>
       <label
@@ -1105,7 +1107,7 @@ onBeforeUnmount(() => {
         title="勾选后本轮仅发送被引用消息完整原文，不带入当前话题历史记录"
       >
         <input v-model="store.replyDraft.quoteOnly" type="checkbox" />
-        <span>🎯 仅针对此引用</span>
+        <span>{{ t("composer.quoteOnly") }}</span>
       </label>
       <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
     </div>
@@ -1163,7 +1165,7 @@ onBeforeUnmount(() => {
             title="生成阶段会议报告或压缩上下文锚点 (/report)"
             @click="store.openMeetingReportModal()"
           >
-            📋 会议报告
+            {{ t("composer.meetingReport") }}
           </button>
         </div>
       </template>
@@ -1569,7 +1571,7 @@ onBeforeUnmount(() => {
         :disabled="store.activeCancelPhase === 'cancelling'"
         @click="store.cancelActiveExecution()"
       >
-        {{ store.activeCancelPhase === "cancelling" ? "取消中…" : "中断" }}
+        {{ store.activeCancelPhase === "cancelling" ? t("composer.cancelling") : t("composer.stop") }}
       </button>
       <button
         type="button"
@@ -1581,7 +1583,7 @@ onBeforeUnmount(() => {
         "
         @click="submit(false)"
       >
-        发送
+        {{ t("composer.send") }}
       </button>
     </div>
 

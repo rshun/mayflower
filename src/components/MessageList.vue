@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { useI18n } from "@/i18n";
+import { groupMessagesForDisplay, type CompareDisplayItem } from "@/services/compare";
 import { useWorkbenchStore } from "@/stores/workbench";
 import {
   filterChatMessagesByBots,
@@ -28,6 +30,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const containerRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
 const nowTick = ref(Date.now());
@@ -127,6 +130,9 @@ const isFilterActive = computed(() => store.aiFilterBotIds.length > 0);
 const isGroupView = computed(
   () => !store.isPrivate && store.activeTarget?.kind === "requirement",
 );
+const isCompareGridMode = computed(
+  () => isGroupView.value && store.isCompareViewActive(store.activeChatId) && !store.isSelectingMessages,
+);
 const groupBotColorMap = computed(() => resolveGroupBotColors(store.bots));
 
 function groupTintStyle(
@@ -161,6 +167,26 @@ const renderedMessages = computed(() => {
   return list.slice(start);
 });
 const hasOlderHidden = computed(() => totalMessages.value > renderedMessages.value.length);
+
+const compareDisplayItems = computed<CompareDisplayItem[]>(() =>
+  groupMessagesForDisplay(renderedMessages.value, isCompareGridMode.value),
+);
+
+const timelineMultiBotTurns = computed(() => {
+  const map = new Map<string, { triggerUserText?: string; replies: ChatMessage[] }>();
+  if (!isGroupView.value || isCompareGridMode.value) return map;
+  const groups = groupMessagesForDisplay(renderedMessages.value, true);
+  for (const item of groups) {
+    if (item.kind === "compare_group" && item.replies.length >= 2) {
+      const last = item.replies[item.replies.length - 1];
+      map.set(last.id, {
+        triggerUserText: item.triggerUserMessage?.text,
+        replies: item.replies,
+      });
+    }
+  }
+  return map;
+});
 
 function pruneHiddenSelection(): void {
   if (!store.isSelectingMessages || !isFilterActive.value) return;
@@ -445,6 +471,7 @@ watch(
       .join(","),
     editingReportId.value,
     store.themeMode,
+    isCompareGridMode.value,
   ],
   async () => {
     await nextTick();
@@ -541,7 +568,7 @@ onBeforeUnmount(() => {
           title="仅对勾选的消息生成精华会议报告"
           @click="openReportFromSelection"
         >
-          📋 总结所选
+          📋 {{ t("msg.batchReport") }}
         </button>
         <button
           type="button"
@@ -550,7 +577,7 @@ onBeforeUnmount(() => {
           title="将勾选消息导出为 Markdown 研发纪要"
           @click="exportSelectionMarkdown"
         >
-          📝 导出 MD
+          {{ t("msg.batchExportMd") }}
         </button>
         <button
           type="button"
@@ -605,19 +632,19 @@ onBeforeUnmount(() => {
           />
         </svg>
       </div>
-      <div class="mf-empty-title">欢迎使用 Mayflower 工作台</div>
+      <div class="mf-empty-title">{{ t("app.emptyTitle") }}</div>
       <div class="mf-empty-sub">
-        当前工作台尚未选中会话。你可以先扫描本机 Bot / 添加 API 或直连 CLI，或新建、导入代码项目开始协作。
+        {{ t("app.emptySubtitle") }}
       </div>
       <div class="mf-empty-actions">
         <button type="button" class="mf-btn primary" @click="emit('open-bot-modal')">
-          ➕ 添加 Bot
+          {{ t("app.addBot") }}
         </button>
         <button type="button" class="mf-btn" @click="emit('open-project-modal')">
-          📁 新建项目
+          {{ t("app.newProject") }}
         </button>
         <button type="button" class="mf-btn" @click="emit('open-import-projects')">
-          📥 扫描 / 导入项目
+          {{ t("app.importProject") }}
         </button>
       </div>
     </div>
@@ -663,6 +690,94 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <template v-if="isCompareGridMode">
+      <template v-for="item in compareDisplayItems" :key="item.kind === 'compare_group' ? item.key : item.message.id">
+        <div v-if="item.kind === 'compare_group'" class="mf-compare-group">
+          <div class="mf-compare-bar">
+            <span>{{ t("msg.compareBanner", { count: item.replies.length }) }}</span>
+            <button
+              type="button"
+              class="mf-mini-btn primary"
+              @click="
+                store.openJudgeModal({
+                  chatId: store.activeChatId || '',
+                  triggerUserText: item.triggerUserMessage?.text,
+                  replies: item.replies,
+                })
+              "
+            >
+              {{ t("msg.quickJudgeBtn") }}
+            </button>
+          </div>
+          <div class="mf-compare-grid">
+            <div
+              v-for="msg in item.replies"
+              :key="msg.id"
+              :data-msg-id="msg.id"
+              class="mf-compare-col mf-group-bot-tint"
+              :class="{ 'mf-msg-excluded': Boolean(msg.excludeFromContext), highlighted: store.highlightedMessageId === msg.id }"
+              :style="groupTintStyle(msg.botId, msg.senderColor)"
+            >
+              <div class="mf-compare-col-head">
+                <div class="mf-compare-col-title">
+                  <BotAvatar :bot-id="msg.botId" :fallback="msg.senderAvatar" :color="msg.senderColor" />
+                  <span class="mf-sender-name">{{ msg.senderName }}</span>
+                  <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
+                </div>
+                <div class="mf-compare-col-actions">
+                  <button
+                    type="button"
+                    class="mf-msg-action-btn"
+                    @click.stop="startReply(msg)"
+                  >
+                    {{ t("msg.replyBtn") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-msg-action-btn"
+                    @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
+                  >
+                    {{ msg.excludeFromContext ? t("msg.includeBtn") : t("msg.excludeBtn") }}
+                  </button>
+                </div>
+              </div>
+              <details v-if="msg.reasoning" class="mf-reasoning-box">
+                <summary>💭 {{ msg.reasoning.length }} chars</summary>
+                <!-- eslint-disable-next-line vue/no-v-html -->
+                <div class="mf-markdown mf-reasoning-body" v-html="renderMarkdown(msg.reasoning)" />
+              </details>
+              <!-- eslint-disable-next-line vue/no-v-html -->
+              <div v-if="msg.text" class="mf-markdown" v-html="renderMarkdown(msg.text)" />
+              <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
+                {{ formatUsageSummary(msg.usage, msg.durationMs, msg.modelName) }}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div
+          v-else
+          :data-msg-id="item.message.id"
+          class="mf-msg-row"
+          :class="[`mf-msg-${item.message.senderType}`, { 'mf-msg-divider-row': item.message.kind === 'context_divider', 'mf-msg-excluded': Boolean(item.message.excludeFromContext), highlighted: store.highlightedMessageId === item.message.id }]"
+        >
+          <div v-if="item.message.kind === 'context_divider'" class="mf-context-divider">
+            <span class="mf-context-divider-line" />
+            <span class="mf-context-divider-label">{{ item.message.summary ? `📋 ${item.message.text}` : `🧹 ${item.message.text}` }}</span>
+            <span class="mf-context-divider-line" />
+          </div>
+          <div v-else class="mf-bubble">
+            <div class="mf-bubble-meta">
+              <span class="mf-sender-name">{{ item.message.senderName }}</span>
+              <span class="mf-msg-time">{{ formatTime(item.message.createdAt) }}</span>
+            </div>
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div v-if="item.message.text" class="mf-markdown" v-html="renderMarkdown(item.message.text)" />
+          </div>
+        </div>
+      </template>
+    </template>
+
+    <template v-else>
     <div
       v-for="msg in renderedMessages"
       :key="msg.id"
@@ -1031,9 +1146,32 @@ onBeforeUnmount(() => {
         <div v-if="msg.usage || msg.durationMs || msg.modelName" class="mf-usage-meta">
           {{ formatUsageSummary(msg.usage, msg.durationMs, msg.modelName) }}
         </div>
+        <div v-if="timelineMultiBotTurns.has(msg.id)" class="mf-turn-compare-strip" @click.stop>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            @click="store.toggleCompareView(msg.chatId)"
+          >
+            {{ t("header.compareOff") }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn primary"
+            @click="
+              store.openJudgeModal({
+                chatId: msg.chatId,
+                triggerUserText: timelineMultiBotTurns.get(msg.id)?.triggerUserText,
+                replies: timelineMultiBotTurns.get(msg.id)?.replies || [],
+              })
+            "
+          >
+            {{ t("msg.quickJudgeBtn") }}
+          </button>
+        </div>
       </div>
       </template>
     </div>
+    </template>
 
     <!-- Real-time Progress & Streaming Cards -->
     <div

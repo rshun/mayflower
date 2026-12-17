@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import { findActiveContextAnchor } from "@/services/contextPipeline";
 import { displayBotModeLabel } from "@/services/apiChat";
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 
 const writerBotId = ref("");
 const mode = ref<"meeting_report" | "compact">("meeting_report");
@@ -100,7 +102,7 @@ onBeforeUnmount(() => {
     <div class="mf-modal">
       <div class="mf-modal-header">
         <div>
-          <h3>📋 生成会议报告 / 压缩上文</h3>
+          <h3>{{ t("report.title") }}</h3>
           <div class="mf-ops-subtitle">
             汇总范围：{{
               reportModal.messageIds?.length

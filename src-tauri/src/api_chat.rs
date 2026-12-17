@@ -1,3 +1,5 @@
+#[path = "anthropic.rs"]
+mod anthropic;
 #[path = "direct.rs"]
 mod direct;
 use crate::usage_ledger::{self, LedgerRecord, NormalizedUsage};
@@ -35,6 +37,8 @@ pub struct ApiProfile {
     channel: Option<String>,
     #[serde(default)]
     pub(crate) direct_mode: Option<String>,
+    #[serde(default)]
+    pub(crate) thinking_budget: Option<u32>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -201,13 +205,37 @@ fn models_endpoint(base: &str) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+fn is_loopback_base_url(base: &str) -> bool {
+    let Ok(url) = normalize_base_url(base) else {
+        return false;
+    };
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn default_local_base_url(provider: &str) -> Option<&'static str> {
+    match provider {
+        "ollama" => Some("http://127.0.0.1:11434/v1"),
+        "lmstudio" => Some("http://127.0.0.1:1234/v1"),
+        _ => None,
+    }
+}
+
 fn resolve_auth_mode(profile: &ApiProfile) -> Result<&'static str, String> {
     match profile.auth_mode.as_deref() {
+        Some("none") => {
+            if matches!(profile.provider.as_str(), "ollama" | "lmstudio") {
+                Ok("none")
+            } else {
+                Err("仅本机模型（Ollama / LM Studio）支持免密钥模式".into())
+            }
+        }
         Some("stored") => Ok("stored"),
         Some("env") => Ok("env"),
         Some(_) => Err("未知密钥认证模式".into()),
         None => {
-            if profile
+            if matches!(profile.provider.as_str(), "ollama" | "lmstudio") {
+                Ok("none")
+            } else if profile
                 .secret_id
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
@@ -246,6 +274,23 @@ fn resolve_base_and_key(
 
     let auth_mode = resolve_auth_mode(profile)?;
     let (base, key) = match auth_mode {
+        "none" => {
+            let default_base = default_local_base_url(&profile.provider)
+                .ok_or("仅 Ollama / LM Studio 支持免密钥连接")?;
+            let base = profile
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_base)
+                .to_owned();
+            if !is_loopback_base_url(&base) {
+                return Err(
+                    "合规与安全限制：本机免密钥模型仅允许连接 127.0.0.1 / localhost / [::1]".into(),
+                );
+            }
+            (base, String::new())
+        }
         "stored" => {
             let sid = profile
                 .secret_id
@@ -257,12 +302,33 @@ fn resolve_base_and_key(
             let key = secrets::load_secret(dir, sid)?;
             let base = match profile.provider.as_str() {
                 "deepseek" => "https://api.deepseek.com".to_owned(),
+                "anthropic" => profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("https://api.anthropic.com")
+                    .to_owned(),
                 "compatible" => profile
                     .base_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("请填写兼容接口地址 (Base URL)")?
+                    .to_owned(),
+                "ollama" => profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("http://127.0.0.1:11434/v1")
+                    .to_owned(),
+                "lmstudio" => profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("http://127.0.0.1:1234/v1")
                     .to_owned(),
                 _ => return Err("服务商不支持".into()),
             };
@@ -274,6 +340,13 @@ fn resolve_base_and_key(
             // Keep the destination paired with the secret outside the webview and saved workspace.
             let base = match profile.provider.as_str() {
                 "deepseek" if name == "DEEPSEEK_API_KEY" => "https://api.deepseek.com".to_owned(),
+                "anthropic" => profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("https://api.anthropic.com")
+                    .to_owned(),
                 "compatible" if name != "DEEPSEEK_API_KEY" => profile
                     .base_url
                     .as_deref()
@@ -372,6 +445,7 @@ pub async fn list_api_models(
     }
     let (base, key) = resolve_base_and_key(&profile, Some(&state.data_dir), false)?;
     let key_env = profile.key_env.clone();
+    let provider = profile.provider.clone();
     let req_id = format!(
         "models_{}",
         std::time::SystemTime::now()
@@ -379,9 +453,136 @@ pub async fn list_api_models(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    tauri::async_runtime::spawn_blocking(move || list_models_http(&base, &key, &key_env, req_id))
-        .await
-        .map_err(|_| "获取模型列表任务异常".to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        if provider == "anthropic" {
+            return anthropic::list_models_http(&base, &key, &key_env, req_id);
+        }
+        if provider == "ollama" {
+            if let Ok(models) = list_models_http(&base, &key, &key_env, format!("{req_id}_v1")) {
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+            }
+            return list_ollama_tags(&base, &key, &key_env, req_id);
+        }
+        list_models_http(&base, &key, &key_env, req_id)
+    })
+    .await
+    .map_err(|_| "获取模型列表任务异常".to_string())?
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalModelServiceInfo {
+    pub provider: String,
+    pub label: String,
+    pub base_url: String,
+    pub reachable: bool,
+    pub models: Vec<String>,
+}
+
+fn parse_ollama_tags_body(body: &str) -> Result<Vec<String>, String> {
+    let data: Value = serde_json::from_str(body).map_err(|_| "Ollama 模型列表不是有效的 JSON")?;
+    let items = data["models"]
+        .as_array()
+        .ok_or("Ollama 接口未返回 models 列表")?;
+    let mut unique = BTreeSet::new();
+    for item in items {
+        if let Some(name) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            unique.insert(name.to_owned());
+        }
+    }
+    Ok(unique.into_iter().collect())
+}
+
+fn ollama_tags_endpoint(base: &str) -> Result<String, String> {
+    let mut url = normalize_base_url(base)?;
+    let mut path = url.path().trim_end_matches('/');
+    if let Some(prefix) = path.strip_suffix("/v1") {
+        path = prefix.trim_end_matches('/');
+    }
+    url.set_path(&format!("{path}/api/tags"));
+    Ok(url.to_string())
+}
+
+fn list_ollama_tags(base: &str, key: &str, key_env: &str, id: String) -> Result<Vec<String>, String> {
+    let url = ollama_tags_endpoint(base)?;
+    let config = if key.is_empty() {
+        String::new()
+    } else {
+        format!("header = \"Authorization: Bearer {key}\"\n")
+    };
+    let cmd = curl_command(&url, key_env, false)?;
+    let raw = exchange(
+        cmd,
+        id,
+        config,
+        "无法启动系统 curl",
+        "连接本机 Ollama 服务失败，请确认 Ollama 已启动",
+    )?;
+    let body = check_http_status(&raw)?;
+    parse_ollama_tags_body(body)
+}
+
+#[tauri::command]
+pub async fn probe_local_model_services() -> Result<Vec<LocalModelServiceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut results = Vec::new();
+        let req_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        let ollama_base = "http://127.0.0.1:11434/v1";
+        let ollama_models = list_ollama_tags(
+            ollama_base,
+            "",
+            "",
+            format!("probe_ollama_tags_{req_ts}"),
+        )
+        .or_else(|_| {
+            list_models_http(ollama_base, "", "", format!("probe_ollama_v1_{req_ts}"))
+        });
+        results.push(match ollama_models {
+            Ok(models) => LocalModelServiceInfo {
+                provider: "ollama".into(),
+                label: "Ollama (127.0.0.1:11434)".into(),
+                base_url: ollama_base.into(),
+                reachable: true,
+                models,
+            },
+            Err(_) => LocalModelServiceInfo {
+                provider: "ollama".into(),
+                label: "Ollama (127.0.0.1:11434)".into(),
+                base_url: ollama_base.into(),
+                reachable: false,
+                models: vec![],
+            },
+        });
+
+        let lms_base = "http://127.0.0.1:1234/v1";
+        let lms_models = list_models_http(lms_base, "", "", format!("probe_lms_{req_ts}"));
+        results.push(match lms_models {
+            Ok(models) => LocalModelServiceInfo {
+                provider: "lmstudio".into(),
+                label: "LM Studio (127.0.0.1:1234)".into(),
+                base_url: lms_base.into(),
+                reachable: true,
+                models,
+            },
+            Err(_) => LocalModelServiceInfo {
+                provider: "lmstudio".into(),
+                label: "LM Studio (127.0.0.1:1234)".into(),
+                base_url: lms_base.into(),
+                reachable: false,
+                models: vec![],
+            },
+        });
+
+        results
+    })
+    .await
+    .map_err(|_| "探测本机模型服务异常".to_string())
 }
 
 #[tauri::command]
@@ -560,7 +761,11 @@ fn list_models_http(
     id: String,
 ) -> Result<Vec<String>, String> {
     let url = models_endpoint(base)?;
-    let config = format!("header = \"Authorization: Bearer {key}\"\n");
+    let config = if key.is_empty() {
+        String::new()
+    } else {
+        format!("header = \"Authorization: Bearer {key}\"\n")
+    };
     let cmd = curl_command(&url, key_env, false)?;
     let raw = exchange(
         cmd,
@@ -580,7 +785,7 @@ fn valid_image_mime(mime: &str) -> bool {
 }
 
 fn build_api_messages_json(messages: &[Turn]) -> Result<(Vec<Value>, bool), String> {
-    if messages.is_empty() || messages.len() > 26 {
+    if messages.is_empty() || messages.len() > 101 {
         return Err("对话格式或长度无效".into());
     }
     let mut has_images = false;
@@ -650,7 +855,6 @@ fn complete(
         return direct::run(&profile, &messages, id, Some(data_dir), work_dir, app);
     }
     let (base, key) = resolve_base_and_key(&profile, Some(data_dir), true)?;
-    let url = endpoint(&base)?;
     let mcp_hub = if enable_mcp {
         let cfg = extensions::load_extensions_config();
         if cfg.enable_api_mcp_tools {
@@ -664,6 +868,21 @@ fn complete(
     } else {
         None
     };
+    if profile.provider == "anthropic" {
+        let url = anthropic::messages_endpoint(&base)?;
+        return anthropic::send_with_mcp(
+            profile,
+            messages,
+            id,
+            url,
+            key,
+            mcp_hub,
+            Some(data_dir),
+            &base,
+            app,
+        );
+    }
+    let url = endpoint(&base)?;
     send_with_mcp(
         profile,
         messages,
@@ -734,10 +953,14 @@ fn execute_chat_round(
         ));
     }
     // Neither the key nor the prompt goes into process arguments, files or logs.
-    let config = format!(
-        "header = \"Authorization: Bearer {key}\"\ndata-binary = {}\n",
-        json!(body)
-    );
+    let config = if key.is_empty() {
+        format!("data-binary = {}\n", json!(body))
+    } else {
+        format!(
+            "header = \"Authorization: Bearer {key}\"\ndata-binary = {}\n",
+            json!(body)
+        )
+    };
     let cmd = curl_command(url, &profile.key_env, true).map_err(RoundError::simple)?;
 
     let req_id_emit = id.to_owned();
@@ -1372,6 +1595,7 @@ mod tests {
             base_url: None,
             channel: None,
             direct_mode: None,
+            thinking_budget: None,
         };
         let turns = vec![
             Turn {
@@ -1417,6 +1641,7 @@ mod tests {
             base_url: None,
             channel: None,
             direct_mode: None,
+            thinking_budget: None,
         };
         let res2 = send(
             profile2,
@@ -1544,6 +1769,7 @@ mod tests {
             base_url: Some("https://api.example.com/v1".into()),
             channel: None,
             direct_mode: None,
+            thinking_budget: None,
         };
         let (base, key) = resolve_base_and_key(&profile, Some(&dir), true).unwrap();
         assert_eq!(base, "https://api.example.com/v1");
@@ -1780,6 +2006,7 @@ mod tests {
             base_url: None,
             channel: None,
             direct_mode: None,
+            thinking_budget: None,
         };
         let ledger_dir = std::env::temp_dir().join(format!(
             "mayflower_api_mcp_ledger_test_{}",
@@ -1903,6 +2130,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:4000/v1".into()),
             channel: None,
             direct_mode: None,
+            thinking_budget: None,
         };
         let res = send_with_mcp(
             profile,
@@ -1942,6 +2170,160 @@ mod tests {
         assert_eq!(lines[0].output_tokens, Some(200));
         assert_eq!(lines[0].reasoning_tokens, Some(80));
         assert_eq!(lines[0].total_tokens_provider, Some(1200));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn anthropic_streaming_thinking_cache_and_local_ollama_guards() {
+        assert_eq!(
+            anthropic::messages_endpoint("https://api.anthropic.com").unwrap(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic::models_endpoint("https://api.anthropic.com/v1/messages").unwrap(),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            ollama_tags_endpoint("http://127.0.0.1:11434/v1").unwrap(),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        let parsed_tags =
+            parse_ollama_tags_body(r#"{"models":[{"name":"qwen2.5-coder:14b"},{"name":"llama3.2"}]}"#)
+                .unwrap();
+        assert_eq!(parsed_tags, vec!["llama3.2", "qwen2.5-coder:14b"]);
+
+        // Keyless local model must strictly reject non-loopback destinations.
+        let bad_ollama = ApiProfile {
+            provider: "ollama".into(),
+            key_env: String::new(),
+            model: "qwen2.5".into(),
+            auth_mode: Some("none".into()),
+            secret_id: None,
+            base_url: Some("https://remote.example.com/v1".into()),
+            channel: None,
+            direct_mode: None,
+            thinking_budget: None,
+        };
+        assert!(resolve_base_and_key(&bad_ollama, None, true).is_err());
+
+        // Loopback local model succeeds without a key.
+        let good_ollama = ApiProfile {
+            provider: "ollama".into(),
+            key_env: String::new(),
+            model: "qwen2.5".into(),
+            auth_mode: Some("none".into()),
+            secret_id: None,
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            channel: None,
+            direct_mode: None,
+            thinking_budget: None,
+        };
+        let (loc_base, loc_key) = resolve_base_and_key(&good_ollama, None, true).unwrap();
+        assert_eq!(loc_base, "http://127.0.0.1:11434/v1");
+        assert!(loc_key.is_empty());
+
+        // Loopback Anthropic SSE server with thinking_delta + prompt cache usage -> ledger.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/v1/messages");
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push(line.to_ascii_lowercase());
+            }
+            assert!(headers.iter().any(|h| h == "x-api-key: sk-ant-test-key\r\n"));
+            assert!(headers.iter().any(|h| h == "anthropic-version: 2023-06-01\r\n"));
+            let cl = headers
+                .iter()
+                .find_map(|h| h.strip_prefix("content-length: "))
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            let mut body = vec![0u8; cl];
+            reader.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(req["thinking"]["type"], "enabled");
+            assert_eq!(req["thinking"]["budget_tokens"], 2048);
+            assert_eq!(req["system"][0]["cache_control"]["type"], "ephemeral");
+
+            let sse = concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":20}}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"先核对架构\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"结论如下\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":90}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            )
+            .unwrap();
+        });
+
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "mayflower_anthropic_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ledger_dir);
+        let profile = ApiProfile {
+            provider: "anthropic".into(),
+            key_env: String::new(),
+            model: "claude-sonnet-4-5".into(),
+            auth_mode: Some("stored".into()),
+            secret_id: Some("sec_ant".into()),
+            base_url: Some("https://api.anthropic.com".into()),
+            channel: None,
+            direct_mode: None,
+            thinking_budget: Some(2048),
+        };
+        let res = anthropic::send_with_mcp(
+            profile,
+            vec![
+                Turn {
+                    role: "system".into(),
+                    content: "你是架构师".into(),
+                    images: vec![],
+                },
+                Turn {
+                    role: "user".into(),
+                    content: "分析设计".into(),
+                    images: vec![],
+                },
+            ],
+            "test_anthropic_sse".into(),
+            url,
+            "sk-ant-test-key".into(),
+            None,
+            Some(&ledger_dir),
+            "https://api.anthropic.com",
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.content, "结论如下");
+        assert_eq!(res.reasoning.as_deref(), Some("先核对架构"));
+        let usage = res.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(50));
+        assert_eq!(usage.cached_input_tokens, Some(300));
+        assert_eq!(usage.cache_write_tokens, Some(20));
+        assert_eq!(usage.output_tokens, Some(90));
+
+        let ledger_raw =
+            std::fs::read_to_string(ledger_dir.join(usage_ledger::LEDGER_FILE_NAME)).unwrap();
+        assert!(ledger_raw.contains("direct_api"));
+        assert!(ledger_raw.contains("claude-sonnet-4-5"));
         let _ = std::fs::remove_dir_all(&ledger_dir);
         server.join().unwrap();
     }

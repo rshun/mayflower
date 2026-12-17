@@ -20,6 +20,7 @@ import SettingsModal from "@/components/SettingsModal.vue";
 import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import AppContextMenu from "@/components/AppContextMenu.vue";
 import MeetingReportModal from "@/components/MeetingReportModal.vue";
+import JudgeModal from "@/components/JudgeModal.vue";
 
 const store = useWorkbenchStore();
 
@@ -161,6 +162,7 @@ onBeforeUnmount(() => {
       @close="presetModalTarget = null"
     />
     <MeetingReportModal />
+    <JudgeModal />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
     <AppContextMenu />

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
 import {
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const modelPickerOpen = ref(false);
 const modelPickerWrapRef = ref<HTMLElement | null>(null);
 const groupModelPickerOpen = ref(false);
@@ -636,12 +638,21 @@ onBeforeUnmount(() => {
 
       <template v-else>
         <div class="mf-breadcrumb">
-          <span class="mf-crumb-main">请选择左侧私聊或工作项目话题</span>
+          <span class="mf-crumb-main">{{ t("header.selectTopicPrompt") }}</span>
         </div>
       </template>
     </div>
 
     <div class="mf-header-right">
+      <button
+        v-if="!store.isPrivate && store.activeChatId && groupApiBots.length >= 2"
+        type="button"
+        class="mf-header-btn"
+        :class="{ active: store.isCompareViewActive(store.activeChatId) }"
+        @click="store.toggleCompareView()"
+      >
+        {{ store.isCompareViewActive(store.activeChatId) ? t("header.compareOn") : t("header.compareOff") }}
+      </button>
       <template v-if="store.isPrivate && store.activeBot && !store.activeBot.api">
         <button
           type="button"
@@ -739,7 +750,7 @@ onBeforeUnmount(() => {
       </button>
 
       <button type="button" class="mf-header-btn" title="搜索本地历史消息" @click="emit('toggle-search')">
-        🔍 搜索
+        {{ t("header.search") }}
       </button>
     </div>
   </header>

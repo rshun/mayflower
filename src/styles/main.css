@@ -5558,3 +5558,174 @@ select {
 .mf-msg-user .mf-math-inline .katex {
   color: var(--text-bubble-user);
 }
+
+/* ==========================================================================
+   v0.8.0 Split Compare, Quick Judge, Local Model Probe, i18n & Cloud Sync
+   ========================================================================== */
+
+.mf-compare-group {
+  margin: 10px 0 14px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+}
+
+.mf-compare-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.mf-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.mf-compare-col {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--bot-hex, var(--accent));
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+
+.mf-compare-col.mf-msg-excluded {
+  opacity: 0.56;
+  border-style: dashed;
+}
+
+.mf-compare-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.mf-compare-col-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mf-compare-col-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mf-turn-compare-strip {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.mf-judge-replies-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 12px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.mf-judge-reply-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  font-size: 12px;
+}
+
+.mf-judge-reply-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mf-local-probe-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mf-local-probe-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  font-size: 12px;
+}
+
+.mf-sync-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mf-sync-pill.sync-synced {
+  border-color: rgba(14, 165, 116, 0.35);
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.mf-sync-pill.sync-warning,
+.mf-sync-pill.sync-syncing {
+  border-color: rgba(229, 147, 11, 0.45);
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+
+.mf-sync-pill.sync-error {
+  border-color: rgba(229, 72, 77, 0.45);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.mf-sync-card {
+  background: var(--bg-surface-2);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.mf-sync-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mf-lang-switch button {
+  min-width: 74px;
+}

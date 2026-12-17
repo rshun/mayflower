@@ -9,6 +9,81 @@ export type UiZoomMode = "auto" | "manual";
 export type MultiBotDispatchMode = "sequential" | "parallel";
 export type PeerReplyContextPolicy = "full" | "compact" | "latest_only";
 export type ContextBudgetPreset = "compact" | "standard" | "large" | "max";
+export type UiLocale = "zh-CN" | "en";
+
+export interface LocalModelServiceInfo {
+  provider: "ollama" | "lmstudio";
+  label: string;
+  baseUrl: string;
+  reachable: boolean;
+  models: string[];
+}
+
+export interface CloudSyncCandidate {
+  provider: string;
+  path: string;
+}
+
+export interface SyncConfig {
+  enabled: boolean;
+  syncDir: string;
+  deviceId: string;
+  e2eeEnabled: boolean;
+  devRoots: string[];
+  watermarks: Record<string, number>;
+  lastSyncedAt?: string;
+}
+
+export interface LocalProjectPathBinding {
+  workDir: string;
+  writeDirs: string[];
+}
+
+export interface SyncOpRecord {
+  schema: "mayflower.sync_op.v1";
+  opId: string;
+  deviceId: string;
+  createdAt: string;
+  op: "upsert_message" | "patch_message" | "delete_message" | "delete_project" | "delete_requirement";
+  targetId: string;
+  chatId?: string;
+  message?: ChatMessage;
+  patch?: {
+    excludeFromContext?: boolean;
+    summary?: string;
+    summaryMode?: "meeting_report" | "compact";
+    useAsContextAnchor?: boolean;
+    pinned?: boolean;
+    updatedAt: string;
+  };
+  deletedAt?: string;
+}
+
+export interface SyncDeviceState {
+  schema: "mayflower.sync_state.v1";
+  deviceId: string;
+  updatedAt: string;
+  projects: ProjectItem[];
+  requirements: RequirementItem[];
+  deletedProjects?: Record<string, string>;
+  deletedRequirements?: Record<string, string>;
+  chatSystemPrompts?: Record<string, string>;
+  includeProjectBgByChat?: Record<string, boolean>;
+  shareGroupContextByChat?: Record<string, boolean>;
+  projectModelOverrides?: Record<string, Record<string, string>>;
+  topicModelOverrides?: Record<string, Record<string, string>>;
+  peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
+  promptPresets?: SystemPromptPreset[];
+}
+
+export interface SyncPullResult {
+  ready: boolean;
+  warning?: string | null;
+  peerStates: Array<{ deviceId: string; payload: string }>;
+  remoteOps: string[];
+  newWatermarks: Record<string, number>;
+  skippedCorruptLines: number;
+}
 
 export interface UsageUnitPrice {
   inputPer1M: number;
@@ -140,16 +215,26 @@ export interface SystemPromptPreset {
 }
 
 export interface ApiProfile {
-  provider: "deepseek" | "compatible" | "codex" | "antigravity" | "grok" | "opencode";
+  provider:
+    | "deepseek"
+    | "anthropic"
+    | "compatible"
+    | "ollama"
+    | "lmstudio"
+    | "codex"
+    | "antigravity"
+    | "grok"
+    | "opencode";
   keyEnv: string;
   model: string;
   handle: string;
-  authMode?: "stored" | "env";
+  authMode?: "stored" | "env" | "none";
   secretId?: string;
   baseUrl?: string;
   cachedModels?: string[];
   systemPrompt?: string;
   directMode?: "plan" | "build";
+  thinkingBudget?: number;
 }
 
 export interface BotConfig {
@@ -413,6 +498,7 @@ export interface DiscoveredAiProject {
 }
 
 export interface PersistedWorkbenchState {
+  locale?: UiLocale;
   themeMode?: ThemeMode;
   colorPalette?: ColorPalette;
   uiZoomMode?: UiZoomMode;
@@ -423,6 +509,7 @@ export interface PersistedWorkbenchState {
   chatSystemPrompts?: Record<string, string>;
   includeProjectBgByChat?: Record<string, boolean>;
   shareGroupContextByChat?: Record<string, boolean>;
+  compareViewByChat?: Record<string, boolean>;
   multiBotDispatchMode?: MultiBotDispatchMode;
   dmGroupFolded?: boolean;
   groupFolded?: boolean;
@@ -433,6 +520,11 @@ export interface PersistedWorkbenchState {
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   contextBudgetPreset?: ContextBudgetPreset;
   usageUnitPrices?: Record<string, UsageUnitPrice>;
+  syncConfig?: SyncConfig;
+  localProjectPaths?: Record<string, LocalProjectPathBinding>;
+  deletedProjectTombstones?: Record<string, string>;
+  deletedRequirementTombstones?: Record<string, string>;
+  deletedMessageTombstones?: Record<string, string>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
   projects: ProjectItem[];

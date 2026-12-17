@@ -7,11 +7,13 @@ import type {
   AppUpdateProgressPayload,
   BotUsageRecordInput,
   ChatMessage,
+  CloudSyncCandidate,
   DetectedExtensionPaths,
   DiscoveredAiProject,
   DiscoveredLocalBot,
   ExtensionsConfig,
   GitContextSnapshot,
+  LocalModelServiceInfo,
   McpProbeResult,
   McpServerSummary,
   PersistedWorkbenchState,
@@ -21,6 +23,7 @@ import type {
   SearchHit,
   SkillContent,
   SkillSummary,
+  SyncPullResult,
   UsageLedgerSummary,
   WindowZoomMetrics,
 } from "@/types/workbench";
@@ -736,7 +739,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.7.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.8.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -748,7 +751,7 @@ export async function getAppVersionNative(fallback = "0.7.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.7.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.8.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -885,4 +888,112 @@ export async function sendNativeNotification(
     }
   }
   return false;
+}
+
+export async function probeLocalModelServicesNative(): Promise<LocalModelServiceInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        provider: "ollama",
+        label: "Ollama (127.0.0.1:11434)",
+        baseUrl: "http://127.0.0.1:11434/v1",
+        reachable: false,
+        models: [],
+      },
+      {
+        provider: "lmstudio",
+        label: "LM Studio (127.0.0.1:1234)",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        reachable: false,
+        models: [],
+      },
+    ];
+  }
+  return tauriInvoke<LocalModelServiceInfo[]>("probe_local_model_services");
+}
+
+export async function detectCloudSyncDirsNative(): Promise<CloudSyncCandidate[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke<CloudSyncCandidate[]>("detect_cloud_sync_dirs");
+}
+
+export async function getLocalDeviceInfoNative(): Promise<{
+  osPrefix: string;
+  hostnameHint: string;
+}> {
+  if (!isTauriRuntime()) {
+    return { osPrefix: "win", hostnameHint: "browser" };
+  }
+  return tauriInvoke<{ osPrefix: string; hostnameHint: string }>("get_local_device_info");
+}
+
+export async function syncWriteDeviceStateNative(
+  syncDir: string,
+  deviceId: string,
+  statePayload: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("sync_write_device_state", { syncDir, deviceId, statePayload });
+}
+
+export async function syncAppendDeviceOpsNative(
+  syncDir: string,
+  deviceId: string,
+  opsFile: string,
+  lines: string[],
+): Promise<number> {
+  if (!isTauriRuntime() || lines.length === 0) return 0;
+  return tauriInvoke<number>("sync_append_device_ops", { syncDir, deviceId, opsFile, lines });
+}
+
+export async function syncPullRemoteChangesNative(
+  syncDir: string,
+  localDeviceId: string,
+  watermarks: Record<string, number>,
+): Promise<SyncPullResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ready: false,
+      warning: "仅 Tauri 桌面端支持本地网盘目录同步",
+      peerStates: [],
+      remoteOps: [],
+      newWatermarks: { ...watermarks },
+      skippedCorruptLines: 0,
+    };
+  }
+  return tauriInvoke<SyncPullResult>("sync_pull_remote_changes", {
+    syncDir,
+    localDeviceId,
+    watermarks,
+  });
+}
+
+export async function syncMatchLocalReposNative(
+  devRoots: string[],
+  repoHints: string[],
+): Promise<Record<string, string>> {
+  if (!isTauriRuntime() || devRoots.length === 0 || repoHints.length === 0) return {};
+  return tauriInvoke<Record<string, string>>("sync_match_local_repos", { devRoots, repoHints });
+}
+
+export async function saveSyncPassphraseNative(passphrase: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("仅桌面端支持系统原生凭据库保存同步口令");
+  }
+  await tauriInvoke<void>("sync_save_passphrase", { passphrase });
+}
+
+export async function hasSyncPassphraseNative(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return tauriInvoke<boolean>("sync_has_passphrase");
+}
+
+export async function loadSyncPassphraseNative(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return tauriInvoke<string>("sync_load_passphrase");
+}
+
+export async function deleteSyncPassphraseNative(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("sync_delete_passphrase");
 }

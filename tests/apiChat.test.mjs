@@ -478,3 +478,42 @@ test("OpenCode directMode label/validation and zoom/font clamps work cleanly", (
   assert.equal(clampMessageFontSize(30), 24);
   assert.equal(clampMessageFontSize(Number.NaN), 14);
 });
+
+test("Anthropic official API and keyless loopback Ollama/LM Studio validate cleanly", () => {
+  assert.equal(
+    apiProfileError(
+      {
+        provider: "anthropic",
+        authMode: "stored",
+        secretId: "sec_claude",
+        keyEnv: "",
+        model: "claude-sonnet-4-5",
+        handle: "claude",
+      },
+      { hasSavedSecret: true },
+    ),
+    "",
+  );
+  assert.equal(
+    apiProfileError({
+      provider: "ollama",
+      authMode: "none",
+      keyEnv: "",
+      model: "qwen2.5-coder:14b",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      handle: "ollama",
+    }),
+    "",
+  );
+  assert.notEqual(
+    apiProfileError({
+      provider: "lmstudio",
+      authMode: "none",
+      keyEnv: "",
+      model: "local-model",
+      baseUrl: "https://remote.example.com/v1",
+      handle: "lms",
+    }),
+    "",
+  );
+});
