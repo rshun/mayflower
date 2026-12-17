@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 </script>
 
 <template>
@@ -13,11 +15,11 @@ const store = useWorkbenchStore();
     <button
       type="button"
       class="mf-lightbox-close"
-      title="关闭预览"
+      :title="t('lightbox.closeTitle')"
       @click="store.lightboxImageUrl = null"
     >
       ✕
     </button>
-    <img :src="store.lightboxImageUrl" alt="大图预览" class="mf-lightbox-img" />
+    <img :src="store.lightboxImageUrl" :alt="t('lightbox.alt')" class="mf-lightbox-img" />
   </div>
 </template>

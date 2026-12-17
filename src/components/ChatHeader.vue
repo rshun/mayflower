@@ -65,6 +65,9 @@ const groupApiBots = computed(() =>
     ? store.groupBots.filter((b): b is BotConfig & { api: NonNullable<BotConfig["api"]> } => Boolean(b.api))
     : [],
 );
+const hasApiOrDirectBot = computed(
+  () => Boolean(store.activeBot?.api) || groupApiBots.value.length > 0,
+);
 const groupTopicOverrideCount = computed(() => {
   const cid = store.activeChatId;
   const map = cid ? store.topicModelOverrides[cid] : undefined;
@@ -73,9 +76,9 @@ const groupTopicOverrideCount = computed(() => {
 });
 
 function sourceLabel(src: ModelOverrideSource): string {
-  if (src === "topic") return "话题";
-  if (src === "project") return "项目";
-  return "默认";
+  if (src === "topic") return t("header.sourceTopic");
+  if (src === "project") return t("header.sourceProject");
+  return t("header.sourceBot");
 }
 
 const filterableBots = computed(() => {
@@ -126,12 +129,12 @@ const showAiFilter = computed(
 const isAiFilterActive = computed(() => store.aiFilterBotIds.length > 0);
 
 const aiFilterButtonLabel = computed(() => {
-  if (!isAiFilterActive.value) return "👁 只看 AI";
+  if (!isAiFilterActive.value) return t("header.aiFilterAll");
   const firstId = store.aiFilterBotIds[0];
   const firstName = filterableBots.value.find((b) => b.id === firstId)?.name || "AI";
   return store.aiFilterBotIds.length === 1
-    ? `👁 只看: ${firstName}`
-    : `👁 只看: ${firstName} +${store.aiFilterBotIds.length - 1}`;
+    ? t("header.aiFilterOne", { name: firstName })
+    : t("header.aiFilterMulti", { name: firstName, more: store.aiFilterBotIds.length - 1 });
 });
 
 watch(
@@ -247,10 +250,10 @@ async function refreshActiveBotModels(): Promise<void> {
     if (models.length === 0) {
       modelPickerError.value =
         bot.api.provider === "codex"
-          ? "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先运行一次 codex 或手动输入"
+          ? t("header.modelFetchEmptyCodex")
           : isDirect(bot.api.provider)
-            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-            : "接口未返回可用模型列表，请手动输入模型 ID";
+            ? t("header.modelFetchEmptyDirect")
+            : t("header.modelFetchEmptyApi");
     }
   } catch (err) {
     modelPickerError.value = err instanceof Error ? err.message : String(err);
@@ -298,10 +301,10 @@ async function refreshGroupBotModels(bot: BotConfig): Promise<void> {
     if (models.length === 0) {
       groupPickerErrors[bot.id] =
         bot.api.provider === "codex"
-          ? "未找到本机 Codex 模型缓存，请先运行一次 codex 或手动输入"
+          ? t("header.modelFetchEmptyCodex")
           : isDirect(bot.api.provider)
-            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-            : "未返回模型列表，请手动输入";
+            ? t("header.modelFetchEmptyDirect")
+            : t("header.modelFetchEmptyApi");
     }
   } catch (err) {
     groupPickerErrors[bot.id] = err instanceof Error ? err.message : String(err);
@@ -345,39 +348,39 @@ onBeforeUnmount(() => {
     <div class="mf-header-left">
       <template v-if="store.activeTarget?.kind === 'dm' && store.activeBot">
         <div class="mf-breadcrumb">
-          <span class="mf-crumb-muted">私聊</span>
+          <span class="mf-crumb-muted">{{ t("header.privateBadge") }}</span>
           <span class="mf-crumb-sep">/</span>
           <span class="mf-crumb-main"><BotAvatar :bot-id="store.activeBot.id" /> {{ store.activeBot.name }}</span>
           <div v-if="store.activeBot.api" ref="modelPickerWrapRef" class="mf-model-picker-wrap">
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              title="点击切换当前 Bot 使用的模型"
+              :title="t('header.dmModelTitle')"
               @click="toggleModelPicker"
             >
               {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} ▾
             </button>
             <div v-if="modelPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
-                <span>切换模型</span>
+                <span>{{ t("header.switchModel") }}</span>
                 <button
                   type="button"
                   class="mf-mini-btn"
                   :disabled="refreshingModels"
                   @click="refreshActiveBotModels"
                 >
-                  {{ refreshingModels ? "刷新中…" : "↻ 刷新列表" }}
+                  {{ refreshingModels ? t("header.refreshing") : t("header.refreshList") }}
                 </button>
               </div>
               <div class="mf-model-popover-custom">
                 <input
                   v-model="customModelInput"
                   class="mf-input"
-                  :placeholder="isDirect(store.activeBot.api.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                  :placeholder="isDirect(store.activeBot.api.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
                   @keydown.enter.prevent="applyModelChoice(customModelInput)"
                 />
                 <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
-                  应用
+                  {{ t("common.apply") }}
                 </button>
               </div>
               <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
@@ -389,7 +392,7 @@ onBeforeUnmount(() => {
                   :class="{ active: isDirectModelDefault(store.activeBot.api.model) }"
                   @click="applyModelChoice('')"
                 >
-                  CLI 默认模型
+                  {{ t("header.cliDefaultModel") }}
                 </button>
                 <button
                   v-for="m in activeBotModels"
@@ -407,16 +410,16 @@ onBeforeUnmount(() => {
           <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
         <div v-if="store.activeBot.api" class="mf-header-sub">
-          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
           {{
             activeBotIsOpenCodeBuild
-              ? "OpenCode 将在已绑定的项目目录中运行（受项目写锁与 CLI 权限控制）"
+              ? t("header.dmSubBuild")
               : isDirect(store.activeBot.api.provider)
-                ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
-                : "文字与所选附件会发送至模型服务商，可能产生费用"
+                ? t("header.dmSubDirect")
+                : t("header.dmSubApi")
           }}
         </div>
-        <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
+        <div v-else class="mf-header-sub">{{ t("header.dmSubLocal") }}</div>
       </template>
 
       <template
@@ -426,13 +429,13 @@ onBeforeUnmount(() => {
       >
         <div class="mf-breadcrumb">
           <span class="mf-crumb-muted">
-            {{ store.isPrivate ? (store.activeBot?.name || "Bot") + " · 私聊" : store.group.name }}
+            {{ store.isPrivate ? `${store.activeBot?.name || "Bot"} · ${t("header.privateBadge")}` : store.group.name }}
           </span>
           <span class="mf-crumb-sep">/</span>
           <button
             type="button"
             class="mf-crumb-link"
-            title="点击打开项目设置、归档、删除或导出 JSON"
+            :title="t('header.projectBtnTitle')"
             @click="emit('open-project-modal', store.activeProject)"
           >
             {{ store.activeProject.icon || "📁" }} {{ store.activeProject.name }}
@@ -445,7 +448,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="mf-pill-subtle clickable"
-              title="点击切换当前私聊话题使用的模型（支持话题覆盖 / 跟随项目）"
+              :title="t('header.dmTopicModelTitle')"
               @click="toggleModelPicker"
             >
               {{ displayBotModeLabel(store.activeBot.api) }} ·
@@ -460,16 +463,15 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="modelPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
-                <span>话题模型（{{ sourceLabel(activeResolvedModel?.source ?? "bot") }}）</span>
+                <span>{{ t("header.topicModel") }} ({{ sourceLabel(activeResolvedModel?.source ?? "bot") }})</span>
                 <div style="display: flex; gap: 4px">
                   <button
                     v-if="activeResolvedModel?.source === 'topic'"
                     type="button"
                     class="mf-mini-btn"
-                    title="清除本话题覆盖，恢复继承项目或 Bot 默认"
                     @click="clearActiveTopicModelOverride"
                   >
-                    ↩ 恢复继承
+                    {{ t("header.restoreInherit") }}
                   </button>
                   <button
                     type="button"
@@ -477,7 +479,7 @@ onBeforeUnmount(() => {
                     :disabled="refreshingModels"
                     @click="refreshActiveBotModels"
                   >
-                    {{ refreshingModels ? "刷新中…" : "↻ 刷新" }}
+                    {{ refreshingModels ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
                   </button>
                 </div>
               </div>
@@ -485,19 +487,18 @@ onBeforeUnmount(() => {
                 <input
                   v-model="customModelInput"
                   class="mf-input"
-                  :placeholder="isDirect(store.activeBot.api.provider) ? '留空用 CLI 默认模型' : '输入模型 ID'"
+                  :placeholder="isDirect(store.activeBot.api.provider) ? t('header.cliDefaultPlaceholder') : t('header.modelIdPlaceholder')"
                   @keydown.enter.prevent="applyModelChoice(customModelInput)"
                 />
                 <button type="button" class="mf-mini-btn" @click="applyModelChoice(customModelInput)">
-                  应用本话题
+                  {{ t("header.applyTopic") }}
                 </button>
                 <button
                   type="button"
                   class="mf-mini-btn"
-                  title="同时更新为该 Bot 的全局默认模型"
                   @click="applyModelChoice(customModelInput, true)"
                 >
-                  设默认
+                  {{ t("header.setDefault") }}
                 </button>
               </div>
               <div v-if="modelPickerError" class="mf-model-popover-err">{{ modelPickerError }}</div>
@@ -509,7 +510,7 @@ onBeforeUnmount(() => {
                   :class="{ active: activeResolvedModel?.model === '' }"
                   @click="applyModelChoice('')"
                 >
-                  CLI 默认模型
+                  {{ t("header.cliDefaultModel") }}
                 </button>
                 <button
                   v-for="m in activeBotModels"
@@ -530,14 +531,14 @@ onBeforeUnmount(() => {
               type="button"
               class="mf-pill-subtle clickable"
               :class="{ active: groupTopicOverrideCount > 0 }"
-              title="按话题分别为群内各 Bot 选择模型（优先于项目及 Bot 默认）"
+              :title="t('header.topicModelTitle')"
               @click="openGroupModelPicker()"
             >
-              🧠 话题模型{{ groupTopicOverrideCount > 0 ? ` · ${groupTopicOverrideCount} 覆盖` : "" }} ▾
+              {{ t("header.topicModelBtn") }}{{ groupTopicOverrideCount > 0 ? t("header.topicModelOverride", { count: groupTopicOverrideCount }) : "" }} ▾
             </button>
             <div v-if="groupModelPickerOpen" class="mf-model-popover mf-group-model-popover">
               <div class="mf-model-popover-head">
-                <span>群聊话题模型设置（优先级：话题 &gt; 项目 &gt; Bot 默认）</span>
+                <span>{{ t("header.topicModelHeader") }}</span>
               </div>
               <div class="mf-group-model-list">
                 <div v-for="gb in groupApiBots" :key="gb.id" class="mf-group-model-item">
@@ -554,10 +555,9 @@ onBeforeUnmount(() => {
                         v-if="store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.source === 'topic'"
                         type="button"
                         class="mf-mini-btn"
-                        title="恢复跟随项目或 Bot 默认"
                         @click="applyGroupTopicBotModel(gb, null)"
                       >
-                        ↩ 继承
+                        {{ t("header.inheritShort") }}
                       </button>
                       <button
                         type="button"
@@ -591,19 +591,21 @@ onBeforeUnmount(() => {
                         }
                       "
                     >
-                      <option v-if="isDirect(gb.api.provider)" value="">CLI 默认模型</option>
+                      <option v-if="isDirect(gb.api.provider)" value="">{{ t("header.cliDefaultModel") }}</option>
                       <option v-for="m in gb.api.cachedModels ?? []" :key="m" :value="m">{{ m }}</option>
                       <option value="__custom__">
-                        自定义（{{
-                          store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.displayLabel
-                        }}）
+                        {{
+                          t("header.customModelOption", {
+                            label: store.resolveBotModelForChat(gb, store.activeChatId, store.activeProject?.id)?.displayLabel || "",
+                          })
+                        }}
                       </option>
                     </select>
                     <input
                       v-model="groupCustomInputs[gb.id]"
                       type="text"
                       class="mf-input"
-                      :placeholder="isDirect(gb.api.provider) ? '留空用 CLI 默认' : '输入模型 ID'"
+                      :placeholder="isDirect(gb.api.provider) ? t('header.cliDefaultShortPlaceholder') : t('header.modelIdPlaceholder')"
                       @keydown.enter.prevent="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
                     />
                     <button
@@ -611,7 +613,7 @@ onBeforeUnmount(() => {
                       class="mf-mini-btn"
                       @click="applyGroupTopicBotModel(gb, groupCustomInputs[gb.id] ?? '')"
                     >
-                      应用
+                      {{ t("common.apply") }}
                     </button>
                   </div>
                   <div v-if="groupPickerErrors[gb.id]" class="mf-model-popover-err">
@@ -623,15 +625,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
-          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">{{ t("header.writableBuildBadge") }}</span>
           <span>
             {{ displayBotModeLabel(store.activeBot.api) }} ·
-            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话
+            {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} ·
+            {{ t("header.topicSubRecent") }}
           </span>
         </div>
         <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
           <span class="mf-writable-badge">
-            ⚠ 可写模式 (build): {{ groupOpenCodeBuildBots.map((b) => b.name).join("、") }}
+            {{ t("header.writableBuildBadge") }}: {{ groupOpenCodeBuildBots.map((b) => b.name).join(", ") }}
           </span>
         </div>
       </template>
@@ -649,18 +652,28 @@ onBeforeUnmount(() => {
         type="button"
         class="mf-header-btn"
         :class="{ active: store.isCompareViewActive(store.activeChatId) }"
+        :title="t('header.compareTitle')"
         @click="store.toggleCompareView()"
       >
         {{ store.isCompareViewActive(store.activeChatId) ? t("header.compareOn") : t("header.compareOff") }}
+      </button>
+      <button
+        v-if="store.activeChatId && hasApiOrDirectBot"
+        type="button"
+        class="mf-header-btn"
+        :title="t('header.reportBtnTitle')"
+        @click="store.openMeetingReportModal()"
+      >
+        {{ t("header.reportBtn") }}
       </button>
       <template v-if="store.isPrivate && store.activeBot && !store.activeBot.api">
         <button
           type="button"
           class="mf-header-btn"
-          title="归档或重置当前 Bot 的 CLI 会话上下文（发送 /new，解决登录切换后旧 session 失效等问题）"
+          :title="t('header.newSessionTitle')"
           @click="store.resetActiveDmSession()"
         >
-          🔄 新会话
+          {{ t("header.newSession") }}
         </button>
       </template>
 
@@ -670,7 +683,7 @@ onBeforeUnmount(() => {
           type="button"
           class="mf-header-btn"
           :class="{ active: isAiFilterActive }"
-          title="筛选只看某一个或多个 AI 的回复"
+          :title="t('header.aiFilterTitle')"
           @click="toggleAiFilterMenu"
         >
           {{ aiFilterButtonLabel }} ▾
@@ -679,7 +692,7 @@ onBeforeUnmount(() => {
           v-if="isAiFilterActive"
           type="button"
           class="mf-header-btn mf-filter-clear-btn"
-          title="清除 AI 筛选，显示全部消息"
+          :title="t('header.aiFilterClearTitle')"
           @click="store.resetAiFilter()"
         >
           ✕
@@ -687,14 +700,14 @@ onBeforeUnmount(() => {
 
         <div v-if="aiFilterOpen" class="mf-model-popover mf-ai-filter-popover">
           <div class="mf-model-popover-head">
-            <span>筛选 AI 回复（可多选）</span>
+            <span>{{ t("header.aiFilterHeader") }}</span>
             <button
               v-if="isAiFilterActive"
               type="button"
               class="mf-mini-btn"
               @click="store.resetAiFilter()"
             >
-              全部
+              {{ t("common.all") }}
             </button>
           </div>
           <div class="mf-model-popover-list">
@@ -705,7 +718,7 @@ onBeforeUnmount(() => {
               @click="store.resetAiFilter()"
             >
               <span>{{ !isAiFilterActive ? "✓" : "" }}</span>
-              <span class="mf-ai-filter-opt-name">全部消息</span>
+              <span class="mf-ai-filter-opt-name">{{ t("header.aiFilterAllMsgs") }}</span>
               <span class="mf-ai-filter-count">{{ store.activeMessages.length }}</span>
             </button>
             <button
@@ -731,10 +744,10 @@ onBeforeUnmount(() => {
               :class="{ active: store.aiFilterIncludeUser }"
               @click="store.toggleAiFilterIncludeUser()"
             >
-              {{ store.aiFilterIncludeUser ? "✓ 含我的提问" : "含我的提问" }}
+              {{ store.aiFilterIncludeUser ? `✓ ${t("header.aiFilterIncludeUser")}` : t("header.aiFilterIncludeUser") }}
             </button>
             <button type="button" class="mf-mini-btn" @click="store.resetAiFilter()">
-              重置筛选
+              {{ t("header.aiFilterReset") }}
             </button>
           </div>
         </div>
@@ -743,13 +756,13 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mf-header-btn"
-        title="快速跳转 Bot / 项目 / 话题 (Ctrl+K)"
+        :title="t('header.quickSwitchTitle')"
         @click="emit('open-quick-switch')"
       >
-        ⌘K 跳转
+        {{ t("header.quickSwitch") }}
       </button>
 
-      <button type="button" class="mf-header-btn" title="搜索本地历史消息" @click="emit('toggle-search')">
+      <button type="button" class="mf-header-btn" :title="t('header.searchTitle')" @click="emit('toggle-search')">
         {{ t("header.search") }}
       </button>
     </div>
@@ -758,16 +771,19 @@ onBeforeUnmount(() => {
   <!-- Project Write Mutex Warning Banner -->
   <div v-if="store.activeProjectForeignLock" class="mf-lock-banner">
     <span>
-      🔒 项目「{{ store.activeProject?.name }}」当前写锁被话题「{{
-        store.activeProjectForeignLock.requirement_title
-      }}」占用，为防止并发写文件冲突，本话题发送涉及写入的任务时将提示互斥保护。
+      {{
+        t("header.lockBanner", {
+          project: store.activeProject?.name || "",
+          topic: store.activeProjectForeignLock.requirement_title,
+        })
+      }}
     </span>
     <button
       type="button"
       class="mf-mini-btn"
       @click="store.selectRequirement(store.activeProjectForeignLock.requirement_id)"
     >
-      查看占用话题
+      {{ t("header.viewLockTopic") }}
     </button>
   </div>
 </template>

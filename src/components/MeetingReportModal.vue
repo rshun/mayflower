@@ -104,10 +104,10 @@ onBeforeUnmount(() => {
         <div>
           <h3>{{ t("report.title") }}</h3>
           <div class="mf-ops-subtitle">
-            汇总范围：{{
+            {{
               reportModal.messageIds?.length
-                ? `所选 ${targetMessageCount} 条消息`
-                : `当前阶段有效对话（${targetMessageCount} 条，自动跳过已排除消息）`
+                ? t("report.scopeSelected", { count: targetMessageCount })
+                : t("report.scopeStage", { count: targetMessageCount })
             }}
           </div>
         </div>
@@ -123,34 +123,34 @@ onBeforeUnmount(() => {
 
       <div class="mf-modal-body">
         <div class="mf-field">
-          <label for="report-writer-bot">选择执笔 AI（仅直连 / API Bot）</label>
+          <label for="report-writer-bot">{{ t("report.botLabel") }}</label>
           <select
             id="report-writer-bot"
             v-model="writerBotId"
             class="mf-input"
             :disabled="availableWriterBots.length === 0 || store.generatingMeetingReport"
           >
-            <option v-if="availableWriterBots.length === 0" value="">暂无可用直连 / API Bot</option>
+            <option v-if="availableWriterBots.length === 0" value="">{{ t("report.noBot") }}</option>
             <option v-for="b in availableWriterBots" :key="b.id" :value="b.id">
               {{ b.avatar || "🤖" }} {{ b.name }} ({{ b.api ? displayBotModeLabel(b.api) : "" }} ·
-              {{ store.botRuntime[b.id]?.status === "online" ? "在线" : "未就绪" }})
+              {{ store.botRuntime[b.id]?.status === "online" ? t("sidebar.botOnline") : t("sidebar.botOffline") }})
             </option>
           </select>
         </div>
 
         <div class="mf-field">
-          <label>输出格式模板</label>
+          <label>{{ t("report.modeLabel") }}</label>
           <div class="mf-ext-toggles">
             <label class="mf-checkbox-line">
               <input v-model="mode" type="radio" value="meeting_report" />
               <span>
-                <strong>📋 会议报告（6 段精简，推荐）</strong> — 议题、TL;DR、各 AI 精华贡献、共识与分歧、风险、行动清单（可导出与沉淀项目背景）
+                <strong>{{ t("report.modeMeeting") }}</strong> — {{ t("report.modeMeetingDesc") }}
               </span>
             </label>
             <label class="mf-checkbox-line">
               <input v-model="mode" type="radio" value="compact" />
               <span>
-                <strong>🗜 极简压缩（4 段技术摘要）</strong> — 目标约束、已确认决策、涉及文件符号、待办问题（极致省 Token）
+                <strong>{{ t("report.modeCompact") }}</strong> — {{ t("report.modeCompactDesc") }}
               </span>
             </label>
           </div>
@@ -160,22 +160,22 @@ onBeforeUnmount(() => {
           <label class="mf-checkbox-line">
             <input v-model="useAsAnchor" type="checkbox" />
             <span>
-              <strong>⚓ 设为新上下文锚点</strong>（勾选后，后续对话仅发送此报告正文与之后的新增轮次；也可在生成后随时一键开关）
+              <strong>{{ t("report.anchorLabel") }}</strong>（{{ t("report.anchorDesc") }}）
             </span>
           </label>
         </div>
 
         <div v-if="useAsAnchor && !reportModal.messageIds?.length" class="mf-field">
-          <label for="report-keep-recent">锚点后额外保留最近原文条数</label>
+          <label for="report-keep-recent">{{ t("report.keepRecent") }}</label>
           <select id="report-keep-recent" v-model.number="keepRecentCount" class="mf-input">
-            <option :value="0">0 条（仅保留报告正文作为全新起点，推荐）</option>
-            <option :value="1">保留最近 1 条原文在锚点之后</option>
-            <option :value="2">保留最近 2 条原文在锚点之后</option>
+            <option :value="0">{{ t("report.keep0") }}</option>
+            <option :value="1">{{ t("report.keep1") }}</option>
+            <option :value="2">{{ t("report.keep2") }}</option>
           </select>
         </div>
 
         <div class="mf-ops-hint-box">
-          若包含其他 AI 的讨论内容且目标模型为外部 / 直连模型，点击生成时会触发「外发二次确认」护栏；生成后可直接编辑、导出 <code>.md</code> 或一键切换锚点状态。
+          {{ t("report.hint") }}
         </div>
       </div>
 
@@ -187,7 +187,7 @@ onBeforeUnmount(() => {
           :disabled="store.generatingMeetingReport"
           @click="store.closeMeetingReportModal()"
         >
-          取消
+          {{ t("common.cancel") }}
         </button>
         <button
           type="button"
@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
           "
           @click="handleGenerate"
         >
-          {{ store.generatingMeetingReport ? "⏳ 正在提炼报告…" : "✨ 立即生成" }}
+          {{ store.generatingMeetingReport ? t("report.generating") : t("report.submit") }}
         </button>
       </div>
     </div>
@@ -212,9 +212,9 @@ onBeforeUnmount(() => {
     <div class="mf-modal mf-modal-wide">
       <div class="mf-modal-header">
         <div>
-          <h3>📌 沉淀到项目背景 · {{ bgModal.projectName }}</h3>
+          <h3>{{ t("report.bgTitle", { name: bgModal.projectName }) }}</h3>
           <div class="mf-ops-subtitle">
-            请审阅或精简内容，确认后将追加到当前项目背景说明末尾（不会覆盖已有背景）
+            {{ t("report.bgSubtitle") }}
           </div>
         </div>
         <button type="button" class="mf-icon-btn" @click="store.closeAppendToProjectBg()">✕</button>
@@ -225,20 +225,20 @@ onBeforeUnmount(() => {
           v-model="bgDraft"
           rows="14"
           class="mf-textarea-field"
-          placeholder="编辑需要沉淀进项目背景的结论…"
+          :placeholder="t('report.bgPlaceholder')"
         />
       </div>
 
       <div class="mf-modal-footer">
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn" @click="store.closeAppendToProjectBg()">取消</button>
+        <button type="button" class="mf-btn" @click="store.closeAppendToProjectBg()">{{ t("common.cancel") }}</button>
         <button
           type="button"
           class="mf-btn primary"
           :disabled="!bgDraft.trim()"
           @click="handleConfirmBgAppend"
         >
-          确认追加到项目背景
+          {{ t("report.bgConfirm") }}
         </button>
       </div>
     </div>

@@ -1,6 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { useI18n, type I18nKey } from "@/i18n";
 import { ICON_CATEGORIES } from "@/utils/icons";
+
+const ICON_CAT_KEY: Record<string, I18nKey> = {
+  dev: "iconCat.dev",
+  ai: "iconCat.ai",
+  topic: "iconCat.topic",
+  ops: "iconCat.ops",
+  mood: "iconCat.mood",
+  hands: "iconCat.hands",
+  business: "iconCat.business",
+  finance: "iconCat.finance",
+  shopping: "iconCat.shopping",
+  animals: "iconCat.animals",
+  nature: "iconCat.nature",
+  food: "iconCat.food",
+  travel: "iconCat.travel",
+  fun: "iconCat.fun",
+};
+const { t } = useI18n();
 
 const props = withDefaults(
   defineProps<{
@@ -53,7 +72,7 @@ function applyCustom(): void {
         :class="{ active: activeCatId === cat.id }"
         @click="activeCatId = cat.id"
       >
-        {{ cat.label }}
+        {{ ICON_CAT_KEY[cat.id] ? t(ICON_CAT_KEY[cat.id]) : cat.label }}
       </button>
     </div>
 
@@ -76,10 +95,10 @@ function applyCustom(): void {
         type="text"
         :maxlength="singleIcon ? undefined : 4"
         class="mf-icon-custom-input"
-        placeholder="或输入任意 Emoji…"
+        :placeholder="t('iconPicker.customPlaceholder')"
         @keydown.enter.prevent="applyCustom"
       />
-      <button type="button" class="mf-mini-btn" @click="applyCustom">应用</button>
+      <button type="button" class="mf-mini-btn" @click="applyCustom">{{ t("common.apply") }}</button>
     </div>
   </div>
 </template>

@@ -251,9 +251,9 @@ async function handleBindProjectDir(proj: ProjectItem): Promise<void> {
 }
 
 function peerPolicyShortLabel(pol: PeerReplyContextPolicy): string {
-  if (pol === "full") return "完整原文";
-  if (pol === "latest_only") return "仅最近一轮";
-  return "智能跟进";
+  if (pol === "full") return t("sidebar.policy.full");
+  if (pol === "latest_only") return t("sidebar.policy.latest");
+  return t("sidebar.policy.compact");
 }
 
 function nextPeerPolicy(cur: PeerReplyContextPolicy): PeerReplyContextPolicy {
@@ -282,16 +282,16 @@ function botStatusLabel(botId: string): string {
   const bot = store.bots.find((b) => b.id === botId);
   const rt = store.botRuntime[botId];
   if (bot?.api) {
-    if (!bot.enabled) return "已停用";
-    if (rt?.status === "error") return rt.lastError || "请检查接入配置";
-    return `@${bot.api.handle} · ${rt?.status === "online" ? bot.api.model : "检查中…"}`;
+    if (!bot.enabled) return t("common.paused");
+    if (rt?.status === "error") return rt.lastError || t("sidebar.botCheckConfig");
+    return `@${bot.api.handle} · ${rt?.status === "online" ? bot.api.model : t("sidebar.botChecking")}`;
   }
-  const managedSuffix = bot?.exePath ? (bot.autoStart ? " · 自启" : " · 托管") : "";
-  if (!rt || rt.status === "offline") return `离线${managedSuffix}`;
-  if (rt.status === "connecting") return "连接中…";
-  if (rt.status === "error") return `异常${managedSuffix}`;
+  const managedSuffix = bot?.exePath ? (bot.autoStart ? t("sidebar.botAutoStartTag") : t("sidebar.botManagedTag")) : "";
+  if (!rt || rt.status === "offline") return `${t("sidebar.botOffline")}${managedSuffix}`;
+  if (rt.status === "connecting") return t("sidebar.botConnecting");
+  if (rt.status === "error") return `${t("sidebar.botError")}${managedSuffix}`;
   const eng = rt.engine || bot?.engine;
-  return eng ? `${eng} · 在线${managedSuffix}` : `在线${managedSuffix}`;
+  return eng ? `${eng} · ${t("sidebar.botOnline")}${managedSuffix}` : `${t("sidebar.botOnline")}${managedSuffix}`;
 }
 
 async function handleScanLocalBots(): Promise<void> {
@@ -346,9 +346,9 @@ function cycleRequirementStatus(req: RequirementItem): void {
 }
 
 function statusBadgeLabel(status: RequirementStatus): string {
-  if (status === "done") return "已完成";
-  if (status === "archived") return "归档";
-  return "进行中";
+  if (status === "done") return t("sidebar.statusDone");
+  if (status === "archived") return t("sidebar.statusArchived");
+  return t("sidebar.statusActive");
 }
 </script>
 
@@ -356,7 +356,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
   <aside class="mf-sidebar">
     <div class="mf-brand">
       <div class="mf-brand-title">
-        <span class="mf-brand-emblem" title="Mayflower 五月花号工作台">
+        <span class="mf-brand-emblem" :title="t('sidebar.brandTitle')">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path
               d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
@@ -388,27 +388,27 @@ function statusBadgeLabel(status: RequirementStatus): string {
           :disabled="store.checkingAppUpdate"
           :title="
             store.checkingAppUpdate
-              ? '正在检查新版本…'
-              : `当前版本 v${store.appVersion}（点击检查更新）`
+              ? t('sidebar.checkingUpdate')
+              : t('sidebar.verTooltip', { ver: store.appVersion })
           "
           @click="store.checkAppUpdate({ silent: false })"
         >
-          {{ store.checkingAppUpdate ? "检查中…" : `V${store.appVersion}` }}
+          {{ store.checkingAppUpdate ? t("sidebar.checkingUpdate") : `V${store.appVersion}` }}
         </button>
         <button
           v-if="store.appUpdateInfo?.update_available"
           type="button"
           class="mf-update-pill"
-          :title="`发现新版本 v${store.appUpdateInfo.latest_version}，点击查看详情并一键自动更新`"
+          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
           @click="store.openAppUpdateModal()"
         >
-          ⬆ 有更新
+          {{ t("sidebar.hasUpdatePill") }}
         </button>
       </div>
       <button
         type="button"
         class="mf-icon-btn"
-        title="手动同步重连所有 Bot"
+        :title="t('sidebar.reconnectAll')"
         @click="store.syncAllConnections()"
       >
         ↻
@@ -422,11 +422,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
           type="button"
           class="mf-section-collapse-toggle"
           :aria-expanded="!store.dmGroupFolded"
-          title="点击折叠或展开所有 Bot 私聊"
+          :title="t('sidebar.foldPrivateTitle')"
           @click="store.toggleDmGroupFolded()"
         >
           <span class="mf-section-chevron">{{ store.dmGroupFolded ? "▸" : "▾" }}</span>
-          <span>Bot 私聊</span>
+          <span>{{ t("sidebar.privateChats") }}</span>
           <span class="mf-section-count">({{ store.bots.length }})</span>
           <span v-if="store.dmGroupFolded && totalPrivateUnread > 0" class="mf-unread-pill">
             {{ totalPrivateUnread }}
@@ -437,12 +437,12 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-mini-btn"
             :disabled="scanningBots"
-            title="扫描本机 AgentBot 实例清单（自动同步端口与 Token）"
+            :title="t('sidebar.scanLocalBotsTitle')"
             @click="handleScanLocalBots"
           >
-            {{ scanningBots ? "扫描中…" : "🔍 扫描本机" }}
+            {{ scanningBots ? t("sidebar.scanning") : `🔍 ${t("sidebar.scanLocalBots")}` }}
           </button>
-          <button type="button" class="mf-mini-btn" @click="emit('open-bot-modal')">+ 添加</button>
+          <button type="button" class="mf-mini-btn" @click="emit('open-bot-modal')">{{ t("sidebar.addBtn") }}</button>
         </div>
       </div>
       <div class="mf-conversations">
@@ -459,7 +459,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           @click="store.selectDM(bot.id)"
         >
           <button class="mf-collapse-btn" type="button" :aria-expanded="!foldedBots[scope]"
-            :aria-label="bot.name + ' 私聊项目'" @click.stop="foldedBots[scope] = !foldedBots[scope]">
+            :aria-label="`${bot.name} ${t('sidebar.privateProjects')}`" @click.stop="foldedBots[scope] = !foldedBots[scope]">
             {{ foldedBots[scope] ? "▸" : "▾" }}
           </button>
           <BotAvatar class="mf-avatar" :bot-id="bot.id">
@@ -486,7 +486,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               "
               type="button"
               class="mf-row-action start"
-              title="一键无窗口启动该本地 Bot"
+              :title="t('sidebar.startBotTitle')"
               @click="store.startManagedBot(bot.id)"
             >
               ▶
@@ -495,7 +495,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               v-if="!bot.api"
               type="button"
               class="mf-row-action"
-              title="实例运维（启停 / 自启动 / 在线更新 / 查看日志）"
+              :title="t('sidebar.opsTitle')"
               @click="emit('open-bot-ops', bot.id)"
             >
               🛠
@@ -503,7 +503,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <button
               type="button"
               class="mf-row-action"
-              title="编辑 Bot 连接与外观"
+              :title="t('sidebar.editBotTitle')"
               @click="emit('open-bot-modal', bot)"
             >
               ⚙
@@ -514,11 +514,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
       <div
         class="mf-section-header"
         :class="{ clickable: !bot }"
-        :title="!bot ? '左击展开/收起群聊项目，右击打开群聊设置菜单' : undefined"
+        :title="!bot ? t('sidebar.groupHeaderTitle') : undefined"
         @click="!bot && store.toggleGroupFolded()"
         @contextmenu.prevent="!bot && openGroupContextMenu($event)"
       >
-        <span v-if="bot" class="mf-group-name">私聊项目</span>
+        <span v-if="bot" class="mf-group-name">{{ t("sidebar.privateProjects") }}</span>
         <span v-else class="mf-group-title">
           <span class="mf-section-chevron">{{ store.groupFolded ? "▸" : "▾" }}</span>
           <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
@@ -531,18 +531,18 @@ function statusBadgeLabel(status: RequirementStatus): string {
             v-if="bot"
             type="button"
             class="mf-mini-btn"
-            title="扫描本机 AI 项目或导入项目包 (.json)"
+            :title="t('sidebar.importMiniTitle')"
             @click.stop="openInScope(scope, 'import', undefined, 'scan')"
           >
-            📥 导入
+            {{ t("sidebar.importMini") }}
           </button>
           <button
             type="button"
             class="mf-mini-btn"
-            title="新建工作项目"
+            :title="t('sidebar.newProjectTitle')"
             @click.stop="openInScope(scope, 'new')"
           >
-            + 项目
+            {{ t("sidebar.newProjMini") }}
           </button>
         </div>
       </div>
@@ -552,31 +552,31 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-mini-btn"
-            title="扫描本机 Claude / Codex / 代码目录并导入项目"
+            :title="t('sidebar.scanProjectsTitle')"
             @click="openInScope(scope, 'import', undefined, 'scan')"
           >
-            🔍 扫描本机项目
+            {{ t("sidebar.scanProjectsBtn") }}
           </button>
           <button
             type="button"
             class="mf-mini-btn"
-            title="从跨平台导出的 .json 项目包创建项目"
+            :title="t('sidebar.importBundleTitle')"
             @click="openInScope(scope, 'import', undefined, 'bundle')"
           >
-            📦 导入项目包
+            {{ t("sidebar.importBundleBtn") }}
           </button>
         </div>
         <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
             :class="{ 'menu-open': openProjectMenuId === proj.id }"
-            title="左击展开/收起话题，右击或点击右侧 ⋯ 打开项目菜单"
+            :title="t('sidebar.projectHeaderTitle')"
             @click="handleProjectHeaderClick(proj.id)"
             @contextmenu.prevent="toggleProjectMenu(proj.id)"
           >
             <span
               class="mf-chevron"
-              title="折叠/展开话题列表"
+              :title="t('sidebar.collapseTopics')"
               @click.stop="toggleProjectCollapse(proj.id)"
             >
               {{ collapsedProjects[proj.id] ? "▸" : "▾" }}
@@ -584,7 +584,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <button
               type="button"
               class="mf-item-icon-btn"
-              title="点击更换项目图标"
+              :title="t('sidebar.changeProjIcon')"
               @click.stop="toggleProjectIconPicker(proj.id)"
             >
               {{ projectIcon(proj.icon) }}
@@ -596,7 +596,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               v-if="!proj.workDir && proj.repoHint"
               type="button"
               class="mf-row-action mf-bind-dir-btn"
-              :title="`绑定本机目录（原仓库：${proj.repoHint}）`"
+              :title="t('sidebar.bindLocalDirTitle', { hint: proj.repoHint })"
               @click.stop="handleBindProjectDir(proj)"
             >
               📍
@@ -604,7 +604,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span
               v-if="store.projectLocks[proj.id]"
               class="mf-lock-dot"
-              :title="`写锁占用中：${store.projectLocks[proj.id].requirement_title}`"
+              :title="t('sidebar.lockHeldTitle', { title: store.projectLocks[proj.id].requirement_title })"
             >
               🔒
             </span>
@@ -612,7 +612,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <button
                 type="button"
                 class="mf-row-action"
-                title="新建话题"
+                :title="t('sidebar.newTopicTitle')"
                 @click="startCreateRequirement(proj.id)"
               >
                 +
@@ -620,7 +620,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <button
                 type="button"
                 class="mf-row-action"
-                title="项目操作菜单（归档 / 导出 JSON / 删除 / 设置）"
+                :title="t('sidebar.projMenuTitle')"
                 @click="toggleProjectMenu(proj.id)"
               >
                 ⋯
@@ -631,7 +631,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <!-- Project icon picker -->
           <IconPickerPopover
             v-if="iconPickerTarget?.kind === 'project' && iconPickerTarget.id === proj.id"
-            title="选择项目图标"
+            :title="t('sidebar.selectProjIcon')"
             :selected="projectIcon(proj.icon)"
             single-icon
             default-category="dev"
@@ -647,7 +647,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="startCreateRequirement(proj.id)"
             >
               <span>➕</span>
-              <span>新建话题</span>
+              <span>{{ t("sidebar.projActionNewTopic") }}</span>
             </button>
             <button
               type="button"
@@ -655,7 +655,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="handleImportTopicToProject(proj)"
             >
               <span>📥</span>
-              <span>导入话题</span>
+              <span>{{ t("sidebar.projActionImportTopic") }}</span>
             </button>
             <button
               type="button"
@@ -663,7 +663,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="handleExportProject(proj)"
             >
               <span>📤</span>
-              <span>导出项目 JSON</span>
+              <span>{{ t("sidebar.projActionExportJson") }}</span>
             </button>
             <button
               v-if="!proj.workDir"
@@ -672,7 +672,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="handleBindProjectDir(proj)"
             >
               <span>📍</span>
-              <span>绑定本机目录</span>
+              <span>{{ t("sidebar.projActionBindDir") }}</span>
             </button>
             <button
               type="button"
@@ -680,7 +680,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="handleArchiveProject(proj)"
             >
               <span>{{ proj.archived ? "↩" : "📦" }}</span>
-              <span>{{ proj.archived ? "取消归档" : "归档项目" }}</span>
+              <span>{{ proj.archived ? t("sidebar.projActionUnarchive") : t("sidebar.projActionArchive") }}</span>
             </button>
             <button
               type="button"
@@ -692,25 +692,25 @@ function statusBadgeLabel(status: RequirementStatus): string {
               "
             >
               <span>⚙️</span>
-              <span>项目设置</span>
+              <span>{{ t("sidebar.projActionSettings") }}</span>
             </button>
 
             <div v-if="confirmingDeleteProjId === proj.id" class="mf-confirm-strip">
-              <span>删除项目及话题记录？（不删本机文件）</span>
+              <span>{{ t("sidebar.projDeleteConfirm") }}</span>
               <div class="mf-confirm-actions">
                 <button
                   type="button"
                   class="mf-mini-btn"
                   @click="confirmingDeleteProjId = null"
                 >
-                  取消
+                  {{ t("common.cancel") }}
                 </button>
                 <button
                   type="button"
                   class="mf-mini-btn danger"
                   @click="confirmDeleteProject(proj.id)"
                 >
-                  确认删除
+                  {{ t("common.confirmDelete") }}
                 </button>
               </div>
             </div>
@@ -722,7 +722,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               @click="confirmingDeleteProjId = proj.id"
             >
               <span>🗑️</span>
-              <span>删除工作项目</span>
+              <span>{{ t("sidebar.projActionDelete") }}</span>
             </button>
           </div>
 
@@ -731,7 +731,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <button
                 type="button"
                 class="mf-item-icon-btn topic"
-                title="选择新话题图标"
+                :title="t('sidebar.selectNewTopicIcon')"
                 @mousedown.prevent
                 @click.stop="
                   iconPickerTarget =
@@ -746,7 +746,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 v-model="newReqTitle"
                 type="text"
                 class="mf-inline-input"
-                placeholder="输入话题标题，回车创建…"
+                :placeholder="t('sidebar.newTopicInputPlaceholder')"
                 autofocus
                 @keydown.enter.prevent="confirmCreateRequirement(proj.id)"
                 @keydown.esc="creatingReqForProject = null"
@@ -756,7 +756,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 class="mf-mini-btn"
                 @mousedown.prevent="confirmCreateRequirement(proj.id)"
               >
-                确定
+                {{ t("common.confirm") }}
               </button>
             </div>
 
@@ -766,7 +766,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 iconPickerTarget?.kind === 'new-topic' &&
                 iconPickerTarget.projectId === proj.id
               "
-              title="选择新话题图标"
+              :title="t('sidebar.selectNewTopicIcon')"
               :selected="newReqIcon"
               default-category="topic"
               @select="
@@ -786,7 +786,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                     store.activeTarget?.kind === 'requirement' &&
                     store.activeTarget.requirementId === req.id,
                 }"
-                title="点击打开话题 · 右键菜单：新上下文 / 预设 / 项目背景 / 共享上下文 / 导出 JSON"
+                :title="t('sidebar.reqRowTitle')"
                 @click="store.selectRequirement(req.id)"
                 @contextmenu.prevent="openTopicContextMenu($event, req, Boolean(bot))"
               >
@@ -804,7 +804,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 </template>
                 <template v-else-if="confirmingDeleteReqId === req.id">
                   <span class="mf-req-title" style="color: var(--danger-text); font-weight: 600">
-                    确认删除「{{ req.title }}」？
+                    {{ t("sidebar.reqDeleteConfirm", { title: req.title }) }}
                   </span>
                   <button
                     type="button"
@@ -812,7 +812,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                     style="padding: 1px 6px; font-size: 11px"
                     @click.stop="confirmingDeleteReqId = null"
                   >
-                    取消
+                    {{ t("common.cancel") }}
                   </button>
                   <button
                     type="button"
@@ -820,21 +820,21 @@ function statusBadgeLabel(status: RequirementStatus): string {
                     style="padding: 1px 6px; font-size: 11px"
                     @click.stop="confirmDeleteRequirement(req.id)"
                   >
-                    删除
+                    {{ t("common.delete") }}
                   </button>
                 </template>
                 <template v-else>
                   <button
                     type="button"
                     class="mf-item-icon-btn topic"
-                    title="点击更换话题图标"
+                    :title="t('sidebar.changeTopicIcon')"
                     @click.stop="toggleTopicIconPicker(req.id)"
                   >
                     {{ req.icon || "💬" }}
                   </button>
                   <span
                     class="mf-req-title"
-                    title="双击重命名话题"
+                    :title="t('sidebar.renameTopicTitle')"
                     @dblclick.stop="startRenameReq(req)"
                   >
                     {{ req.title }}
@@ -843,7 +843,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                     type="button"
                     class="mf-req-status"
                     :class="`req-${req.status}`"
-                    title="点击切换状态（进行中 / 已完成 / 归档）"
+                    :title="t('sidebar.cycleStatusTitle')"
                     @click.stop="cycleRequirementStatus(req)"
                   >
                     {{ statusBadgeLabel(req.status) }}
@@ -854,7 +854,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                   <button
                     type="button"
                     class="mf-row-action mf-req-export-btn"
-                    title="导出该话题 JSON"
+                    :title="t('sidebar.exportTopicJsonTitle')"
                     @click.stop="store.exportTopicToJson(req.id)"
                   >
                     📤
@@ -862,7 +862,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
                   <button
                     type="button"
                     class="mf-row-action mf-req-del-btn"
-                    title="删除该话题"
+                    :title="t('sidebar.deleteTopicTitle')"
                     @click.stop="confirmingDeleteReqId = req.id"
                   >
                     🗑
@@ -873,7 +873,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               <!-- Topic icon picker -->
               <IconPickerPopover
                 v-if="iconPickerTarget?.kind === 'topic' && iconPickerTarget.id === req.id"
-                title="更换话题图标"
+                :title="t('sidebar.changeTopicIcon')"
                 :selected="req.icon || '💬'"
                 default-category="topic"
                 @select="(ic) => selectTopicIcon(req.id, ic)"
@@ -885,7 +885,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
 
         <label v-if="hasArchived" class="mf-archive-toggle">
           <input v-model="showArchivedProjects[scope]" type="checkbox" />
-          <span>显示已归档项目</span>
+          <span>{{ t("sidebar.showArchived") }}</span>
         </label>
       </div>
       </div>
@@ -915,14 +915,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
       <button
         type="button"
         class="mf-settings-trigger-btn"
-        title="设置（主题配色 / 字体大小 / 明暗外观 / 自动更新 / 推送通知）"
+        :title="t('sidebar.settingsTooltip')"
         @click="emit('open-settings')"
       >
         <span>⚙️ {{ t("sidebar.settings") }}</span>
         <span
           v-if="store.appUpdateInfo?.update_available"
           class="mf-update-dot"
-          :title="`发现新版本 v${store.appUpdateInfo.latest_version}`"
+          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
         />
       </button>
       <span class="mf-sidebar-ver">v{{ store.appVersion }}</span>
@@ -949,7 +949,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🧹 新上下文</span>
+            <span>{{ t("sidebar.menu.newCtx") }}</span>
           </button>
           <button
             type="button"
@@ -959,7 +959,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🧠 话题模型</span>
+            <span>{{ t("sidebar.menu.topicModel") }}</span>
           </button>
           <button
             type="button"
@@ -973,9 +973,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🎭 预设</span>
+            <span>{{ t("sidebar.menu.preset") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.chatSystemPrompts[contextMenu.req.chatId]?.trim() ? "已设" : "默认" }}
+              {{ store.chatSystemPrompts[contextMenu.req.chatId]?.trim() ? t("sidebar.menu.presetSet") : t("common.default") }}
             </span>
           </button>
           <button
@@ -986,9 +986,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📎 项目背景</span>
+            <span>{{ t("sidebar.menu.topicBg") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.isChatProjectBackgroundEnabled(contextMenu.req.chatId) ? "开" : "关" }}
+              {{ store.isChatProjectBackgroundEnabled(contextMenu.req.chatId) ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
@@ -1000,16 +1000,16 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🔗 共享群上下文</span>
+            <span>{{ t("sidebar.menu.topicShare") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.isGroupContextShared(contextMenu.req.chatId) ? "开" : "关" }}
+              {{ store.isGroupContextShared(contextMenu.req.chatId) ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
             v-if="!contextMenu.isPrivate && store.isGroupContextShared(contextMenu.req.chatId)"
             type="button"
             class="mf-context-menu-item"
-            title="点击循环切换：智能跟进 / 完整原文 / 仅最近一轮"
+            :title="t('sidebar.menu.topicPeerPolicyTitle')"
             @click="
               void store.setPeerReplyPolicy(
                 contextMenu.req.chatId,
@@ -1018,7 +1018,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🧭 他方历史策略</span>
+            <span>{{ t("sidebar.menu.topicPeerPolicy") }}</span>
             <span class="mf-context-menu-state">
               {{ peerPolicyShortLabel(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)) }}
             </span>
@@ -1049,7 +1049,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📤 导出话题 JSON</span>
+            <span>{{ t("sidebar.menu.topicExportJson") }}</span>
           </button>
           <button
             type="button"
@@ -1059,7 +1059,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📥 导入话题到此项目</span>
+            <span>{{ t("sidebar.menu.topicImportJson") }}</span>
           </button>
           <button
             type="button"
@@ -1069,7 +1069,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📦 导出所属项目 JSON</span>
+            <span>{{ t("sidebar.menu.topicExportProjJson") }}</span>
           </button>
           <button
             v-if="!contextMenu.isPrivate"
@@ -1080,7 +1080,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>👥 群内 Bot</span>
+            <span>{{ t("sidebar.menu.groupManageBots") }}</span>
             <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
           </button>
         </template>
@@ -1095,9 +1095,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🎭 预设</span>
+            <span>{{ t("sidebar.menu.preset") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.chatSystemPrompts[store.group.id]?.trim() ? "已设" : "默认" }}
+              {{ store.chatSystemPrompts[store.group.id]?.trim() ? t("sidebar.menu.presetSet") : t("common.default") }}
             </span>
           </button>
           <button
@@ -1108,9 +1108,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📎 项目背景</span>
+            <span>{{ t("sidebar.menu.topicBg") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.includeProjectBgByChat[store.group.id] ? "开" : "关" }}
+              {{ store.includeProjectBgByChat[store.group.id] ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
@@ -1121,15 +1121,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🔗 共享群上下文</span>
+            <span>{{ t("sidebar.menu.groupShare") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.shareGroupContextByChat[store.group.id] !== false ? "开" : "关" }}
+              {{ store.shareGroupContextByChat[store.group.id] !== false ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
             type="button"
             class="mf-context-menu-item"
-            title="点击循环切换默认他方历史策略：智能跟进 / 完整原文 / 仅最近一轮"
+            :title="t('sidebar.menu.groupPeerPolicyTitle')"
             @click="
               void store.setPeerReplyPolicy(
                 'global',
@@ -1138,7 +1138,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🧭 他方历史策略</span>
+            <span>{{ t("sidebar.menu.groupPeerPolicy") }}</span>
             <span class="mf-context-menu-state">
               {{ peerPolicyShortLabel(store.peerReplyContextPolicy) }}
             </span>
@@ -1152,7 +1152,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📦 导入项目包 (.json)</span>
+            <span>{{ t("sidebar.menu.groupImportBundle") }}</span>
           </button>
           <button
             type="button"
@@ -1162,7 +1162,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>🔍 扫描本机 AI 项目</span>
+            <span>{{ t("sidebar.menu.groupScanProjects") }}</span>
           </button>
           <button
             type="button"
@@ -1172,7 +1172,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📤 导出项目 JSON</span>
+            <span>{{ t("sidebar.menu.groupExport") }}</span>
           </button>
           <button
             type="button"
@@ -1182,7 +1182,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>👥 群内 Bot</span>
+            <span>{{ t("sidebar.menu.groupManageBots") }}</span>
             <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
           </button>
         </template>

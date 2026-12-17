@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { useI18n } from "@/i18n";
 import { SYSTEM_PROMPT_PRESETS } from "@/services/apiChat";
 import { useWorkbenchStore } from "@/stores/workbench";
 
@@ -11,6 +12,7 @@ const props = defineProps<{ open: boolean; target: PresetModalTarget | null }>()
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const draft = ref("");
 
 const currentPrompt = computed(() => {
@@ -55,18 +57,22 @@ async function applyPrompt(prompt: string): Promise<void> {
     <div class="mf-modal">
       <div class="mf-modal-header">
         <h3>
-          🎭 {{ target.scope === "group" ? `群组预设 · ${target.title}` : `话题预设 · ${target.title}` }}
+          {{
+            target.scope === "group"
+              ? t("presetModal.groupTitle", { title: target.title })
+              : t("presetModal.topicTitle", { title: target.title })
+          }}
         </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
       <div class="mf-modal-body">
         <div v-if="target.scope === 'group'" class="mf-ops-hint-box">
-          保存后将作为默认群组的共享 System Prompt，并同步应用到群组下所有已有及新建话题。
+          {{ t("presetModal.groupHint") }}
         </div>
 
         <div class="mf-field">
-          <label>快捷角色预设</label>
+          <label>{{ t("presetModal.quickLabel") }}</label>
           <div class="mf-preset-grid">
             <button
               v-for="preset in SYSTEM_PROMPT_PRESETS"
@@ -82,22 +88,22 @@ async function applyPrompt(prompt: string): Promise<void> {
         </div>
 
         <div class="mf-field">
-          <label for="preset-custom-input">自定义 System Prompt（留空表示不使用）</label>
+          <label for="preset-custom-input">{{ t("presetModal.customLabel") }}</label>
           <textarea
             id="preset-custom-input"
             v-model="draft"
             rows="5"
             class="mf-textarea-field"
-            placeholder="输入系统提示词，例如角色定位、输出格式要求、语言风格…"
+            :placeholder="t('presetModal.customPlaceholder')"
           />
         </div>
       </div>
 
       <div class="mf-modal-footer">
-        <button type="button" class="mf-btn" @click="applyPrompt('')">清空</button>
+        <button type="button" class="mf-btn" @click="applyPrompt('')">{{ t("common.clearAll") }}</button>
         <div class="mf-spacer" />
-        <button type="button" class="mf-btn" @click="emit('close')">取消</button>
-        <button type="button" class="mf-btn primary" @click="applyPrompt(draft)">保存生效</button>
+        <button type="button" class="mf-btn" @click="emit('close')">{{ t("common.cancel") }}</button>
+        <button type="button" class="mf-btn primary" @click="applyPrompt(draft)">{{ t("common.saveEffective") }}</button>
       </div>
     </div>
   </div>

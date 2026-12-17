@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ChatMessage } from "@/types/workbench";
 
@@ -30,6 +31,7 @@ type AppContextMenuState = TextInputContext | GeneralContext;
 const TEXT_INPUT_TYPES = new Set(["", "text", "search", "url", "email", "tel", "password"]);
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
 const menu = ref<AppContextMenuState | null>(null);
 const menuRef = ref<HTMLElement | null>(null);
 
@@ -242,7 +244,7 @@ onBeforeUnmount(() => {
           :disabled="!menu.allowCopyCut"
           @click="handleInputCut"
         >
-          <span>✂️ 剪切</span>
+          <span>{{ t("ctxMenu.cut") }}</span>
         </button>
         <button
           type="button"
@@ -250,14 +252,14 @@ onBeforeUnmount(() => {
           :disabled="!menu.allowCopyCut"
           @click="handleInputCopy"
         >
-          <span>📋 复制</span>
+          <span>{{ t("ctxMenu.copy") }}</span>
         </button>
         <button
           type="button"
           class="mf-context-menu-item"
           @click="handleInputPaste"
         >
-          <span>📥 粘贴</span>
+          <span>{{ t("ctxMenu.paste") }}</span>
         </button>
         <div class="mf-context-menu-sep" />
         <button
@@ -266,7 +268,7 @@ onBeforeUnmount(() => {
           :disabled="!menu.hasValue"
           @click="handleInputSelectAll"
         >
-          <span>☑ 全选</span>
+          <span>{{ t("ctxMenu.selectAll") }}</span>
         </button>
       </template>
 
@@ -277,7 +279,7 @@ onBeforeUnmount(() => {
           class="mf-context-menu-item"
           @click="handleCopySelection"
         >
-          <span>📋 复制选中文本</span>
+          <span>{{ t("ctxMenu.copy") }}</span>
         </button>
         <template v-if="menu.msg">
           <button
@@ -285,14 +287,14 @@ onBeforeUnmount(() => {
             class="mf-context-menu-item"
             @click="handleCopyMessage"
           >
-            <span>📄 复制整条消息</span>
+            <span>{{ t("ctxMenu.copyMsg") }}</span>
           </button>
           <button
             type="button"
             class="mf-context-menu-item"
             @click="handleReplyMessage"
           >
-            <span>↩ 引用回复</span>
+            <span>{{ t("ctxMenu.quoteReply") }}</span>
           </button>
         </template>
       </template>

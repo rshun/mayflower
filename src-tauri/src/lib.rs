@@ -84,6 +84,17 @@ fn set_webview_zoom(window: tauri::WebviewWindow, scale: f64) -> Result<f64, Str
 }
 
 #[tauri::command]
+fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    window
+        .set_title(trimmed)
+        .map_err(|e| format!("设置窗口标题失败: {e}"))
+}
+
+#[tauri::command]
 fn load_workbench_state(state: State<AppState>) -> Result<Option<String>, String> {
     state.store.get_kv("workbench_v1")
 }
@@ -496,6 +507,7 @@ pub fn run() {
             download_and_install_app_update,
             get_window_zoom_metrics,
             set_webview_zoom,
+            set_window_title,
             project_files::list_project_files,
             project_files::read_project_file,
             project_files::get_git_context,
