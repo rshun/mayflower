@@ -1177,7 +1177,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tab 4: Usage Ledger Analytics (FR-OBS-01) -->
-      <div v-else class="mf-modal-body mf-settings-body">
+      <div v-else-if="activeTab === 'usage'" class="mf-modal-body mf-settings-body">
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
