@@ -218,6 +218,12 @@ async function selectTopicIcon(reqId: string, icon: string): Promise<void> {
   iconPickerTarget.value = null;
 }
 
+async function openTopicMeetingReport(reqId: string, chatId: string): Promise<void> {
+  closeContextMenu();
+  await store.selectRequirement(reqId);
+  store.openMeetingReportModal({ chatId });
+}
+
 async function handleArchiveProject(proj: ProjectItem): Promise<void> {
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
@@ -1000,10 +1006,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-context-menu-item"
-            @click="
-              void store.selectRequirement(contextMenu.req.id).then(() => store.openMeetingReportModal({ chatId: contextMenu.req.chatId }));
-              closeContextMenu();
-            "
+            @click="void openTopicMeetingReport(contextMenu.req.id, contextMenu.req.chatId)"
           >
             <span>📋 会议报告 / 压缩</span>
           </button>
