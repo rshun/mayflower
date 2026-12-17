@@ -1,0 +1,413 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildContextPlan,
+  buildMeetingReportPrompt,
+  compactPeerReplyText,
+  estimateTextTokens,
+  findActiveContextAnchor,
+} from "../src/services/contextPipeline.ts";
+
+const CHAT = "grp:g1:proj:p1:req:r1";
+
+test("estimateTextTokens and compactPeerReplyText behave deterministically", () => {
+  const cjk = "中文测试内容共十二个字";
+  assert.equal(estimateTextTokens(cjk), Math.ceil(cjk.length / 1.5));
+  assert.equal(estimateTextTokens("abcd".repeat(10)), 10);
+
+  const manyLines = Array.from({ length: 20 }, (_, i) => `const x${i} = ${i};`).join("\n");
+  const sample = `结论如下：\n\`\`\`ts\n${manyLines}\n\`\`\`\n请确认。`;
+  const folded = compactPeerReplyText(sample);
+  assert.equal(folded.compacted, true);
+  assert.ok(folded.text.includes("[代码块已折叠 · ts · 共 20 行]"));
+  assert.ok(folded.text.includes("结论如下："));
+  assert.ok(!folded.text.includes("const x19 = 19;"));
+
+  const longProse = "A".repeat(2_000);
+  const clipped = compactPeerReplyText(longProse);
+  assert.equal(clipped.compacted, true);
+  assert.ok(clipped.text.includes("已省略中间 400 字符"));
+});
+
+test("FR-CTX-01 excludeFromContext removes noise from turns while preserving explicit replyTo lookup", () => {
+  const history = [
+    {
+      id: "u1",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "先跑测试",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:00:00Z",
+    },
+    {
+      id: "b_noise",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "STACK_TRACE_NOISE_99999",
+      excludeFromContext: true,
+      createdAt: "2026-12-17T01:01:00Z",
+    },
+    {
+      id: "u2",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "忽略上面报错，继续下一步",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:02:00Z",
+    },
+  ];
+
+  const plan = buildContextPlan(history, "bot_a", CHAT, { shareGroupContext: true });
+  assert.equal(plan.breakdown.excludedCount, 1);
+  assert.equal(plan.turns.some((t) => t.content.includes("STACK_TRACE_NOISE_99999")), false);
+
+  // Explicit replyTo referencing the excluded message still brings it back for that question
+  const withQuote = buildContextPlan(
+    [
+      ...history.slice(0, 2),
+      {
+        id: "u3",
+        chatId: CHAT,
+        senderType: "user",
+        senderName: "我",
+        text: "只解释这一条异常",
+        replyTo: { messageId: "b_noise", senderName: "BotA", excerpt: "STACK_TRACE..." },
+        apiRecipients: ["bot_a"],
+        createdAt: "2026-12-17T01:03:00Z",
+      },
+    ],
+    "bot_a",
+    CHAT,
+    { shareGroupContext: true },
+  );
+  assert.equal(withQuote.turns.some((t) => t.content.includes("STACK_TRACE_NOISE_99999")), true);
+  assert.equal(withQuote.turns.some((t) => t.content.includes("先跑测试")), true);
+});
+
+test("FR-CTX-02 4A strategy keeps unread peer replies full, compacts earlier peers, and guides new bots", () => {
+  const bigCode = Array.from({ length: 18 }, (_, i) => `line_${i}()`).join("\n");
+  const history = [
+    {
+      id: "u1",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "第一轮讨论",
+      apiRecipients: ["bot_a", "bot_b"],
+      createdAt: "2026-12-17T01:00:00Z",
+    },
+    {
+      id: "b_early_peer",
+      chatId: CHAT,
+      botId: "bot_b",
+      senderType: "bot",
+      senderName: "BotB",
+      text: `早期大段代码：\n\`\`\`js\n${bigCode}\n\`\`\``,
+      createdAt: "2026-12-17T01:01:00Z",
+    },
+    {
+      id: "a_last",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "我当时记录的结论",
+      createdAt: "2026-12-17T01:02:00Z",
+    },
+    {
+      id: "u2",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "第二轮单独问 B",
+      apiRecipients: ["bot_b"],
+      createdAt: "2026-12-17T01:03:00Z",
+    },
+    {
+      id: "b_unread_peer",
+      chatId: CHAT,
+      botId: "bot_b",
+      senderType: "bot",
+      senderName: "BotB",
+      text: `未读大段代码：\n\`\`\`js\n${bigCode}\n\`\`\``,
+      createdAt: "2026-12-17T01:04:00Z",
+    },
+    {
+      id: "u3",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "@bota 综合评审一下",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:05:00Z",
+    },
+  ];
+
+  const compactPlan = buildContextPlan(history, "bot_a", CHAT, {
+    shareGroupContext: true,
+    peerPolicy: "compact",
+  });
+  const combined = compactPlan.turns.map((t) => t.content).join("\n");
+  assert.ok(combined.includes("[代码块已折叠 · js · 共 18 行]"));
+  assert.ok(combined.includes("line_17()")); // unread peer reply stays full!
+  assert.equal(compactPlan.breakdown.compactedPeerCount, 1);
+
+  // New-joiner Bot C without anchor: latest 1 round full + earlier compacted + suggestReportForNewBot
+  const newBotPlan = buildContextPlan(history, "bot_c", CHAT, {
+    shareGroupContext: true,
+    peerPolicy: "compact",
+  });
+  assert.equal(newBotPlan.breakdown.suggestReportForNewBot, true);
+
+  // full vs latest_only
+  const fullPlan = buildContextPlan(history, "bot_a", CHAT, {
+    shareGroupContext: true,
+    peerPolicy: "full",
+  });
+  assert.equal(fullPlan.breakdown.compactedPeerCount, 0);
+
+  const latestOnlyPlan = buildContextPlan(history, "bot_a", CHAT, {
+    shareGroupContext: true,
+    peerPolicy: "latest_only",
+  });
+  const latestOnlyText = latestOnlyPlan.turns.map((t) => t.content).join("\n");
+  assert.equal(latestOnlyText.includes("早期大段代码"), false);
+  assert.ok(latestOnlyText.includes("未读大段代码"));
+});
+
+test("FR-CTX-03 anchor cards control truncation and buildMeetingReportPrompt handles 6-section & rolling mode", () => {
+  const history = [
+    {
+      id: "u1",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "OLD_HISTORY_BEFORE_REPORT",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:00:00Z",
+    },
+    {
+      id: "div_doc",
+      chatId: CHAT,
+      kind: "context_divider",
+      senderType: "system",
+      senderName: "系统",
+      text: "会议报告（非锚点）",
+      summary: "NON_ANCHOR_REPORT",
+      useAsContextAnchor: false,
+      createdAt: "2026-12-17T01:01:00Z",
+    },
+    {
+      id: "u2",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "RECENT_AFTER_DOC",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-17T01:02:00Z",
+    },
+  ];
+
+  // Non-anchor card does NOT break continuity
+  const nonAnchor = buildContextPlan(history, "bot_a", CHAT, { shareGroupContext: true });
+  assert.equal(nonAnchor.breakdown.hasActiveAnchor, false);
+  assert.ok(nonAnchor.turns.some((t) => t.content.includes("OLD_HISTORY_BEFORE_REPORT")));
+
+  // Enabling anchor truncates earlier turns and injects protected summary
+  history[1].useAsContextAnchor = true;
+  const anchored = buildContextPlan(history, "bot_a", CHAT, { shareGroupContext: true });
+  assert.equal(anchored.breakdown.hasActiveAnchor, true);
+  assert.equal(anchored.turns.some((t) => t.content.includes("OLD_HISTORY_BEFORE_REPORT")), false);
+  assert.ok(anchored.turns.some((t) => t.content.includes("[前置会议报告 / 阶段摘要]")));
+  assert.ok(anchored.turns.some((t) => t.content.includes("NON_ANCHOR_REPORT")));
+  assert.ok(anchored.turns.some((t) => t.content.includes("RECENT_AFTER_DOC")));
+
+  const anchor = findActiveContextAnchor(history);
+  assert.equal(anchor.anchorIndex, 1);
+
+  const reportPrompt = buildMeetingReportPrompt({
+    mode: "meeting_report",
+    topicTitle: "架构对齐",
+    previousAnchorSummary: "上一轮结论：采用 WAL",
+    messages: history,
+  });
+  assert.ok(reportPrompt.includes("1. 议题与范围"));
+  assert.ok(reportPrompt.includes("6. 行动清单"));
+  assert.ok(reportPrompt.includes("上一轮结论：采用 WAL"));
+});
+
+test("FR-CTX-04 supports >21 turns under standard budget and detects 512KB hard overflow", () => {
+  const longHistory = [];
+  for (let i = 0; i < 36; i += 1) {
+    longHistory.push({
+      id: `m_${i}`,
+      chatId: CHAT,
+      senderType: i % 2 === 0 ? "user" : "bot",
+      botId: i % 2 === 1 ? "bot_a" : undefined,
+      senderName: i % 2 === 0 ? "我" : "BotA",
+      apiRecipients: i % 2 === 0 ? ["bot_a"] : undefined,
+      text: `第 ${i} 轮简短讨论内容`,
+      createdAt: `2026-12-17T01:${String(i).padStart(2, "0")}:00Z`,
+    });
+  }
+  longHistory.push({
+    id: "m_last",
+    chatId: CHAT,
+    senderType: "user",
+    senderName: "我",
+    apiRecipients: ["bot_a"],
+    text: "最终总结提问",
+    createdAt: "2026-12-17T02:00:00Z",
+  });
+
+  const stdPlan = buildContextPlan(longHistory, "bot_a", CHAT, {
+    shareGroupContext: false,
+    budgetPreset: "standard",
+  });
+  assert.equal(stdPlan.breakdown.trimmedCount, 0);
+  assert.equal(stdPlan.breakdown.historyMessageCount, 36);
+
+  const compactTrim = buildContextPlan(longHistory, "bot_a", CHAT, {
+    shareGroupContext: false,
+    budgetPreset: "compact",
+    draftMessage: { text: "A".repeat(520 * 1024), apiRecipients: ["bot_a"] },
+  });
+  assert.equal(compactTrim.breakdown.overHardLimit, true);
+});
+
+test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window trigger summary, and quoteOnly", () => {
+  const bigCode = Array.from({ length: 16 }, (_, i) => `step_${i}()`).join("\n");
+  const history = [
+    {
+      id: "u_old",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "最初的问题：数据库选型原因",
+      apiRecipients: ["bot_b"],
+      createdAt: "2026-12-17T01:00:00Z",
+    },
+    {
+      id: "b_old",
+      chatId: CHAT,
+      botId: "bot_b",
+      senderType: "bot",
+      senderName: "BotB",
+      text: `SPANISH_FULL_CONTENT_888\n\`\`\`sql\n${bigCode}\n\`\`\``,
+      createdAt: "2026-12-17T01:01:00Z",
+    },
+    {
+      id: "div_1",
+      chatId: CHAT,
+      kind: "context_divider",
+      senderType: "system",
+      senderName: "系统",
+      text: "新上下文",
+      createdAt: "2026-12-17T01:02:00Z",
+    },
+    {
+      id: "u_in_win",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "本轮先看看",
+      apiRecipients: ["bot_b"],
+      createdAt: "2026-12-17T01:03:00Z",
+    },
+    {
+      id: "b_in_win",
+      chatId: CHAT,
+      botId: "bot_b",
+      senderType: "bot",
+      senderName: "BotB",
+      text: "WINDOW_BODY_UNIQUE_777",
+      createdAt: "2026-12-17T01:04:00Z",
+    },
+  ];
+
+  // 1) Quoting an in-window full message uses lightweight anchor ONLY (no duplicate body)
+  const inWinPlan = buildContextPlan(
+    [
+      ...history,
+      {
+        id: "u_ask",
+        chatId: CHAT,
+        senderType: "user",
+        senderName: "我",
+        text: "针对上面继续问",
+        replyTo: { messageId: "b_in_win", senderName: "BotB", excerpt: "WINDOW_BODY_UNIQUE_777" },
+        apiRecipients: ["bot_a"],
+        createdAt: "2026-12-17T01:05:00Z",
+      },
+    ],
+    "bot_a",
+    CHAT,
+    { shareGroupContext: true },
+  );
+  const allTextInWin = inWinPlan.turns.map((t) => t.content).join("\n");
+  assert.equal(allTextInWin.split("WINDOW_BODY_UNIQUE_777").length - 1, 2); // once in history, once in 80-char anchor snippet; not full duplicate
+  assert.ok(allTextInWin.includes("[针对上方 BotB 的回复"));
+
+  // 2) Quoting a pre-divider Bot reply brings full body + triggering user question summary
+  const crossWinPlan = buildContextPlan(
+    [
+      ...history,
+      {
+        id: "u_ask_cross",
+        chatId: CHAT,
+        senderType: "user",
+        senderName: "我",
+        text: "展开这条早期观点",
+        replyTo: { messageId: "b_old", senderName: "BotB", excerpt: "SPANISH..." },
+        apiRecipients: ["bot_a"],
+        createdAt: "2026-12-17T01:05:00Z",
+      },
+    ],
+    "bot_a",
+    CHAT,
+    { shareGroupContext: true },
+  );
+  const crossText = crossWinPlan.turns.map((t) => t.content).join("\n");
+  assert.ok(crossText.includes("SPANISH_FULL_CONTENT_888"));
+  assert.ok(crossText.includes("触发该回复的原用户提问：最初的问题：数据库选型原因"));
+
+  // 3) quoteOnly skips group history completely
+  const quoteOnlyPlan = buildContextPlan(
+    [
+      ...history,
+      {
+        id: "u_only",
+        chatId: CHAT,
+        senderType: "user",
+        senderName: "我",
+        text: "仅问这个",
+        replyTo: {
+          messageId: "b_in_win",
+          senderName: "BotB",
+          excerpt: "WINDOW_BODY_UNIQUE_777",
+          quoteOnly: true,
+        },
+        apiRecipients: ["bot_a"],
+        createdAt: "2026-12-17T01:06:00Z",
+      },
+    ],
+    "bot_a",
+    CHAT,
+    {
+      shareGroupContext: true,
+      systemPrompt: "SYS_PROMPT",
+      projectBackground: "PROJ_BG",
+    },
+  );
+  assert.equal(quoteOnlyPlan.breakdown.quoteOnlyActive, true);
+  assert.equal(quoteOnlyPlan.turns.length, 2);
+  assert.ok(quoteOnlyPlan.turns[0].content.includes("SYS_PROMPT"));
+  assert.ok(quoteOnlyPlan.turns[0].content.includes("PROJ_BG"));
+  assert.equal(quoteOnlyPlan.turns[1].content.includes("SPANISH_FULL_CONTENT_888"), false);
+  assert.ok(quoteOnlyPlan.turns[1].content.includes("触发该回复的原用户提问：本轮先看看"));
+  assert.ok(quoteOnlyPlan.turns[1].content.includes("WINDOW_BODY_UNIQUE_777"));
+});

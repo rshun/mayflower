@@ -6,6 +6,26 @@ const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCANNED_ENTRIES: usize = 4000;
 const MAX_TEXT_BYTES: u64 = 128 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_GIT_CONTEXT_CHARS: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitContextFileItem {
+    pub rel_path: String,
+    pub content: String,
+    pub char_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitContextSnapshot {
+    pub kind: String,
+    pub branch: String,
+    pub files: Vec<GitContextFileItem>,
+    pub raw_summary: String,
+    pub total_chars: usize,
+    pub filtered_sensitive_count: usize,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -437,6 +457,243 @@ pub fn read_project_file(work_dir: String, rel_path: String) -> Result<ProjectFi
     })
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
+    } else {
+        t.to_owned()
+    }
+}
+
+fn parse_diff_git_header_path(header_line: &str) -> Option<String> {
+    let rest = header_line.strip_prefix("diff --git ")?;
+    if let Some(idx) = rest.rfind(" b/") {
+        return Some(unquote_git_path(&rest[idx + 3..]));
+    }
+    rest.split_whitespace()
+        .last()
+        .map(|s| s.trim_start_matches("b/"))
+        .map(unquote_git_path)
+}
+
+fn truncate_git_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{truncated}\n…（内容过长已截断）")
+}
+
+pub(crate) fn parse_git_diff_sections(raw_diff: &str) -> (Vec<GitContextFileItem>, usize) {
+    let normalized = raw_diff.replace("\r\n", "\n");
+    let mut sections: Vec<(String, String)> = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_buf = String::new();
+
+    for line in normalized.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(path) = current_path.take() {
+                sections.push((path, std::mem::take(&mut current_buf)));
+            }
+            current_path = parse_diff_git_header_path(line);
+        }
+        if current_path.is_some() {
+            current_buf.push_str(line);
+            current_buf.push('\n');
+        }
+    }
+    if let Some(path) = current_path {
+        sections.push((path, current_buf));
+    }
+
+    let mut files = Vec::new();
+    let mut filtered_sensitive = 0usize;
+    let mut budget = MAX_GIT_CONTEXT_CHARS;
+
+    for (rel, body) in sections {
+        let clean_rel = rel.trim().replace('\\', "/");
+        if clean_rel.is_empty() || is_sensitive_rel_path(Path::new(&clean_rel)) {
+            filtered_sensitive += 1;
+            continue;
+        }
+        if budget == 0 {
+            break;
+        }
+        let clipped = truncate_git_text(body.trim_end(), budget);
+        let chars = clipped.chars().count();
+        budget = budget.saturating_sub(chars);
+        files.push(GitContextFileItem {
+            rel_path: clean_rel,
+            content: clipped,
+            char_count: chars,
+        });
+    }
+
+    (files, filtered_sensitive)
+}
+
+pub(crate) fn parse_git_status_lines(raw_status: &str) -> (Vec<GitContextFileItem>, usize) {
+    let normalized = raw_status.replace("\r\n", "\n");
+    let mut files = Vec::new();
+    let mut filtered_sensitive = 0usize;
+
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let path_part = if line.len() > 3 { &line[3..] } else { line.trim() };
+        let rel_raw = path_part
+            .split(" -> ")
+            .last()
+            .unwrap_or(path_part)
+            .trim();
+        let clean_rel = unquote_git_path(rel_raw).replace('\\', "/");
+        if clean_rel.is_empty() || is_sensitive_rel_path(Path::new(&clean_rel)) {
+            filtered_sensitive += 1;
+            continue;
+        }
+        let line_clean = line.trim_end().to_owned();
+        let char_count = line_clean.chars().count();
+        files.push(GitContextFileItem {
+            rel_path: clean_rel,
+            content: line_clean,
+            char_count,
+        });
+    }
+
+    (files, filtered_sensitive)
+}
+
+fn run_readonly_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("git");
+        c.creation_flags(0x08000000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new("git");
+
+    let output = cmd
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("无法执行 git 命令（请确认已安装 Git）: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            "当前目录不是有效 Git 仓库或无法读取 Git 状态".to_owned()
+        } else {
+            format!("Git 只读命令执行失败: {stderr}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[tauri::command]
+pub fn get_git_context(
+    work_dir: String,
+    kind: String,
+    log_limit: Option<usize>,
+) -> Result<GitContextSnapshot, String> {
+    let trimmed_dir = work_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Err("项目未绑定工作目录，无法读取 Git 上下文".into());
+    }
+    let root = PathBuf::from(trimmed_dir)
+        .canonicalize()
+        .map_err(|e| format!("项目工作目录无效: {e}"))?;
+    if !root.is_dir() {
+        return Err("项目工作目录不是有效文件夹".into());
+    }
+
+    let kind_clean = kind.trim();
+    if !matches!(kind_clean, "status" | "diff" | "diff_staged" | "log") {
+        return Err("不支持的 Git 只读上下文类型".into());
+    }
+
+    let branch = run_readonly_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "HEAD".to_owned());
+
+    match kind_clean {
+        "status" => {
+            let raw = run_readonly_git(&root, &["status", "--short", "--untracked-files=all"])?;
+            let (files, filtered_sensitive_count) = parse_git_status_lines(&raw);
+            let raw_summary = truncate_git_text(
+                &files
+                    .iter()
+                    .map(|f| f.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                MAX_GIT_CONTEXT_CHARS,
+            );
+            let total_chars = raw_summary.chars().count();
+            Ok(GitContextSnapshot {
+                kind: kind_clean.to_owned(),
+                branch,
+                files,
+                raw_summary,
+                total_chars,
+                filtered_sensitive_count,
+            })
+        }
+        "diff" | "diff_staged" => {
+            let args: &[&str] = if kind_clean == "diff_staged" {
+                &["diff", "--cached", "--no-color"]
+            } else {
+                &["diff", "--no-color"]
+            };
+            let raw = run_readonly_git(&root, args)?;
+            let (files, filtered_sensitive_count) = parse_git_diff_sections(&raw);
+            let raw_summary = files
+                .iter()
+                .map(|f| format!("- {} ({} chars)", f.rel_path, f.char_count))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let total_chars = files.iter().map(|f| f.char_count).sum();
+            Ok(GitContextSnapshot {
+                kind: kind_clean.to_owned(),
+                branch,
+                files,
+                raw_summary,
+                total_chars,
+                filtered_sensitive_count,
+            })
+        }
+        "log" => {
+            let cap = log_limit.unwrap_or(10).clamp(1, 30);
+            let n_arg = format!("-n{cap}");
+            let raw = run_readonly_git(&root, &["log", &n_arg, "--stat", "--no-color"])?;
+            let clipped = truncate_git_text(raw.trim(), MAX_GIT_CONTEXT_CHARS);
+            let char_count = clipped.chars().count();
+            let files = if clipped.is_empty() {
+                Vec::new()
+            } else {
+                vec![GitContextFileItem {
+                    rel_path: format!("git-log (最近 {cap} 条提交)"),
+                    content: clipped.clone(),
+                    char_count,
+                }]
+            };
+            Ok(GitContextSnapshot {
+                kind: kind_clean.to_owned(),
+                branch,
+                files,
+                raw_summary: clipped,
+                total_chars: char_count,
+                filtered_sensitive_count: 0,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +782,27 @@ mod tests {
         );
         assert!(read_project_file(root.to_string_lossy().into_owned(), "huge.txt".into()).is_err());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_context_parsers_filter_sensitive_files_and_whitelist_kinds() {
+        let diff = "diff --git a/src/app.ts b/src/app.ts\n+const x = 1;\ndiff --git a/.env b/.env\n+API_KEY=secret\ndiff --git a/keys/id_rsa b/keys/id_rsa\n+PRIVATE\ndiff --git a/credentials.json b/credentials.json\n+{}\n";
+        let (diff_files, filtered) = parse_git_diff_sections(diff);
+        assert_eq!(filtered, 3);
+        assert_eq!(diff_files.len(), 1);
+        assert_eq!(diff_files[0].rel_path, "src/app.ts");
+        assert!(diff_files[0].content.contains("+const x = 1;"));
+
+        let status = " M src/main.rs\n?? .env.local\n?? secrets.json\nA  README.md\n";
+        let (status_files, s_filtered) = parse_git_status_lines(status);
+        assert_eq!(s_filtered, 2);
+        assert_eq!(status_files.len(), 2);
+        assert_eq!(status_files[0].rel_path, "src/main.rs");
+        assert_eq!(status_files[1].rel_path, "README.md");
+
+        let root = make_temp_project("git_bad_kind");
+        assert!(get_git_context(root.to_string_lossy().into_owned(), "push".into(), None).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

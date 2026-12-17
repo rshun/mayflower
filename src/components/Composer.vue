@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
+import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, ProjectFileEntry } from "@/types/workbench";
+import type {
+  BotConfig,
+  ContextBudgetPreset,
+  GitContextSnapshot,
+  PeerReplyContextPolicy,
+  ProjectFileEntry,
+} from "@/types/workbench";
 import { formatBytes } from "@/utils/id";
-import { listProjectFilesNative } from "@/utils/nativeBridge";
+import { getGitContextNative, listProjectFilesNative } from "@/utils/nativeBridge";
 
 interface SlashCommandItem {
   name: string;
@@ -133,6 +140,21 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     desc: "将当前会话导出为脱敏 Markdown 文件",
   },
   {
+    name: "report",
+    icon: "📋",
+    desc: "生成当前话题阶段会议报告 / 压缩上文（支持导出与设为锚点）",
+  },
+  {
+    name: "compact",
+    icon: "🗜",
+    desc: "打开上下文压缩配置并设置新上下文锚点",
+  },
+  {
+    name: "git",
+    icon: "🔀",
+    desc: "读取并按文件勾选挂载只读 Git Status / Diff / Log 上下文",
+  },
+  {
     name: "help",
     icon: "❓",
     desc: "显示完整命令帮助说明",
@@ -162,6 +184,19 @@ const skillSearchQuery = ref("");
 const slashDismissed = ref(false);
 const selectedCmdIndex = ref(0);
 const selectedMentionIndex = ref(0);
+
+// v0.7.0 Context Meter, Peer Policy Override & Git Readonly Context state
+const overridePeerPolicy = ref<PeerReplyContextPolicy | null>(null);
+const contextPlanPreview = ref<ContextPlanResult | null>(null);
+const contextPopoverOpen = ref(false);
+let contextMeterTimer: number | null = null;
+
+const gitPopoverOpen = ref(false);
+const gitLoading = ref(false);
+const gitError = ref("");
+const gitKind = ref<"status" | "diff" | "diff_staged" | "log">("diff");
+const gitSnapshot = ref<GitContextSnapshot | null>(null);
+const selectedGitPaths = ref<string[]>([]);
 
 // Strict IME composition tracking for stable Chinese input focus & Enter handling
 const isComposing = ref(false);
@@ -285,7 +320,198 @@ watch(() => store.activeChatId, (id, previous) => {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  contextPopoverOpen.value = false;
+  gitPopoverOpen.value = false;
+  overridePeerPolicy.value = null;
 });
+
+const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
+const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
+
+const activeMsgSignature = computed(() => {
+  const list = store.activeMessages;
+  return `${list.length}:${list
+    .map(
+      (m) =>
+        `${m.id}:${m.excludeFromContext ? 1 : 0}:${m.useAsContextAnchor ? 1 : 0}:${m.summary?.length ?? 0}`,
+    )
+    .join(",")}`;
+});
+
+function refreshContextMeterNow(): void {
+  if (!hasApiOrDirectBot.value || !store.activeChatId) {
+    contextPlanPreview.value = null;
+    return;
+  }
+  const draftFilesNote = stagedFiles.value
+    .filter((f) => !f.type.startsWith("image/"))
+    .map((f) => `附件文件 \`${f.name}\` (${f.size} B)`)
+    .join("\n");
+  const draftProjNote = stagedProjectFiles.value
+    .map((pf) => `项目文件 \`${pf.relPath}\` (${pf.size} B)`)
+    .join("\n");
+  const combinedDraftText = [inputText.value, draftFilesNote, draftProjNote]
+    .filter(Boolean)
+    .join("\n\n");
+
+  contextPlanPreview.value = store.getContextPlanPreview({
+    targetBotIds: isGroupChat.value ? selectedGroupBotIds.value : undefined,
+    overridePeerPolicy: overridePeerPolicy.value ?? undefined,
+    draftMessage: {
+      text: combinedDraftText,
+      replyTo: store.replyDraft ?? undefined,
+    },
+  });
+}
+
+watch(
+  [
+    () => store.activeChatId,
+    hasApiOrDirectBot,
+    activeMsgSignature,
+    inputText,
+    () => stagedFiles.value.length,
+    () => stagedProjectFiles.value.length,
+    () => store.replyDraft?.messageId,
+    () => store.replyDraft?.quoteOnly,
+    () => store.contextBudgetPreset,
+    () => store.peerReplyContextPolicy,
+    () => (store.activeChatId ? store.peerReplyPolicyByChat[store.activeChatId] : ""),
+    () => (store.activeChatId ? store.includeProjectBgByChat[store.activeChatId] : ""),
+    () => (store.activeChatId ? store.shareGroupContextByChat[store.activeChatId] : ""),
+    () => selectedGroupBotIds.value.join(","),
+    overridePeerPolicy,
+  ],
+  () => {
+    if (contextMeterTimer !== null) {
+      window.clearTimeout(contextMeterTimer);
+      contextMeterTimer = null;
+    }
+    if (!hasApiOrDirectBot.value || !store.activeChatId) {
+      contextPlanPreview.value = null;
+      return;
+    }
+    contextMeterTimer = window.setTimeout(() => {
+      contextMeterTimer = null;
+      refreshContextMeterNow();
+    }, 150);
+  },
+  { immediate: true },
+);
+
+watch(
+  () => store.gitContextTriggerSeq,
+  (seq) => {
+    if (seq > 0) {
+      void openGitContextPopover();
+    }
+  },
+);
+
+function formatTokenCount(n: number): string {
+  if (!Number.isFinite(n)) return "512KB";
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+const meterTierClass = computed(() => {
+  const bd = contextPlanPreview.value?.breakdown;
+  if (!bd) return "";
+  if (bd.overHardLimit || bd.usageRatio >= 0.9) return "danger";
+  if (bd.usageRatio >= 0.75) return "warn";
+  return "";
+});
+
+const budgetPresetsList = Object.values(CONTEXT_BUDGET_PRESETS);
+
+function selectBudgetPreset(id: ContextBudgetPreset): void {
+  void store.setContextBudgetPreset(id);
+}
+
+function cycleTurnPeerPolicyOverride(): void {
+  const cur = overridePeerPolicy.value;
+  if (cur === null) overridePeerPolicy.value = "latest_only";
+  else if (cur === "latest_only") overridePeerPolicy.value = "full";
+  else overridePeerPolicy.value = null;
+}
+
+const turnPeerOverrideLabel = computed(() => {
+  if (overridePeerPolicy.value === "latest_only") return "本轮：仅上一轮";
+  if (overridePeerPolicy.value === "full") return "本轮：完整原文";
+  const base = store.getEffectivePeerReplyPolicy(store.activeChatId);
+  if (base === "full") return "默认：完整";
+  if (base === "latest_only") return "默认：仅最近";
+  return "默认：智能";
+});
+
+async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"): Promise<void> {
+  gitKind.value = kind;
+  if (!activeWorkDir.value) {
+    gitError.value = "当前项目尚未绑定本机工作目录";
+    gitSnapshot.value = null;
+    selectedGitPaths.value = [];
+    return;
+  }
+  gitLoading.value = true;
+  gitError.value = "";
+  try {
+    const snap = await getGitContextNative(activeWorkDir.value, kind, 10);
+    gitSnapshot.value = snap;
+    selectedGitPaths.value = snap.files.map((f) => f.relPath);
+  } catch (err) {
+    gitError.value = err instanceof Error ? err.message : typeof err === "string" ? err : "读取 Git 失败";
+    gitSnapshot.value = null;
+    selectedGitPaths.value = [];
+  } finally {
+    gitLoading.value = false;
+  }
+}
+
+async function openGitContextPopover(): Promise<void> {
+  plusMenuOpen.value = false;
+  manualCmdMenuOpen.value = false;
+  skillMenuOpen.value = false;
+  contextPopoverOpen.value = false;
+  gitPopoverOpen.value = !gitPopoverOpen.value;
+  if (gitPopoverOpen.value) {
+    await loadGitSnapshot(gitKind.value);
+  }
+}
+
+function toggleGitFile(relPath: string): void {
+  const idx = selectedGitPaths.value.indexOf(relPath);
+  if (idx >= 0) selectedGitPaths.value.splice(idx, 1);
+  else selectedGitPaths.value.push(relPath);
+}
+
+const selectedGitChars = computed(() => {
+  if (!gitSnapshot.value) return 0;
+  const sel = new Set(selectedGitPaths.value);
+  return gitSnapshot.value.files
+    .filter((f) => sel.has(f.relPath))
+    .reduce((sum, f) => sum + f.charCount, 0);
+});
+
+function mountSelectedGitContext(): void {
+  const snap = gitSnapshot.value;
+  if (!snap) return;
+  const sel = new Set(selectedGitPaths.value);
+  const chosen = snap.files.filter((f) => sel.has(f.relPath));
+  if (chosen.length === 0) return;
+
+  const titleMap: Record<typeof snap.kind, string> = {
+    status: "Git Status",
+    diff: "Git Diff (工作区)",
+    diff_staged: "Git Diff (暂存区)",
+    log: "Git Log",
+  };
+  const body = chosen.map((f) => f.content).join("\n\n");
+  const fenceLang = snap.kind === "diff" || snap.kind === "diff_staged" ? "diff" : "text";
+  const block = `### ${titleMap[snap.kind]}（分支 \`${snap.branch}\`）\n\`\`\`${fenceLang}\n${body}\n\`\`\``;
+  inputText.value = inputText.value.trim() ? `${inputText.value.trim()}\n\n${block}\n` : `${block}\n`;
+  gitPopoverOpen.value = false;
+  void nextTick(() => textareaRef.value?.focus());
+}
 
 // Detect typing `/...` at start of input (single token without spaces yet)
 const typedSlashMatch = computed(() => inputText.value.match(/^\/([a-zA-Z0-9_-]*)$/));
@@ -298,9 +524,12 @@ const slashQuery = computed(() => {
 });
 
 const filteredCommands = computed<SlashCommandItem[]>(() => {
-  if (store.activeBot?.api) return [];
   const q = slashQuery.value;
+  const localAllowed = !store.activeBot?.api;
   return SLASH_COMMANDS.filter((cmd) => {
+    if (!localAllowed && cmd.name !== "report" && cmd.name !== "compact" && cmd.name !== "git") {
+      return false;
+    }
     if (cmd.groupOnly && !isGroupChat.value) return false;
     if (!q) return true;
     return cmd.name.toLowerCase().includes(q) || cmd.desc.toLowerCase().includes(q);
@@ -582,12 +811,16 @@ function handleKeydown(ev: KeyboardEvent): void {
       showCommandPalette.value ||
       plusMenuOpen.value ||
       skillMenuOpen.value ||
+      contextPopoverOpen.value ||
+      gitPopoverOpen.value ||
       mentionItems.value.length > 0
     ) {
       ev.preventDefault();
       manualCmdMenuOpen.value = false;
       plusMenuOpen.value = false;
       skillMenuOpen.value = false;
+      contextPopoverOpen.value = false;
+      gitPopoverOpen.value = false;
       slashDismissed.value = true;
       return;
     }
@@ -703,11 +936,29 @@ async function submit(forceLockOverride = false): Promise<void> {
   if (isSending.value) return;
   const chatId = store.activeChatId;
   const text = inputText.value.trim();
+
+  if (text === "/report" || text === "/compact") {
+    inputText.value = "";
+    manualCmdMenuOpen.value = false;
+    slashDismissed.value = true;
+    store.openMeetingReportModal({ chatId });
+    return;
+  }
+  if (text === "/git") {
+    inputText.value = "";
+    manualCmdMenuOpen.value = false;
+    slashDismissed.value = true;
+    await openGitContextPopover();
+    return;
+  }
+
   if (!text && stagedFiles.value.length === 0 && stagedProjectFiles.value.length === 0) return;
   isSending.value = true;
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  contextPopoverOpen.value = false;
+  gitPopoverOpen.value = false;
   try {
     const clearComposer = () => {
       if (chatId !== store.activeChatId) {
@@ -718,6 +969,7 @@ async function submit(forceLockOverride = false): Promise<void> {
         stagedFiles.value = [];
         stagedProjectFiles.value = [];
         selectedSkillNames.value = [];
+        overridePeerPolicy.value = null;
         textareaRef.value?.focus();
       }
     };
@@ -731,6 +983,7 @@ async function submit(forceLockOverride = false): Promise<void> {
           ? [...selectedGroupBotIds.value]
           : undefined,
       dispatchMode: store.multiBotDispatchMode,
+      overridePeerPolicy: overridePeerPolicy.value ?? undefined,
     });
     if (ok) {
       clearComposer();
@@ -747,6 +1000,8 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
     plusMenuOpen.value = false;
     manualCmdMenuOpen.value = false;
     skillMenuOpen.value = false;
+    contextPopoverOpen.value = false;
+    gitPopoverOpen.value = false;
   }
 }
 
@@ -759,6 +1014,10 @@ onBeforeUnmount(() => {
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
     fileSearchTimer = null;
+  }
+  if (contextMeterTimer !== null) {
+    window.clearTimeout(contextMeterTimer);
+    contextMeterTimer = null;
   }
 });
 </script>
@@ -840,7 +1099,198 @@ onBeforeUnmount(() => {
         <span class="mf-reply-bar-label">引用 {{ store.replyDraft.senderName }}：</span>
         <span class="mf-reply-bar-text">{{ store.replyDraft.excerpt }}</span>
       </div>
+      <label
+        v-if="hasApiOrDirectBot"
+        class="mf-quote-only-toggle"
+        title="勾选后本轮仅发送被引用消息完整原文，不带入当前话题历史记录"
+      >
+        <input v-model="store.replyDraft.quoteOnly" type="checkbox" />
+        <span>🎯 仅针对此引用</span>
+      </label>
       <button type="button" class="mf-icon-btn" @click="store.replyDraft = null">✕</button>
+    </div>
+
+    <!-- Real-time Context Meter Bar (FR-CTX-04 / FR-CTX-02 / FR-CTX-03) -->
+    <div v-if="store.activeChatId && (hasApiOrDirectBot || hasLocalAgentBot)" class="mf-ctx-meter">
+      <template v-if="hasApiOrDirectBot && contextPlanPreview">
+        <button
+          type="button"
+          class="mf-ctx-meter-pill"
+          :class="meterTierClass"
+          title="点击展开 Token 明细与预算档位切换"
+          @click="contextPopoverOpen = !contextPopoverOpen"
+        >
+          <span>📊</span>
+          <span>
+            上下文：{{ contextPlanPreview.breakdown.historyMessageCount }} 条 · 约
+            {{ formatTokenCount(contextPlanPreview.breakdown.totalTokens) }} /
+            {{ formatTokenCount(contextPlanPreview.breakdown.budgetTokens) }}
+            tokens
+            <template v-if="Number.isFinite(contextPlanPreview.breakdown.budgetTokens)">
+              ({{ Math.min(999, Math.round(contextPlanPreview.breakdown.usageRatio * 100)) }}%)
+            </template>
+          </span>
+          <span v-if="contextPlanPreview.breakdown.trimmedCount > 0" class="mf-ctx-sub-tag">
+            已自动裁剪 {{ contextPlanPreview.breakdown.trimmedCount }} 条
+          </span>
+          <span v-if="contextPlanPreview.breakdown.excludedCount > 0" class="mf-ctx-sub-tag">
+            已排除 {{ contextPlanPreview.breakdown.excludedCount }} 条
+          </span>
+          <span v-if="contextPlanPreview.breakdown.suggestReportForNewBot" class="mf-ctx-sub-tag warn">
+            新加入 Bot · 建议先出报告
+          </span>
+        </button>
+
+        <div class="mf-ctx-meter-right">
+          <button
+            v-if="isGroupChat && store.isGroupContextShared(store.activeChatId)"
+            type="button"
+            class="mf-mini-btn"
+            :class="{ primary: overridePeerPolicy !== null }"
+            title="点击切换本轮他方历史策略（默认智能跟进 / 本轮仅上一轮 / 本轮完整原文）"
+            @click="cycleTurnPeerPolicyOverride"
+          >
+            🧭 {{ turnPeerOverrideLabel }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            :class="{
+              primary:
+                contextPlanPreview.breakdown.usageRatio >= 0.85 ||
+                contextPlanPreview.breakdown.suggestReportForNewBot,
+            }"
+            title="生成阶段会议报告或压缩上下文锚点 (/report)"
+            @click="store.openMeetingReportModal()"
+          >
+            📋 会议报告
+          </button>
+        </div>
+      </template>
+      <div v-else-if="hasLocalAgentBot" class="mf-muted" style="font-size: 11.5px">
+        上下文由 agent-bot 本地维护（可使用 <code>/new</code> <code>/reset</code> <code>/memory</code> 管理）
+      </div>
+    </div>
+
+    <div
+      v-if="contextPlanPreview?.breakdown.overHardLimit"
+      class="mf-ctx-hard-err"
+    >
+      ⚠ 单次待发内容体积已超过 512KB 硬上限（约 {{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB），请先移除超大附件或临时关闭「项目背景」后再发送。
+    </div>
+
+    <!-- Context Breakdown & Budget Switch Popover -->
+    <div v-if="contextPopoverOpen && contextPlanPreview" class="mf-floating-menu mf-ctx-popover">
+      <div class="mf-cmd-palette-header">
+        <span>📊 上下文占用明细（单一数据源实时估算）</span>
+        <span class="mf-cmd-kbd-hint">
+          约 {{ Math.round(contextPlanPreview.breakdown.estimatedBytes / 1024) }} KB / 512 KB
+        </span>
+      </div>
+      <div class="mf-ctx-breakdown-grid">
+        <div>System & Skills</div>
+        <code>{{ contextPlanPreview.breakdown.systemTokens }} tok</code>
+        <div>项目背景说明</div>
+        <code>{{ contextPlanPreview.breakdown.projectBgTokens }} tok</code>
+        <div>会议报告锚点</div>
+        <code>{{ contextPlanPreview.breakdown.anchorSummaryTokens }} tok</code>
+        <div>历史对话 ({{ contextPlanPreview.breakdown.historyMessageCount }} 条)</div>
+        <code>{{ contextPlanPreview.breakdown.historyTokens }} tok</code>
+        <div>本轮输入与附件</div>
+        <code>{{ contextPlanPreview.breakdown.currentInputTokens }} tok</code>
+      </div>
+      <div class="mf-ctx-preset-row">
+        <span class="mf-muted">预算档位：</span>
+        <button
+          v-for="preset in budgetPresetsList"
+          :key="preset.id"
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: store.contextBudgetPreset === preset.id }"
+          @click="selectBudgetPreset(preset.id)"
+        >
+          {{ preset.label }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Read-only Git Context Popover (FR-GIT-01) -->
+    <div v-if="gitPopoverOpen" class="mf-floating-menu mf-git-popover">
+      <div class="mf-cmd-palette-header">
+        <span>
+          🔀 只读 Git 上下文
+          <code v-if="gitSnapshot">{{ gitSnapshot.branch }}</code>
+        </span>
+        <button type="button" class="mf-icon-btn" @click="gitPopoverOpen = false">✕</button>
+      </div>
+      <div class="mf-git-kind-tabs">
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: gitKind === 'status' }"
+          @click="loadGitSnapshot('status')"
+        >
+          status
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: gitKind === 'diff' }"
+          @click="loadGitSnapshot('diff')"
+        >
+          diff (工作区)
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: gitKind === 'diff_staged' }"
+          @click="loadGitSnapshot('diff_staged')"
+        >
+          diff --staged
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :class="{ primary: gitKind === 'log' }"
+          @click="loadGitSnapshot('log')"
+        >
+          log -n 10
+        </button>
+      </div>
+      <div v-if="gitLoading" class="mf-muted" style="padding: 10px">正在只读检索 Git 上下文…</div>
+      <div v-else-if="gitError" class="mf-model-popover-err" style="padding: 8px">{{ gitError }}</div>
+      <template v-else-if="gitSnapshot">
+        <div
+          v-if="gitSnapshot.filteredSensitiveCount > 0"
+          class="mf-muted"
+          style="padding: 4px 8px; font-size: 11px"
+        >
+          🛡 已自动拦截 {{ gitSnapshot.filteredSensitiveCount }} 个敏感路径（如 .env / 私钥 / 凭据）
+        </div>
+        <div v-if="gitSnapshot.files.length > 0" class="mf-git-file-list">
+          <label v-for="f in gitSnapshot.files" :key="f.relPath" class="mf-git-file-row">
+            <input
+              type="checkbox"
+              :checked="selectedGitPaths.includes(f.relPath)"
+              @change="toggleGitFile(f.relPath)"
+            />
+            <span class="mf-ext-dir-path">{{ f.relPath }}</span>
+            <span class="mf-muted">{{ f.charCount }} 字</span>
+          </label>
+        </div>
+        <div v-else class="mf-muted" style="padding: 10px">当前无匹配变更或提交记录。</div>
+        <div class="mf-git-footer">
+          <span class="mf-muted">已选 {{ selectedGitPaths.length }} 项 · 约 {{ selectedGitChars }} 字</span>
+          <button
+            type="button"
+            class="mf-mini-btn primary"
+            :disabled="selectedGitPaths.length === 0"
+            @click="mountSelectedGitContext"
+          >
+            挂载到输入框
+          </button>
+        </div>
+      </template>
     </div>
 
     <!-- Staged Files / Images / Project Files / Active Skills -->
@@ -889,6 +1339,14 @@ onBeforeUnmount(() => {
         <div>
           <div class="mf-plus-label">插入代码块</div>
           <div class="mf-plus-hint">添加 Markdown 代码围栏</div>
+        </div>
+      </button>
+
+      <button v-if="activeWorkDir" type="button" class="mf-plus-item" @click="openGitContextPopover">
+        <span class="mf-plus-icon">🔀</span>
+        <div>
+          <div class="mf-plus-label">挂载只读 Git 上下文 (/git)</div>
+          <div class="mf-plus-hint">预览并勾选 Status / Diff / Log（自动过滤敏感文件）</div>
         </div>
       </button>
 
@@ -1066,11 +1524,10 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          v-if="!store.activeBot?.api"
           type="button"
           class="mf-tool-btn"
           :class="{ active: showCommandPalette }"
-          title="打开 Bot 斜杠命令菜单（也可直接输入 / 触发）"
+          title="打开快捷指令菜单（也可直接输入 / 触发）"
           @click="toggleSlashMenu"
         >
           <span class="mf-slash-glyph">/</span>
@@ -1117,7 +1574,11 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mf-send-btn"
-        :disabled="isSending || (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)"
+        :disabled="
+          isSending ||
+          Boolean(contextPlanPreview?.breakdown.overHardLimit) ||
+          (!inputText.trim() && stagedFiles.length === 0 && stagedProjectFiles.length === 0)
+        "
         @click="submit(false)"
       >
         发送

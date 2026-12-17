@@ -62,6 +62,11 @@ async function handleConfirm(): Promise<void> {
       </div>
 
       <div class="mf-modal-body">
+        <div v-if="pending.customAction" class="mf-danger-confirm-box">
+          <strong>{{ pending.customAction.title }}：</strong>
+          <div style="margin-top: 4px">{{ pending.customAction.summaryText }}</div>
+        </div>
+
         <div v-if="pending.crossBotQuote" class="mf-danger-confirm-box">
           <strong>跨 Bot 引用提醒：</strong>你正在群聊中引用「{{
             pending.crossBotQuote.senderName

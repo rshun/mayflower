@@ -1753,6 +1753,10 @@ mod tests {
         });
 
         let raw_srv = extensions::RawMcpServer {
+            key: "mayflower::calc".into(),
+            source_id: "mayflower".into(),
+            source_label: "Mayflower 默认".into(),
+            source_path: "~/.mayflower/mcp_config.json".into(),
             name: "calc".into(),
             transport: extensions::RawMcpTransport::Http {
                 url: mcp_url,
@@ -1761,6 +1765,8 @@ mod tests {
             enabled: true,
             config_disabled: false,
             config_error: None,
+            conflict: false,
+            effective_tool_prefix: "calc".into(),
         };
         let hub = mcp_client::ActiveMcpHub::connect_enabled(&[raw_srv]);
         assert!(!hub.is_empty());

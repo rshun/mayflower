@@ -11,6 +11,7 @@ import type {
   DiscoveredAiProject,
   DiscoveredLocalBot,
   ExtensionsConfig,
+  GitContextSnapshot,
   McpProbeResult,
   McpServerSummary,
   PersistedWorkbenchState,
@@ -20,6 +21,7 @@ import type {
   SearchHit,
   SkillContent,
   SkillSummary,
+  UsageLedgerSummary,
   WindowZoomMetrics,
 } from "@/types/workbench";
 
@@ -116,6 +118,15 @@ export function defaultExtensionsConfig(): ExtensionsConfig {
   return {
     skillsDirs: ["~/.gemini/config/skills", "~/.agents/skills", "~/.mayflower/skills"],
     mcpConfigPath: "~/.mayflower/mcp_config.json",
+    mcpSources: [
+      {
+        id: "mayflower",
+        label: "Mayflower 默认",
+        path: "~/.mayflower/mcp_config.json",
+        format: "json",
+        enabled: true,
+      },
+    ],
     disabledSkills: [],
     disabledMcpServers: [],
     autoInjectSkillIndex: true,
@@ -183,16 +194,20 @@ export async function openExtensionPathNative(
   });
 }
 
-export async function pickJsonFileNative(): Promise<string | null> {
+export async function pickMcpConfigFileNative(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
     directory: false,
     multiple: false,
-    title: "选择 MCP 配置文件 (JSON)",
-    filters: [{ name: "JSON 配置文件", extensions: ["json"] }],
+    title: "选择 MCP 配置文件 (JSON / TOML)",
+    filters: [{ name: "MCP 配置文件 (JSON / TOML)", extensions: ["json", "toml"] }],
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickJsonFileNative(): Promise<string | null> {
+  return pickMcpConfigFileNative();
 }
 
 export async function listProjectFilesNative(
@@ -216,6 +231,47 @@ export async function readProjectFileNative(
     throw new Error("读取项目本地文件需要 Mayflower 桌面版");
   }
   return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
+}
+
+export async function getGitContextNative(
+  workDir: string,
+  kind: "status" | "diff" | "diff_staged" | "log",
+  logLimit = 10,
+): Promise<GitContextSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error("读取 Git 上下文需要 Mayflower 桌面版");
+  }
+  return tauriInvoke<GitContextSnapshot>("get_git_context", {
+    workDir,
+    kind,
+    logLimit,
+  });
+}
+
+export async function getUsageLedgerSummaryNative(rangeDays?: number): Promise<UsageLedgerSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      totals: {
+        requests: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+      },
+      byDay: [],
+      byModel: [],
+      byChannel: [],
+      recordCount: 0,
+      skippedLines: 0,
+      earliestEndedAt: null,
+      latestEndedAt: null,
+    };
+  }
+  return tauriInvoke<UsageLedgerSummary>("get_usage_ledger_summary", {
+    rangeDays: rangeDays ?? null,
+  });
 }
 
 export async function cancelApiChat(requestId: string): Promise<void> {
@@ -443,11 +499,12 @@ export async function pickLocalDirectory(): Promise<string | null> {
 export async function exportJsonDocument(
   defaultFileName: string,
   jsonContent: string,
+  title = "导出工作项目为 JSON",
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const selected = await save({
-      title: "导出工作项目为 JSON",
+      title,
       defaultPath: defaultFileName,
       filters: [{ name: "JSON 文件", extensions: ["json"] }],
     });
@@ -470,6 +527,92 @@ export async function exportJsonDocument(
   document.body.removeChild(anchor);
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
   return defaultFileName;
+}
+
+export async function exportMarkdownDocument(
+  defaultFileName: string,
+  markdownContent: string,
+  title = "导出 Markdown 纪要",
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const selected = await save({
+      title,
+      defaultPath: defaultFileName,
+      filters: [{ name: "Markdown 文件", extensions: ["md", "markdown"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    return tauriInvoke<string>("export_markdown_file", {
+      filePath: selected,
+      markdownContent,
+    });
+  }
+
+  const blob = new Blob([markdownContent], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = defaultFileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return defaultFileName;
+}
+
+export async function pickAndReadJsonDocument(
+  title = "选择 Mayflower JSON 导入包",
+): Promise<{ path: string; content: string } | null> {
+  if (isTauriRuntime()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title,
+      filters: [{ name: "Mayflower JSON 包", extensions: ["json"] }],
+    });
+    if (!selected || typeof selected !== "string") {
+      return null;
+    }
+    const content = await tauriInvoke<string>("read_json_file", { filePath: selected });
+    return { path: selected, content };
+  }
+
+  if (typeof document === "undefined") return null;
+  return new Promise<{ path: string; content: string } | null>((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.style.display = "none";
+    let settled = false;
+    const cleanup = () => {
+      input.remove();
+    };
+    input.addEventListener("change", () => {
+      if (settled) return;
+      settled = true;
+      const file = input.files?.[0];
+      cleanup();
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      file
+        .text()
+        .then((content) => resolve({ path: file.name, content: content.replace(/^\uFEFF/, "") }))
+        .catch((err) => reject(err));
+    });
+    input.addEventListener("cancel", () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
 }
 
 export async function openProjectFileNative(workDir: string, relPath: string): Promise<void> {
@@ -593,7 +736,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.6.0"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.7.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -605,7 +748,7 @@ export async function getAppVersionNative(fallback = "0.6.0"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.6.0"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.7.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

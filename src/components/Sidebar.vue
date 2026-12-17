@@ -3,7 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import type { PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, ProjectItem, RequirementItem, RequirementStatus } from "@/types/workbench";
+import type {
+  BotConfig,
+  PeerReplyContextPolicy,
+  ProjectItem,
+  RequirementItem,
+  RequirementStatus,
+} from "@/types/workbench";
 import { dmChatId } from "@/utils/id";
 import { projectIcon } from "@/utils/icons";
 import { displayBotModeLabel } from "@/services/apiChat";
@@ -14,7 +20,7 @@ const emit = defineEmits<{
   (e: "open-bot-ops", botId: string): void;
   (e: "open-group-modal"): void;
   (e: "open-project-modal", project?: ProjectItem): void;
-  (e: "open-import-projects"): void;
+  (e: "open-import-projects", tab?: "scan" | "bundle"): void;
   (e: "open-settings"): void;
   (e: "open-preset-modal", target: PresetModalTarget): void;
 }>();
@@ -133,13 +139,18 @@ const groupTotalUnread = computed(() => {
   );
 });
 
-async function openInScope(scope: string, action: "new" | "import", project?: ProjectItem) {
+async function openInScope(
+  scope: string,
+  action: "new" | "import",
+  project?: ProjectItem,
+  importTab: "scan" | "bundle" = "scan",
+) {
   if (store.projectScope !== scope) {
     if (scope.startsWith("dm:")) await store.selectDM(scope.slice(3));
     else await store.selectProjectHome(scope);
   }
   if (store.projectScope !== scope) return;
-  if (action === "import") emit("open-import-projects");
+  if (action === "import") emit("open-import-projects", importTab);
   else emit("open-project-modal", project);
 }
 
@@ -207,6 +218,12 @@ async function selectTopicIcon(reqId: string, icon: string): Promise<void> {
   iconPickerTarget.value = null;
 }
 
+async function openTopicMeetingReport(reqId: string, chatId: string): Promise<void> {
+  closeContextMenu();
+  await store.selectRequirement(reqId);
+  store.openMeetingReportModal({ chatId });
+}
+
 async function handleArchiveProject(proj: ProjectItem): Promise<void> {
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
@@ -217,6 +234,30 @@ async function handleExportProject(proj: ProjectItem): Promise<void> {
   openProjectMenuId.value = null;
   confirmingDeleteProjId.value = null;
   await store.exportProjectToJson(proj.id);
+}
+
+async function handleImportTopicToProject(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  confirmingDeleteProjId.value = null;
+  await store.importTopicFromJson(proj.id);
+}
+
+async function handleBindProjectDir(proj: ProjectItem): Promise<void> {
+  openProjectMenuId.value = null;
+  confirmingDeleteProjId.value = null;
+  await store.bindProjectWorkDir(proj.id);
+}
+
+function peerPolicyShortLabel(pol: PeerReplyContextPolicy): string {
+  if (pol === "full") return "完整原文";
+  if (pol === "latest_only") return "仅最近一轮";
+  return "智能跟进";
+}
+
+function nextPeerPolicy(cur: PeerReplyContextPolicy): PeerReplyContextPolicy {
+  if (cur === "compact") return "full";
+  if (cur === "full") return "latest_only";
+  return "compact";
 }
 
 async function confirmDeleteProject(projectId: string): Promise<void> {
@@ -485,10 +526,11 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </span>
         <div class="mf-header-actions" @click.stop>
           <button
+            v-if="bot"
             type="button"
             class="mf-mini-btn"
-            title="读取并导入本机现有 AI 项目（Claude / Codex / 代码目录）"
-            @click.stop="openInScope(scope, 'import')"
+            title="扫描本机 AI 项目或导入项目包 (.json)"
+            @click.stop="openInScope(scope, 'import', undefined, 'scan')"
           >
             📥 导入
           </button>
@@ -504,6 +546,24 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
 
       <div v-if="bot || !store.groupFolded" class="mf-tree">
+        <div v-if="!bot" class="mf-project-import-bar">
+          <button
+            type="button"
+            class="mf-mini-btn"
+            title="扫描本机 Claude / Codex / 代码目录并导入项目"
+            @click="openInScope(scope, 'import', undefined, 'scan')"
+          >
+            🔍 扫描本机项目
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
+            title="从跨平台导出的 .json 项目包创建项目"
+            @click="openInScope(scope, 'import', undefined, 'bundle')"
+          >
+            📦 导入项目包
+          </button>
+        </div>
         <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
@@ -530,6 +590,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span class="mf-project-name" :class="{ archived: proj.archived }">
               {{ proj.name }}
             </span>
+            <button
+              v-if="!proj.workDir && proj.repoHint"
+              type="button"
+              class="mf-row-action mf-bind-dir-btn"
+              :title="`绑定本机目录（原仓库：${proj.repoHint}）`"
+              @click.stop="handleBindProjectDir(proj)"
+            >
+              📍
+            </button>
             <span
               v-if="store.projectLocks[proj.id]"
               class="mf-lock-dot"
@@ -581,10 +650,27 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <button
               type="button"
               class="mf-proj-menu-item"
+              @click="handleImportTopicToProject(proj)"
+            >
+              <span>📥</span>
+              <span>导入话题</span>
+            </button>
+            <button
+              type="button"
+              class="mf-proj-menu-item"
               @click="handleExportProject(proj)"
             >
               <span>📤</span>
-              <span>导出到 JSON</span>
+              <span>导出项目 JSON</span>
+            </button>
+            <button
+              v-if="!proj.workDir"
+              type="button"
+              class="mf-proj-menu-item"
+              @click="handleBindProjectDir(proj)"
+            >
+              <span>📍</span>
+              <span>绑定本机目录</span>
             </button>
             <button
               type="button"
@@ -765,6 +851,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
                   </span>
                   <button
                     type="button"
+                    class="mf-row-action mf-req-export-btn"
+                    title="导出该话题 JSON"
+                    @click.stop="store.exportTopicToJson(req.id)"
+                  >
+                    📤
+                  </button>
+                  <button
+                    type="button"
                     class="mf-row-action mf-req-del-btn"
                     title="删除该话题"
                     @click.stop="confirmingDeleteReqId = req.id"
@@ -891,7 +985,62 @@ function statusBadgeLabel(status: RequirementStatus): string {
               {{ store.isGroupContextShared(contextMenu.req.chatId) ? "开" : "关" }}
             </span>
           </button>
+          <button
+            v-if="!contextMenu.isPrivate && store.isGroupContextShared(contextMenu.req.chatId)"
+            type="button"
+            class="mf-context-menu-item"
+            title="点击循环切换：智能跟进 / 完整原文 / 仅最近一轮"
+            @click="
+              void store.setPeerReplyPolicy(
+                contextMenu.req.chatId,
+                nextPeerPolicy(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)),
+              );
+              closeContextMenu();
+            "
+          >
+            <span>🧭 他方历史策略</span>
+            <span class="mf-context-menu-state">
+              {{ peerPolicyShortLabel(store.getEffectivePeerReplyPolicy(contextMenu.req.chatId)) }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="void openTopicMeetingReport(contextMenu.req.id, contextMenu.req.chatId)"
+          >
+            <span>📋 会议报告 / 压缩</span>
+          </button>
           <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.exportTopicToMarkdown(contextMenu.req.id);
+              closeContextMenu();
+            "
+          >
+            <span>📝 导出 Markdown 纪要</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.exportTopicToJson(contextMenu.req.id);
+              closeContextMenu();
+            "
+          >
+            <span>📤 导出话题 JSON</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              void store.importTopicFromJson(contextMenu.req.projectId);
+              closeContextMenu();
+            "
+          >
+            <span>📥 导入话题到此项目</span>
+          </button>
           <button
             type="button"
             class="mf-context-menu-item"
@@ -900,7 +1049,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📤 导出 JSON</span>
+            <span>📦 导出所属项目 JSON</span>
           </button>
           <button
             v-if="!contextMenu.isPrivate"
@@ -957,7 +1106,44 @@ function statusBadgeLabel(status: RequirementStatus): string {
               {{ store.shareGroupContextByChat[store.group.id] !== false ? "开" : "关" }}
             </span>
           </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            title="点击循环切换默认他方历史策略：智能跟进 / 完整原文 / 仅最近一轮"
+            @click="
+              void store.setPeerReplyPolicy(
+                'global',
+                nextPeerPolicy(store.peerReplyContextPolicy),
+              );
+              closeContextMenu();
+            "
+          >
+            <span>🧭 他方历史策略</span>
+            <span class="mf-context-menu-state">
+              {{ peerPolicyShortLabel(store.peerReplyContextPolicy) }}
+            </span>
+          </button>
           <div class="mf-context-menu-sep" />
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-import-projects', 'bundle');
+              closeContextMenu();
+            "
+          >
+            <span>📦 导入项目包 (.json)</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-import-projects', 'scan');
+              closeContextMenu();
+            "
+          >
+            <span>🔍 扫描本机 AI 项目</span>
+          </button>
           <button
             type="button"
             class="mf-context-menu-item"
@@ -966,7 +1152,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
               closeContextMenu();
             "
           >
-            <span>📤 导出 JSON</span>
+            <span>📤 导出项目 JSON</span>
           </button>
           <button
             type="button"

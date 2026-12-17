@@ -2,6 +2,7 @@ mod api_chat;
 mod discovery;
 mod extensions;
 mod mcp_client;
+mod mcp_toml;
 mod project_files;
 mod secrets;
 mod storage;
@@ -239,6 +240,34 @@ fn save_and_open_attachment(
     Ok(path_str)
 }
 
+const MAX_IMPORT_JSON_BYTES: u64 = 32 * 1024 * 1024;
+
+#[tauri::command]
+fn read_json_file(file_path: String) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("file_path must not be empty".to_string());
+    }
+    let target = PathBuf::from(trimmed);
+    let is_json = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Err("仅支持导入 .json 格式文件".to_string());
+    }
+    let meta = std::fs::metadata(&target).map_err(|e| format!("读取导入文件信息失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("导入目标不是有效文件".to_string());
+    }
+    if meta.len() > MAX_IMPORT_JSON_BYTES {
+        return Err("导入 JSON 文件超过 32MB 上限".to_string());
+    }
+    let raw = std::fs::read_to_string(&target).map_err(|e| format!("读取 JSON 导入文件失败: {e}"))?;
+    Ok(raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned())
+}
+
 #[tauri::command]
 fn export_json_file(file_path: String, json_content: String) -> Result<String, String> {
     let trimmed = file_path.trim();
@@ -259,6 +288,29 @@ fn export_json_file(file_path: String, json_content: String) -> Result<String, S
     }
     std::fs::write(&target, json_content.as_bytes())
         .map_err(|e| format!("write json export: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn export_markdown_file(file_path: String, markdown_content: String) -> Result<String, String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("file_path must not be empty".to_string());
+    }
+    let mut target = PathBuf::from(trimmed);
+    let is_md = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+        .unwrap_or(false);
+    if !is_md {
+        target.set_extension("md");
+    }
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create export directory: {e}"))?;
+    }
+    std::fs::write(&target, markdown_content.as_bytes())
+        .map_err(|e| format!("write markdown export: {e}"))?;
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -429,6 +481,8 @@ pub fn run() {
             open_project_file,
             save_and_open_attachment,
             export_json_file,
+            export_markdown_file,
+            read_json_file,
             discover_local_bots,
             start_local_bot,
             set_local_bot_autostart,
@@ -443,6 +497,7 @@ pub fn run() {
             set_webview_zoom,
             project_files::list_project_files,
             project_files::read_project_file,
+            project_files::get_git_context,
             extensions::get_extensions_config,
             extensions::save_extensions_config,
             extensions::detect_common_extension_paths,
@@ -451,7 +506,8 @@ pub fn run() {
             extensions::list_mcp_servers,
             extensions::probe_mcp_server,
             extensions::open_extension_path,
-            usage_ledger::record_bot_usage
+            usage_ledger::record_bot_usage,
+            usage_ledger::get_usage_ledger_summary
         ])
         .run(tauri::generate_context!())
         .expect("error while running Mayflower desktop application");
@@ -473,5 +529,39 @@ mod tests {
         assert!(saved.ends_with(".json"));
         let read_back = std::fs::read_to_string(&saved).expect("read exported json");
         assert_eq!(read_back, r#"{"schema":"mayflower.project_export.v1"}"#);
+    }
+
+    #[test]
+    fn read_json_file_strips_bom_and_rejects_non_json() {
+        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let json_path = out_dir.join(format!("import_bom_{}.json", std::process::id()));
+        let txt_path = out_dir.join(format!("import_bad_{}.txt", std::process::id()));
+        std::fs::write(&json_path, "\u{feff}{\"schema\":\"mayflower.topic_export.v1\"}").unwrap();
+        std::fs::write(&txt_path, "{}").unwrap();
+
+        let content = read_json_file(json_path.to_string_lossy().into_owned()).expect("read json");
+        assert_eq!(content, "{\"schema\":\"mayflower.topic_export.v1\"}");
+
+        let err = read_json_file(txt_path.to_string_lossy().into_owned()).unwrap_err();
+        assert!(err.contains(".json"));
+
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn export_markdown_file_enforces_md_extension_and_writes_utf8() {
+        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let base_path = out_dir.join(format!("md_export_{}", std::process::id()));
+        let saved = export_markdown_file(
+            base_path.to_string_lossy().to_string(),
+            "# 会议纪要\n\n- 结论\n".to_string(),
+        )
+        .expect("export md");
+        assert!(saved.ends_with(".md"));
+        let read_back = std::fs::read_to_string(&saved).expect("read md");
+        assert_eq!(read_back, "# 会议纪要\n\n- 结论\n");
+        let _ = std::fs::remove_file(&saved);
     }
 }

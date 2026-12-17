@@ -12,7 +12,13 @@ import {
   stripAttachmentTextBlocks,
 } from "@/services/apiChat";
 import type { BotConfig, ChatMessage } from "@/types/workbench";
-import { copyCodeFromButton, renderMarkdown, renderStreamingMarkdown } from "@/utils/markdown";
+import {
+  copyCodeFromButton,
+  hydrateRichMarkdown,
+  renderMarkdown,
+  renderStreamingMarkdown,
+  toggleMermaidSource,
+} from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
 
 const emit = defineEmits<{
@@ -28,6 +34,7 @@ const nowTick = ref(Date.now());
 let tickTimer: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let scrollRafId: number | null = null;
+let hydrateRafId: number | null = null;
 
 // Virtualized window slicing for long chats with anti-jitter bottom anchoring
 const WINDOW_SIZE = 120;
@@ -39,6 +46,57 @@ const expandedDocKeys = ref<Record<string, boolean>>({});
 const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
 const canScrollTop = ref(false);
+const collapsedReports = ref<Record<string, boolean>>({});
+const editingReportId = ref<string | null>(null);
+const editingReportDraft = ref("");
+
+function isReportCollapsed(id: string): boolean {
+  return Boolean(collapsedReports.value[id]);
+}
+
+function toggleReportCollapsed(id: string): void {
+  collapsedReports.value = {
+    ...collapsedReports.value,
+    [id]: !collapsedReports.value[id],
+  };
+}
+
+function startEditReport(msg: ChatMessage): void {
+  editingReportId.value = msg.id;
+  editingReportDraft.value = msg.summary || "";
+}
+
+async function saveEditReport(msg: ChatMessage): Promise<void> {
+  await store.updateReportSummary(msg.chatId, msg.id, editingReportDraft.value);
+  editingReportId.value = null;
+}
+
+async function copyReportSummary(summary: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(summary);
+    store.showToast("📋 已复制会议报告正文");
+  } catch {
+    store.showToast("复制失败，请手动选中复制");
+  }
+}
+
+async function batchSetExclude(exclude: boolean): Promise<void> {
+  if (!store.activeChatId || store.selectedMessageIds.length === 0) return;
+  await store.setMessagesExcludeFromContext(store.activeChatId, store.selectedMessageIds, exclude);
+  store.exitMessageSelectMode();
+}
+
+function openReportFromSelection(): void {
+  if (!store.activeChatId || store.selectedMessageIds.length === 0) return;
+  const ids = [...store.selectedMessageIds];
+  store.exitMessageSelectMode();
+  store.openMeetingReportModal({ chatId: store.activeChatId, messageIds: ids });
+}
+
+async function exportSelectionMarkdown(): Promise<void> {
+  if (!store.activeChatId || store.selectedMessageIds.length === 0) return;
+  await store.exportSelectedMessagesToMarkdown(store.activeChatId, store.selectedMessageIds);
+}
 
 function isDocExpanded(key: string): boolean {
   return Boolean(expandedDocKeys.value[key]);
@@ -172,6 +230,15 @@ function scheduleScrollToBottom(): void {
   });
 }
 
+function scheduleRichHydrate(): void {
+  if (typeof window === "undefined") return;
+  if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
+  hydrateRafId = window.requestAnimationFrame(() => {
+    hydrateRafId = null;
+    void hydrateRichMarkdown(containerRef.value);
+  });
+}
+
 function handleScroll(): void {
   const el = containerRef.value;
   if (!el) return;
@@ -184,6 +251,11 @@ function handleScroll(): void {
 function handleContentClick(ev: MouseEvent): void {
   const target = ev.target as HTMLElement | null;
   if (!target) return;
+  const mermaidToggleBtn = target.closest(".mf-mermaid-toggle-btn") as HTMLElement | null;
+  if (mermaidToggleBtn) {
+    toggleMermaidSource(mermaidToggleBtn);
+    return;
+  }
   const copyBtn = target.closest(".mf-copy-btn") as HTMLElement | null;
   if (copyBtn) {
     void copyCodeFromButton(copyBtn);
@@ -208,7 +280,7 @@ function startMultiSelectFrom(msg: ChatMessage): void {
 function handleMessageRowClick(ev: MouseEvent, msg: ChatMessage): void {
   if (!store.isSelectingMessages) return;
   const target = ev.target as HTMLElement | null;
-  if (target?.closest("a, .mf-copy-btn")) return;
+  if (target?.closest("a, .mf-copy-btn, .mf-mermaid-toggle-btn")) return;
   ev.preventDefault();
   ev.stopPropagation();
   batchConfirmKind.value = null;
@@ -361,9 +433,31 @@ watch(
   },
 );
 
+watch(
+  () => [
+    store.activeChatId,
+    renderedMessages.value.length,
+    renderedMessages.value
+      .map((m) => `${m.id}:${m.text.length}:${m.summary?.length || 0}`)
+      .join("|"),
+    Object.keys(collapsedReports.value)
+      .map((k) => `${k}:${collapsedReports.value[k] ? 1 : 0}`)
+      .join(","),
+    editingReportId.value,
+    store.themeMode,
+  ],
+  async () => {
+    await nextTick();
+    scheduleRichHydrate();
+  },
+);
+
 onMounted(() => {
   syncWindowToBottom();
-  void nextTick(() => scrollToBottom(true));
+  void nextTick(() => {
+    scrollToBottom(true);
+    scheduleRichHydrate();
+  });
   tickTimer = window.setInterval(() => {
     if (store.activeProgressList.length > 0) {
       nowTick.value = Date.now();
@@ -384,6 +478,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (tickTimer !== null) window.clearInterval(tickTimer);
   if (scrollRafId !== null) window.cancelAnimationFrame(scrollRafId);
+  if (hydrateRafId !== null) window.cancelAnimationFrame(hydrateRafId);
   if (copiedDocTimer !== null) window.clearTimeout(copiedDocTimer);
   resizeObserver?.disconnect();
 });
@@ -420,6 +515,42 @@ onBeforeUnmount(() => {
       <div v-else class="mf-multiselect-actions">
         <button type="button" class="mf-mini-btn" @click="toggleSelectAll">
           {{ isAllSelected ? "取消全选" : "全选" }}
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :disabled="store.selectedMessageIds.length === 0"
+          title="将勾选消息批量排除出后续 AI 上下文（保留人类聊天记录）"
+          @click="batchSetExclude(true)"
+        >
+          🚫 排除上下文
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :disabled="store.selectedMessageIds.length === 0"
+          title="恢复勾选消息参与后续 AI 上下文"
+          @click="batchSetExclude(false)"
+        >
+          ↩ 恢复上下文
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :disabled="store.selectedMessageIds.length === 0"
+          title="仅对勾选的消息生成精华会议报告"
+          @click="openReportFromSelection"
+        >
+          📋 总结所选
+        </button>
+        <button
+          type="button"
+          class="mf-mini-btn"
+          :disabled="store.selectedMessageIds.length === 0"
+          title="将勾选消息导出为 Markdown 研发纪要"
+          @click="exportSelectionMarkdown"
+        >
+          📝 导出 MD
         </button>
         <button
           type="button"
@@ -542,6 +673,7 @@ onBeforeUnmount(() => {
         {
           'mf-msg-divider-row': msg.kind === 'context_divider',
           'mf-group-bot-tint': isGroupView && msg.senderType === 'bot' && msg.kind !== 'context_divider',
+          'mf-msg-excluded': Boolean(msg.excludeFromContext),
           highlighted: store.highlightedMessageId === msg.id,
           'select-mode': store.isSelectingMessages,
           selected: store.isSelectingMessages && selectedSet.has(msg.id),
@@ -555,7 +687,98 @@ onBeforeUnmount(() => {
       @click="handleMessageRowClick($event, msg)"
     >
       <template v-if="msg.kind === 'context_divider'">
-        <div class="mf-context-divider">
+        <div v-if="msg.summary?.trim()" class="mf-report-card" @click.stop>
+          <div class="mf-report-card-head">
+            <div class="mf-report-card-title">
+              <span>{{ msg.summaryMode === "compact" ? "🗜" : "📋" }}</span>
+              <strong>{{ msg.text || "会议报告" }}</strong>
+              <span v-if="msg.useAsContextAnchor" class="mf-report-anchor-badge">
+                ⚓ 当前上下文锚点
+              </span>
+              <span v-else class="mf-ext-scope-badge">仅文档记录</span>
+            </div>
+            <div class="mf-report-card-actions">
+              <button
+                type="button"
+                class="mf-mini-btn"
+                @click="toggleReportCollapsed(msg.id)"
+              >
+                {{ isReportCollapsed(msg.id) ? "展开" : "收起" }}
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: msg.useAsContextAnchor }"
+                title="切换是否将此报告作为后续对话的上下文锚点"
+                @click="store.toggleReportAnchor(msg.chatId, msg.id)"
+              >
+                {{ msg.useAsContextAnchor ? "⚓ 取消锚点" : "⚓ 设为锚点" }}
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                title="复制报告 Markdown 正文"
+                @click="copyReportSummary(msg.summary || '')"
+              >
+                📋 复制
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                title="导出报告为 .md 文件"
+                @click="store.exportReportToMarkdown(msg)"
+              >
+                📤 .md
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                title="预览并追加到当前项目背景"
+                @click="store.openAppendToProjectBg(msg.chatId, msg.summary || '')"
+              >
+                📌 沉淀背景
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn"
+                title="人工微调报告结论"
+                @click="startEditReport(msg)"
+              >
+                ✏️ 编辑
+              </button>
+              <button
+                type="button"
+                class="mf-mini-btn danger"
+                title="删除此报告卡片"
+                @click="confirmSingleDelete(msg.id)"
+              >
+                🗑
+              </button>
+            </div>
+          </div>
+
+          <div v-if="!isReportCollapsed(msg.id)" class="mf-report-card-body">
+            <template v-if="editingReportId === msg.id">
+              <textarea
+                v-model="editingReportDraft"
+                rows="10"
+                class="mf-textarea-field"
+              />
+              <div class="mf-report-edit-actions">
+                <button type="button" class="mf-mini-btn" @click="editingReportId = null">
+                  取消
+                </button>
+                <button type="button" class="mf-mini-btn primary" @click="saveEditReport(msg)">
+                  保存修订
+                </button>
+              </div>
+            </template>
+            <!-- eslint-disable-next-line vue/no-v-html -->
+            <div v-else class="mf-markdown" v-html="renderMarkdown(msg.summary)" />
+          </div>
+        </div>
+
+        <div v-else class="mf-context-divider">
           <span class="mf-context-divider-line" />
           <span class="mf-context-divider-label">🧹 {{ msg.text }}</span>
           <button
@@ -597,6 +820,15 @@ onBeforeUnmount(() => {
         <div class="mf-bubble-meta">
           <span class="mf-sender-name">{{ msg.senderName }}</span>
           <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
+          <button
+            v-if="msg.excludeFromContext"
+            type="button"
+            class="mf-excluded-badge"
+            title="已排除出 AI 上下文，点击立即恢复"
+            @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
+          >
+            🚫 已排除出上下文
+          </button>
 
           <template v-if="!store.isSelectingMessages">
             <template v-if="singleDeleteConfirmId === msg.id">
@@ -660,7 +892,15 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="mf-msg-action-btn"
-                title="多选批量删除消息"
+                :title="msg.excludeFromContext ? '恢复带入 AI 上下文' : '排除出 AI 上下文（聊天记录仍保留）'"
+                @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
+              >
+                {{ msg.excludeFromContext ? "↩ 恢复" : "🚫 排除" }}
+              </button>
+              <button
+                type="button"
+                class="mf-msg-action-btn"
+                title="多选批量操作"
                 @click.stop="startMultiSelectFrom(msg)"
               >
                 ☑ 多选

@@ -1,9 +1,10 @@
 use crate::AppState;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use tauri::State;
@@ -564,6 +565,199 @@ pub fn record_bot_usage(
     record_bot_usage_to_dir(&state.data_dir, input)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl UsageTotals {
+    fn add_record(&mut self, rec: &LedgerRecord) {
+        self.requests = self.requests.saturating_add(rec.requests.max(1));
+        let inp = rec.input_tokens.unwrap_or(0);
+        let cached = rec.cached_input_tokens.unwrap_or(0);
+        let cache_w = rec.cache_write_tokens.unwrap_or(0);
+        let out = rec.output_tokens.unwrap_or(0);
+        let reas = rec.reasoning_tokens.unwrap_or(0);
+        self.input_tokens = self.input_tokens.saturating_add(inp);
+        self.cached_input_tokens = self.cached_input_tokens.saturating_add(cached);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_w);
+        self.output_tokens = self.output_tokens.saturating_add(out);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(reas);
+        let computed = inp
+            .saturating_add(cached)
+            .saturating_add(cache_w)
+            .saturating_add(out);
+        let added = if computed > 0 {
+            computed
+        } else {
+            rec.total_tokens_provider.unwrap_or(0)
+        };
+        self.total_tokens = self.total_tokens.saturating_add(added);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDailyBucket {
+    pub date: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModelBucket {
+    pub provider: String,
+    pub model: String,
+    pub channel: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageChannelBucket {
+    pub channel: String,
+    pub totals: UsageTotals,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLedgerSummary {
+    pub totals: UsageTotals,
+    pub by_day: Vec<UsageDailyBucket>,
+    pub by_model: Vec<UsageModelBucket>,
+    pub by_channel: Vec<UsageChannelBucket>,
+    pub record_count: u64,
+    pub skipped_lines: u64,
+    pub earliest_ended_at: Option<String>,
+    pub latest_ended_at: Option<String>,
+}
+
+pub fn summarize_ledger_from_dir(
+    data_dir: &Path,
+    range_days: Option<u32>,
+) -> Result<UsageLedgerSummary, String> {
+    let path = data_dir.join(LEDGER_FILE_NAME);
+    if !path.is_file() {
+        return Ok(UsageLedgerSummary::default());
+    }
+    let file = File::open(&path).map_err(|e| format!("读取用量账本失败: {e}"))?;
+    let mut reader = BufReader::new(file);
+
+    let cutoff = range_days
+        .filter(|&d| d > 0)
+        .map(|d| Utc::now() - Duration::days(d as i64));
+
+    let mut summary = UsageLedgerSummary::default();
+    let mut day_map: BTreeMap<String, UsageTotals> = BTreeMap::new();
+    let mut model_map: HashMap<(String, String, String), UsageTotals> = HashMap::new();
+    let mut channel_map: HashMap<String, UsageTotals> = HashMap::new();
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("读取用量账本行失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<LedgerRecord>(trimmed) else {
+            summary.skipped_lines = summary.skipped_lines.saturating_add(1);
+            continue;
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(&rec.ended_at) else {
+            summary.skipped_lines = summary.skipped_lines.saturating_add(1);
+            continue;
+        };
+        let dt_utc = dt.with_timezone(&Utc);
+        if let Some(min_dt) = cutoff {
+            if dt_utc < min_dt {
+                continue;
+            }
+        }
+
+        summary.record_count = summary.record_count.saturating_add(1);
+        summary.totals.add_record(&rec);
+
+        if summary
+            .earliest_ended_at
+            .as_ref()
+            .is_none_or(|cur| rec.ended_at < *cur)
+        {
+            summary.earliest_ended_at = Some(rec.ended_at.clone());
+        }
+        if summary
+            .latest_ended_at
+            .as_ref()
+            .is_none_or(|cur| rec.ended_at > *cur)
+        {
+            summary.latest_ended_at = Some(rec.ended_at.clone());
+        }
+
+        let date_key = dt_utc.format("%Y-%m-%d").to_string();
+        day_map.entry(date_key).or_default().add_record(&rec);
+        model_map
+            .entry((rec.provider.clone(), rec.model.clone(), rec.channel.clone()))
+            .or_default()
+            .add_record(&rec);
+        channel_map
+            .entry(rec.channel.clone())
+            .or_default()
+            .add_record(&rec);
+    }
+
+    summary.by_day = day_map
+        .into_iter()
+        .map(|(date, totals)| UsageDailyBucket { date, totals })
+        .collect();
+
+    let mut by_model: Vec<UsageModelBucket> = model_map
+        .into_iter()
+        .map(|((provider, model, channel), totals)| UsageModelBucket {
+            provider,
+            model,
+            channel,
+            totals,
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| b.totals.requests.cmp(&a.totals.requests))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    summary.by_model = by_model;
+
+    let mut by_channel: Vec<UsageChannelBucket> = channel_map
+        .into_iter()
+        .map(|(channel, totals)| UsageChannelBucket { channel, totals })
+        .collect();
+    by_channel.sort_by(|a, b| b.totals.total_tokens.cmp(&a.totals.total_tokens));
+    summary.by_channel = by_channel;
+
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn get_usage_ledger_summary(
+    state: State<'_, AppState>,
+    range_days: Option<u32>,
+) -> Result<UsageLedgerSummary, String> {
+    summarize_ledger_from_dir(&state.data_dir, range_days)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +1056,71 @@ mod tests {
             assert!(seen.insert(rec.event_id));
         }
         assert_eq!(seen.len(), thread_count * per_thread);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn summarizes_usage_ledger_with_range_filter_and_malformed_line_tolerance() {
+        let dir = temp_test_dir("summarize");
+        let recent_ts = (Utc::now() - Duration::hours(2))
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+        let old_ts = (Utc::now() - Duration::days(20))
+            .to_rfc3339_opts(SecondsFormat::Secs, true);
+
+        let rec1 = LedgerRecord::new(
+            "api:s1".into(),
+            recent_ts.clone(),
+            "direct_api".into(),
+            "deepseek".into(),
+            "deepseek-chat".into(),
+            Some(&NormalizedUsage {
+                input_tokens: Some(400),
+                cached_input_tokens: Some(600),
+                cache_write_tokens: None,
+                output_tokens: Some(120),
+                reasoning_tokens: Some(40),
+                total_tokens_provider: Some(1120),
+            }),
+            1,
+        );
+        let rec2 = LedgerRecord::new(
+            "bot:s2".into(),
+            old_ts,
+            "subscription".into(),
+            "opencode".into(),
+            "claude-sonnet-4".into(),
+            Some(&NormalizedUsage {
+                input_tokens: Some(200),
+                cached_input_tokens: Some(100),
+                cache_write_tokens: Some(50),
+                output_tokens: Some(80),
+                reasoning_tokens: None,
+                total_tokens_provider: Some(430),
+            }),
+            1,
+        );
+        append_record(&dir, &rec1).unwrap();
+        append_record(&dir, &rec2).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join(LEDGER_FILE_NAME))
+            .unwrap();
+        writeln!(f, "{{corrupted json line").unwrap();
+
+        let all = summarize_ledger_from_dir(&dir, None).unwrap();
+        assert_eq!(all.record_count, 2);
+        assert_eq!(all.skipped_lines, 1);
+        assert_eq!(all.totals.requests, 2);
+        assert_eq!(all.totals.input_tokens, 600);
+        assert_eq!(all.totals.cached_input_tokens, 700);
+        assert_eq!(all.totals.output_tokens, 200);
+        assert_eq!(all.totals.total_tokens, 1550);
+        assert_eq!(all.by_model.len(), 2);
+
+        let last_7d = summarize_ledger_from_dir(&dir, Some(7)).unwrap();
+        assert_eq!(last_7d.record_count, 1);
+        assert_eq!(last_7d.totals.total_tokens, 1120);
 
         let _ = fs::remove_dir_all(&dir);
     }
