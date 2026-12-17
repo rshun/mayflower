@@ -34,6 +34,16 @@ const groupRefreshing = reactive<Record<string, boolean>>({});
 const groupPickerErrors = reactive<Record<string, string>>({});
 
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
+const activeBotIsOpenCodeBuild = computed(
+  () =>
+    activeApiBot.value?.api?.provider === "opencode" &&
+    activeApiBot.value.api.directMode === "build",
+);
+const groupOpenCodeBuildBots = computed(() =>
+  groupApiBots.value.filter(
+    (b) => b.api.provider === "opencode" && b.api.directMode === "build",
+  ),
+);
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
 const activeResolvedModel = computed(() => {
@@ -395,10 +405,13 @@ onBeforeUnmount(() => {
           <span v-else class="mf-pill-subtle">127.0.0.1:{{ store.activeBot.port }}</span>
         </div>
         <div v-if="store.activeBot.api" class="mf-header-sub">
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
           {{
-            isDirect(store.activeBot.api.provider)
-              ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
-              : "文字与所选附件会发送至模型服务商，可能产生费用"
+            activeBotIsOpenCodeBuild
+              ? "OpenCode 将在已绑定的项目目录中运行（受项目写锁与 CLI 权限控制）"
+              : isDirect(store.activeBot.api.provider)
+                ? "本机 CLI 只读/Plan 模式（可复用全局 Skill/MCP），可能联网或消耗额度"
+                : "文字与所选附件会发送至模型服务商，可能产生费用"
           }}
         </div>
         <div v-else class="mf-header-sub">独立私聊上下文，与群组及其他 Bot 完全隔离</div>
@@ -608,9 +621,15 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="store.activeBot?.api" class="mf-header-sub">
+          <span v-if="activeBotIsOpenCodeBuild" class="mf-writable-badge">⚠ 可写模式 (build)</span>
           <span>
             {{ displayBotModeLabel(store.activeBot.api) }} ·
             {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }} · 仅发送本话题近期对话
+          </span>
+        </div>
+        <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
+          <span class="mf-writable-badge">
+            ⚠ 可写模式 (build): {{ groupOpenCodeBuildBots.map((b) => b.name).join("、") }}
           </span>
         </div>
       </template>

@@ -5,7 +5,9 @@ import {
   apiTurns,
   buildAttachmentTextBlock,
   buildSkillSystemSection,
+  clampMessageFontSize,
   clampUiZoom,
+  clampUiZoomPercent,
   computeAutoZoom,
   dedupeAttachmentBlocksInTurns,
   directEngines,
@@ -442,4 +444,37 @@ test("buildSkillSystemSection injects active skill content and deduplicates inde
   assert.ok(text.includes("- `deploy-check`: Verify release"));
   assert.ok(!text.includes("- `code-review`:"));
   assert.equal(buildSkillSystemSection({ autoIndexSkills: [], activeSkills: [] }), "");
+});
+
+test("OpenCode directMode label/validation and zoom/font clamps work cleanly", () => {
+  assert.equal(
+    displayBotModeLabel({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "plan" }),
+    "直连",
+  );
+  assert.equal(
+    displayBotModeLabel({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "build" }),
+    "直连 · 可写(build)",
+  );
+  assert.equal(
+    apiProfileError({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "build" }),
+    "",
+  );
+  assert.notEqual(
+    apiProfileError({ provider: "codex", keyEnv: "", model: "", handle: "codex-cli", directMode: "build" }),
+    "",
+  );
+  assert.notEqual(
+    apiProfileError({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "invalid" }),
+    "",
+  );
+
+  assert.equal(clampUiZoomPercent(50), 85);
+  assert.equal(clampUiZoomPercent(123.6), 124);
+  assert.equal(clampUiZoomPercent(200), 150);
+  assert.equal(clampUiZoomPercent(Number.NaN), 100);
+
+  assert.equal(clampMessageFontSize(8), 12);
+  assert.equal(clampMessageFontSize(16.4), 16);
+  assert.equal(clampMessageFontSize(30), 24);
+  assert.equal(clampMessageFontSize(Number.NaN), 14);
 });

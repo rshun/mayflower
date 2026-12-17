@@ -31,6 +31,35 @@ pub(super) fn sanitize_model(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_owned()))
 }
 
+pub(super) fn sanitize_direct_mode(
+    provider: &str,
+    raw: Option<&str>,
+) -> Result<&'static str, String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    match trimmed {
+        "" | "plan" => Ok("plan"),
+        "build" => {
+            if provider == "opencode" {
+                Ok("build")
+            } else {
+                Err("仅 OpenCode 直连支持 build 可写模式".into())
+            }
+        }
+        _ => Err("直连执行模式无效（仅允许 plan 或 build）".into()),
+    }
+}
+
+fn validate_direct_mode_work_dir(
+    provider: &str,
+    direct_mode: &str,
+    bound_work_dir: Option<&Path>,
+) -> Result<(), String> {
+    if provider == "opencode" && direct_mode == "build" && bound_work_dir.is_none() {
+        return Err("OpenCode 可写模式（build）要求当前话题所属项目已绑定有效工作目录".into());
+    }
+    Ok(())
+}
+
 fn is_allowed_env_for_provider(provider: &str, upper_name: &str) -> bool {
     let prefixes: &[&str] = match provider {
         "codex" => &["OPENAI_", "CODEX_"],
@@ -211,6 +240,7 @@ struct DirectRunOptions<'a> {
     model: Option<&'a str>,
     images: &'a [PathBuf],
     strict_readonly_fallback: bool,
+    direct_mode: &'a str,
 }
 
 fn build_direct_prompt(
@@ -470,7 +500,8 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             cmd.arg("-p");
         }
         "opencode" => {
-            cmd.args(["run", "--format", "json", "--agent", "plan"])
+            let agent_mode = sanitize_direct_mode("opencode", Some(opts.direct_mode))?;
+            cmd.args(["run", "--format", "json", "--agent", agent_mode])
                 .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
             if opts.v2 {
                 cmd.arg("--standalone");
@@ -1277,9 +1308,11 @@ pub(super) fn run(
     validate_direct_turns(messages)?;
     let provider = profile.provider.as_str();
     let model = sanitize_model(&profile.model)?;
+    let direct_mode = sanitize_direct_mode(provider, profile.direct_mode.as_deref())?;
     let bin = executable(provider)?;
     let temp_dir = cli_work_dir(provider)?;
     let bound_work_dir = resolve_exec_work_dir(work_dir);
+    validate_direct_mode_work_dir(provider, direct_mode, bound_work_dir.as_deref())?;
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
@@ -1288,6 +1321,7 @@ pub(super) fn run(
         model: model.as_deref(),
         images: &temp_images.0,
         strict_readonly_fallback: false,
+        direct_mode,
     };
     match execute_direct_attempt(
         &bin,
@@ -1317,6 +1351,7 @@ pub(super) fn run(
                 model: model.as_deref(),
                 images: &temp_images.0,
                 strict_readonly_fallback: true,
+                direct_mode: "plan",
             };
             match execute_direct_attempt(
                 &bin,
@@ -1370,6 +1405,7 @@ mod tests {
                     model: Some("demo-model"),
                     images: &[],
                     strict_readonly_fallback: fallback,
+                    direct_mode: "plan",
                 };
                 configure(&mut cmd, name, &opts).unwrap();
                 let args = cmd
@@ -1407,6 +1443,7 @@ mod tests {
                 model: None,
                 images: &img_list,
                 strict_readonly_fallback: false,
+                direct_mode: "plan",
             },
         )
         .unwrap();
@@ -1425,6 +1462,7 @@ mod tests {
                 model: None,
                 images: &[],
                 strict_readonly_fallback: false,
+                direct_mode: "plan",
             },
         )
         .unwrap();
@@ -1435,6 +1473,37 @@ mod tests {
         assert!(v2_args.contains(&"--standalone"));
         assert!(!v2_args.contains(&"-m"));
         assert!(executable("cmd").is_err());
+
+        assert_eq!(sanitize_direct_mode("opencode", None).unwrap(), "plan");
+        assert_eq!(
+            sanitize_direct_mode("opencode", Some("build")).unwrap(),
+            "build"
+        );
+        assert!(sanitize_direct_mode("opencode", Some("admin")).is_err());
+        assert!(sanitize_direct_mode("codex", Some("build")).is_err());
+        assert!(validate_direct_mode_work_dir("opencode", "build", None).is_err());
+        assert!(
+            validate_direct_mode_work_dir("opencode", "build", Some(Path::new("."))).is_ok()
+        );
+
+        let mut oc_build = Command::new("unused");
+        configure(
+            &mut oc_build,
+            "opencode",
+            &DirectRunOptions {
+                v2: true,
+                model: None,
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "build",
+            },
+        )
+        .unwrap();
+        let oc_build_args = oc_build
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(oc_build_args.windows(2).any(|w| w == ["--agent", "build"]));
     }
 
     #[test]

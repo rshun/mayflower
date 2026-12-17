@@ -104,7 +104,11 @@ onBeforeUnmount(() => {
 
       <div class="mf-workspace-body">
         <div class="mf-chat-column">
-          <MessageList />
+          <MessageList
+            @open-bot-modal="openBotModal()"
+            @open-project-modal="openProjectModal()"
+            @open-import-projects="importModalOpen = true"
+          />
           <Composer />
         </div>
         <SearchDrawer :open="searchOpen" @close="searchOpen = false" />

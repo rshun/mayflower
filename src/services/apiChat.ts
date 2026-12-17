@@ -250,7 +250,10 @@ export function validateBaseUrl(raw?: string): string {
   return "";
 }
 
-export function displayBotModeLabel(profile: ApiProfile): "直连" | "API" {
+export function displayBotModeLabel(profile: ApiProfile): string {
+  if (profile.provider === "opencode" && profile.directMode === "build") {
+    return "直连 · 可写(build)";
+  }
   return isDirect(profile.provider) ? "直连" : "API";
 }
 
@@ -315,6 +318,12 @@ export function apiProfileError(
 ): string {
   if (!/^[a-z][a-z0-9_-]{1,31}$/.test(profile.handle)) {
     return "点名标识用 2–32 位小写字母、数字、下划线或短横线，首位为字母";
+  }
+  if (profile.directMode !== undefined && profile.directMode !== "plan" && profile.directMode !== "build") {
+    return "直连执行模式仅支持 plan 或 build";
+  }
+  if (profile.directMode === "build" && profile.provider !== "opencode") {
+    return "仅 OpenCode 直连支持 build 可写模式";
   }
   if (isDirect(profile.provider)) {
     return validateDirectModel(profile.model);
@@ -420,6 +429,16 @@ export interface ApiTurnPayload {
 export function clampUiZoom(scale: number): number {
   if (!Number.isFinite(scale)) return 1.0;
   return Math.round(Math.min(1.5, Math.max(0.85, scale)) * 100) / 100;
+}
+
+export function clampUiZoomPercent(percent: number): number {
+  if (!Number.isFinite(percent)) return 100;
+  return Math.round(Math.min(150, Math.max(85, percent)));
+}
+
+export function clampMessageFontSize(px: number): number {
+  if (!Number.isFinite(px)) return 14;
+  return Math.round(Math.min(24, Math.max(12, px)));
 }
 
 export function computeAutoZoom(metrics: WindowZoomMetrics): number {

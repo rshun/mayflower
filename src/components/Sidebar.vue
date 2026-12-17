@@ -125,6 +125,14 @@ const totalPrivateUnread = computed(() =>
   store.bots.reduce((sum, bot) => sum + privateUnread(bot.id), 0),
 );
 
+const groupTotalUnread = computed(() => {
+  const gid = store.group.id;
+  return store.requirements.reduce(
+    (sum, r) => sum + (r.groupId === gid ? store.unreadByChat[r.chatId] || 0 : 0),
+    store.unreadByChat[gid] || 0,
+  );
+});
+
 async function openInScope(scope: string, action: "new" | "import", project?: ProjectItem) {
   if (store.projectScope !== scope) {
     if (scope.startsWith("dm:")) await store.selectDM(scope.slice(3));
@@ -148,14 +156,9 @@ function privateUnread(botId: string): number {
 }
 
 function handleProjectHeaderClick(projectId: string): void {
-  if (openProjectMenuId.value === projectId) {
-    openProjectMenuId.value = null;
-    confirmingDeleteProjId.value = null;
-  } else {
-    openProjectMenuId.value = projectId;
-    confirmingDeleteProjId.value = null;
-    collapsedProjects.value[projectId] = false;
-  }
+  toggleProjectCollapse(projectId);
+  openProjectMenuId.value = null;
+  confirmingDeleteProjId.value = null;
   iconPickerTarget.value = null;
 }
 
@@ -467,27 +470,25 @@ function statusBadgeLabel(status: RequirementStatus): string {
       <div v-if="!bot || !foldedBots[scope]" :class="{ 'mf-private-projects': bot }">
       <div
         class="mf-section-header"
-        :title="!bot ? '右键点击可配置群组预设、项目背景、共享群上下文、导出 JSON 与群内 Bot' : undefined"
+        :class="{ clickable: !bot }"
+        :title="!bot ? '左击展开/收起群聊项目，右击打开群聊设置菜单' : undefined"
+        @click="!bot && store.toggleGroupFolded()"
         @contextmenu.prevent="!bot && openGroupContextMenu($event)"
       >
         <span v-if="bot" class="mf-group-name">私聊项目</span>
         <span v-else class="mf-group-title">
+          <span class="mf-section-chevron">{{ store.groupFolded ? "▸" : "▾" }}</span>
           <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
-          <button
-            type="button"
-            class="mf-mode-chip clickable"
-            title="点击管理群成员"
-            @click="emit('open-group-modal')"
-          >
-            @点名 · {{ store.groupBots.length }}
-          </button>
+          <span v-if="store.groupFolded && groupTotalUnread > 0" class="mf-unread-pill">
+            {{ groupTotalUnread }}
+          </span>
         </span>
-        <div class="mf-header-actions">
+        <div class="mf-header-actions" @click.stop>
           <button
             type="button"
             class="mf-mini-btn"
             title="读取并导入本机现有 AI 项目（Claude / Codex / 代码目录）"
-            @click="openInScope(scope, 'import')"
+            @click.stop="openInScope(scope, 'import')"
           >
             📥 导入
           </button>
@@ -495,19 +496,19 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-mini-btn"
             title="新建工作项目"
-            @click="openInScope(scope, 'new')"
+            @click.stop="openInScope(scope, 'new')"
           >
             + 项目
           </button>
         </div>
       </div>
 
-      <div class="mf-tree">
+      <div v-if="bot || !store.groupFolded" class="mf-tree">
         <div v-for="proj in projects" :key="proj.id" class="mf-project-node">
           <div
             class="mf-project-header"
             :class="{ 'menu-open': openProjectMenuId === proj.id }"
-            title="点击展开项目操作（归档 / 导出 JSON / 删除 / 设置）"
+            title="左击展开/收起话题，右击或点击右侧 ⋯ 打开项目菜单"
             @click="handleProjectHeaderClick(proj.id)"
             @contextmenu.prevent="toggleProjectMenu(proj.id)"
           >

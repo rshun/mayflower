@@ -15,6 +15,12 @@ import type { BotConfig, ChatMessage } from "@/types/workbench";
 import { copyCodeFromButton, renderMarkdown, renderStreamingMarkdown } from "@/utils/markdown";
 import { formatBytes, formatTime } from "@/utils/id";
 
+const emit = defineEmits<{
+  (e: "open-bot-modal"): void;
+  (e: "open-project-modal"): void;
+  (e: "open-import-projects"): void;
+}>();
+
 const store = useWorkbenchStore();
 const containerRef = ref<HTMLElement | null>(null);
 const stickToBottom = ref(true);
@@ -442,7 +448,50 @@ onBeforeUnmount(() => {
       <button type="button" class="mf-mini-btn" @click="loadOlderWindow">加载更早消息</button>
     </div>
 
-    <div v-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
+    <div v-if="!store.activeTarget && store.activeProgressList.length === 0" class="mf-empty-chat">
+      <div class="mf-empty-emblem">
+        <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M4.5 15.2h15l-2.1 3.6H6.8l-2.3-3.6Z"
+            fill="currentColor"
+            fill-opacity="0.28"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M4 20.5c2 .8 4-.8 6 0s4-.8 6 0 2.7-.4 4-.2"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+      </div>
+      <div class="mf-empty-title">欢迎使用 Mayflower 工作台</div>
+      <div class="mf-empty-sub">
+        当前工作台尚未选中会话。你可以先扫描本机 Bot / 添加 API 或直连 CLI，或新建、导入代码项目开始协作。
+      </div>
+      <div class="mf-empty-actions">
+        <button type="button" class="mf-btn primary" @click="emit('open-bot-modal')">
+          ➕ 添加 Bot
+        </button>
+        <button type="button" class="mf-btn" @click="emit('open-project-modal')">
+          📁 新建项目
+        </button>
+        <button type="button" class="mf-btn" @click="emit('open-import-projects')">
+          📥 扫描 / 导入项目
+        </button>
+      </div>
+    </div>
+
+    <div v-else-if="renderedMessages.length === 0 && store.activeProgressList.length === 0 && isFilterActive" class="mf-empty-chat">
       <div class="mf-empty-title">当前筛选的 AI 暂无回复</div>
       <div class="mf-empty-sub">可在右上角「只看 AI」切换其他 AI、勾选「含我的提问」，或恢复查看全部消息。</div>
       <button type="button" class="mf-btn primary" @click="resetAiFilter">显示全部消息</button>

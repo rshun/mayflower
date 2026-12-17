@@ -15,6 +15,8 @@ const skillSearch = ref("");
 const mcpPathInput = ref("");
 const probingServer = reactive<Record<string, boolean>>({});
 const expandedMcpTools = reactive<Record<string, boolean>>({});
+const zoomPercentDraft = ref<string>("100");
+const fontSizeDraft = ref<string>("14");
 
 const filteredSkills = computed(() => {
   const q = skillSearch.value.trim().toLowerCase();
@@ -39,6 +41,8 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
+      zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
+      fontSizeDraft.value = String(store.messageFontSize);
       mcpPathInput.value = store.extensionsConfig.mcpConfigPath;
       void store.refreshExtensions(store.activeProject?.workDir).then(() => {
         mcpPathInput.value = store.extensionsConfig.mcpConfigPath;
@@ -46,6 +50,40 @@ watch(
     }
   },
 );
+
+watch(
+  () => store.effectiveUiZoom,
+  (zoom) => {
+    zoomPercentDraft.value = String(Math.round(zoom * 100));
+  },
+);
+
+watch(
+  () => store.messageFontSize,
+  (px) => {
+    fontSizeDraft.value = String(px);
+  },
+);
+
+async function commitZoomInput(): Promise<void> {
+  const parsed = Number(zoomPercentDraft.value.trim());
+  if (!Number.isFinite(parsed)) {
+    zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
+    return;
+  }
+  await store.setManualUiZoomPercent(parsed);
+  zoomPercentDraft.value = String(Math.round(store.effectiveUiZoom * 100));
+}
+
+async function commitFontSizeInput(): Promise<void> {
+  const parsed = Number(fontSizeDraft.value.trim());
+  if (!Number.isFinite(parsed)) {
+    fontSizeDraft.value = String(store.messageFontSize);
+    return;
+  }
+  await store.setMessageFontSize(parsed);
+  fontSizeDraft.value = String(store.messageFontSize);
+}
 
 async function switchTheme(mode: ThemeMode): Promise<void> {
   if (store.themeMode === mode) return;
@@ -248,12 +286,29 @@ onBeforeUnmount(() => {
         <section class="mf-settings-section">
           <div class="mf-settings-row">
             <div>
-              <div class="mf-settings-section-title">字体大小与界面缩放</div>
-              <div class="mf-muted">支持快捷键 Ctrl++ / Ctrl+- / Ctrl+0 随时调节</div>
+              <div class="mf-settings-section-title">界面缩放比例（%）</div>
+              <div class="mf-muted">范围 85–150%，支持手工输入或 Ctrl++ / Ctrl+- / Ctrl+0</div>
             </div>
             <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="界面缩放设置">
               <button type="button" title="缩小 (Ctrl+-)" @click="store.adjustUiZoom(-0.05)">
                 A-
+              </button>
+              <label class="mf-zoom-input-wrap" title="输入 85–150 后按回车或失焦生效">
+                <input
+                  v-model="zoomPercentDraft"
+                  type="number"
+                  min="85"
+                  max="150"
+                  step="5"
+                  class="mf-zoom-number-input"
+                  aria-label="界面缩放百分比"
+                  @keydown.enter.prevent="commitZoomInput"
+                  @blur="commitZoomInput"
+                />
+                <span class="mf-zoom-unit">%</span>
+              </label>
+              <button type="button" title="放大 (Ctrl++)" @click="store.adjustUiZoom(0.05)">
+                A+
               </button>
               <button
                 type="button"
@@ -265,10 +320,52 @@ onBeforeUnmount(() => {
                 "
                 @click="store.resetUiZoomAuto()"
               >
-                {{ Math.round(store.effectiveUiZoom * 100) }}%{{ store.uiZoomMode === "auto" ? " · 自动" : "" }}
+                自动
               </button>
-              <button type="button" title="放大 (Ctrl++)" @click="store.adjustUiZoom(0.05)">
-                A+
+            </div>
+          </div>
+
+          <div class="mf-settings-row mf-settings-row-sub">
+            <div>
+              <div class="mf-settings-section-title">消息正文字号（px）</div>
+              <div class="mf-muted">范围 12–24px，作用于消息内容与输入框</div>
+            </div>
+            <div class="mf-theme-switch mf-zoom-control" role="group" aria-label="消息正文字号设置">
+              <button
+                type="button"
+                title="减小字号"
+                @click="store.setMessageFontSize(store.messageFontSize - 1)"
+              >
+                -
+              </button>
+              <label class="mf-zoom-input-wrap" title="输入 12–24 后按回车或失焦生效">
+                <input
+                  v-model="fontSizeDraft"
+                  type="number"
+                  min="12"
+                  max="24"
+                  step="1"
+                  class="mf-zoom-number-input"
+                  aria-label="消息正文字号"
+                  @keydown.enter.prevent="commitFontSizeInput"
+                  @blur="commitFontSizeInput"
+                />
+                <span class="mf-zoom-unit">px</span>
+              </label>
+              <button
+                type="button"
+                title="增大字号"
+                @click="store.setMessageFontSize(store.messageFontSize + 1)"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                :class="{ active: store.messageFontSize === 14 }"
+                title="恢复默认 14px"
+                @click="store.setMessageFontSize(14)"
+              >
+                默认
               </button>
             </div>
           </div>
