@@ -142,17 +142,6 @@ import {
   startLocalBot,
 } from "@/utils/nativeBridge";
 import {
-  buildBotHandleLookup,
-  buildProjectExportV2,
-  buildTopicExportV1,
-  dedupeTitle,
-  extractRepoHint,
-  materializeImportedMessages,
-  parseTransferBundle,
-  remapModelOverridesToLocalBots,
-  serializeTransferBundle,
-  type ParsedProjectImport,
-} from "@/services/transfer";
   BotConnection,
   checkBotUpgrade,
   restartBot,
