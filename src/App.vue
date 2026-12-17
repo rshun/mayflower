@@ -18,6 +18,7 @@ import ExternalSendConfirmModal from "@/components/ExternalSendConfirmModal.vue"
 import QuickSwitchModal from "@/components/QuickSwitchModal.vue";
 import SettingsModal from "@/components/SettingsModal.vue";
 import PromptPresetModal, { type PresetModalTarget } from "@/components/PromptPresetModal.vue";
+import AppContextMenu from "@/components/AppContextMenu.vue";
 
 const store = useWorkbenchStore();
 
@@ -146,5 +147,6 @@ onBeforeUnmount(() => {
     />
 
     <div v-if="store.toastMessage" class="mf-toast">{{ store.toastMessage }}</div>
+    <AppContextMenu />
   </div>
 </template>

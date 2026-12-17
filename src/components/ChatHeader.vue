@@ -233,9 +233,12 @@ async function refreshActiveBotModels(): Promise<void> {
     const models = await listApiModels(bot.api);
     await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
-      modelPickerError.value = isDirect(bot.api.provider)
-        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-        : "接口未返回可用模型列表，请手动输入模型 ID";
+      modelPickerError.value =
+        bot.api.provider === "codex"
+          ? "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先运行一次 codex 或手动输入"
+          : isDirect(bot.api.provider)
+            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+            : "接口未返回可用模型列表，请手动输入模型 ID";
     }
   } catch (err) {
     modelPickerError.value = err instanceof Error ? err.message : String(err);
@@ -281,9 +284,12 @@ async function refreshGroupBotModels(bot: BotConfig): Promise<void> {
     const models = await listApiModels(bot.api);
     await store.updateBotCachedModels(bot.id, models);
     if (models.length === 0) {
-      groupPickerErrors[bot.id] = isDirect(bot.api.provider)
-        ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
-        : "未返回模型列表，请手动输入";
+      groupPickerErrors[bot.id] =
+        bot.api.provider === "codex"
+          ? "未找到本机 Codex 模型缓存，请先运行一次 codex 或手动输入"
+          : isDirect(bot.api.provider)
+            ? "当前 CLI 暂不支持枚举模型，可手动输入或留空用默认模型"
+            : "未返回模型列表，请手动输入";
     }
   } catch (err) {
     groupPickerErrors[bot.id] = err instanceof Error ? err.message : String(err);
@@ -343,7 +349,6 @@ onBeforeUnmount(() => {
               <div class="mf-model-popover-head">
                 <span>切换模型</span>
                 <button
-                  v-if="store.activeBot.api.provider !== 'codex'"
                   type="button"
                   class="mf-mini-btn"
                   :disabled="refreshingModels"
@@ -452,7 +457,6 @@ onBeforeUnmount(() => {
                     ↩ 恢复继承
                   </button>
                   <button
-                    v-if="store.activeBot.api.provider !== 'codex'"
                     type="button"
                     class="mf-mini-btn"
                     :disabled="refreshingModels"
@@ -541,7 +545,6 @@ onBeforeUnmount(() => {
                         ↩ 继承
                       </button>
                       <button
-                        v-if="gb.api.provider !== 'codex'"
                         type="button"
                         class="mf-mini-btn"
                         :disabled="groupRefreshing[gb.id]"

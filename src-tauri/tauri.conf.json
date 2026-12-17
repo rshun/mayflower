@@ -18,7 +18,8 @@
         "minWidth": 960,
         "minHeight": 640,
         "center": true,
-        "resizable": true
+        "resizable": true,
+        "additionalBrowserArgs": "--disable-features=msEdgeMiniMenu,msWebOOUI,msPdfOOUI"
       }
     ],
     "security": {

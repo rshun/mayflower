@@ -482,6 +482,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
         _ => return Err("未知 CLI".into()),
     }
     scrub_foreign_env(cmd, provider);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1065,10 +1066,84 @@ fn parse_opencode_models(raw: &str) -> Vec<String> {
     out
 }
 
+const MAX_CODEX_MODELS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CODEX_MODELS_COUNT: usize = 200;
+
+fn codex_models_cache_path() -> Option<PathBuf> {
+    if let Some(codex_home) = env::var_os("CODEX_HOME") {
+        let p = PathBuf::from(codex_home);
+        if p.is_absolute() {
+            return Some(p.join("models_cache.json"));
+        }
+    }
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    let p = PathBuf::from(home);
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    Some(p.join(".codex").join("models_cache.json"))
+}
+
+fn parse_codex_models_cache(raw: &str) -> Result<Vec<String>, String> {
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let root: Value =
+        serde_json::from_str(clean).map_err(|_| "Codex 本地模型缓存 JSON 解析失败".to_string())?;
+    let Some(items) = root.get("models").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut ranked: Vec<(i64, usize, String)> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let visible = match item.get("visibility").and_then(Value::as_str) {
+            Some(v) => v.trim().eq_ignore_ascii_case("list"),
+            None => true,
+        };
+        if !visible {
+            continue;
+        }
+        let raw_slug = item.get("slug").and_then(Value::as_str).unwrap_or_default();
+        let Ok(Some(slug)) = sanitize_model(raw_slug) else {
+            continue;
+        };
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        ranked.push((priority, idx, slug));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, _, slug) in ranked {
+        push_unique(&mut out, &mut seen, &slug);
+        if out.len() >= MAX_CODEX_MODELS_COUNT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn list_codex_models_from_cache() -> Result<Vec<String>, String> {
+    let Some(path) = codex_models_cache_path() else {
+        return Ok(Vec::new());
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return Ok(Vec::new());
+    };
+    if !meta.is_file() {
+        return Ok(Vec::new());
+    }
+    if meta.len() > MAX_CODEX_MODELS_CACHE_BYTES {
+        return Err("Codex 本地模型缓存体积过大，已跳过读取".into());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| "读取 Codex 本地模型缓存失败，请检查文件权限".to_string())?;
+    parse_codex_models_cache(&raw)
+}
+
 pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
     let bin = executable(provider)?;
     if provider == "codex" {
-        return Ok(Vec::new());
+        return list_codex_models_from_cache();
     }
     let cwd = cli_work_dir(provider)?;
     let mut cmd = Command::new(bin);
@@ -1492,6 +1567,26 @@ mod tests {
             parse_opencode_models(oc_raw),
             vec!["openai/gpt-5", "anthropic/claude-sonnet-4"]
         );
+    }
+
+    #[test]
+    fn parses_codex_models_cache_by_visibility_and_priority() {
+        let bom_raw = "\u{feff}{\"models\":[
+            {\"slug\":\"gpt-5-low\",\"visibility\":\"list\",\"priority\":10},
+            {\"slug\":\"internal-hidden\",\"visibility\":\"hide\",\"priority\":0},
+            {\"slug\":\"gpt-5-top\",\"visibility\":\"LIST\",\"priority\":1},
+            {\"slug\":\"--bad-flag\",\"visibility\":\"list\",\"priority\":0},
+            {\"slug\":\"gpt-5-top\",\"visibility\":\"list\",\"priority\":2},
+            {\"slug\":\"gpt-5-default\"}
+        ]}";
+        assert_eq!(
+            parse_codex_models_cache(bom_raw).unwrap(),
+            vec!["gpt-5-top", "gpt-5-low", "gpt-5-default"]
+        );
+        assert!(parse_codex_models_cache("{\"models\":[]}")
+            .unwrap()
+            .is_empty());
+        assert!(parse_codex_models_cache("{invalid").is_err());
     }
 
     #[test]

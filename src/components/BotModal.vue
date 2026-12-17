@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import IconPickerPopover from "@/components/IconPickerPopover.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { ApiProfile, BotConfig } from "@/types/workbench";
 import {
@@ -36,6 +37,7 @@ const enabled = ref(true);
 const testResult = ref<string | null>(null);
 const testing = ref(false);
 const fetchingModels = ref(false);
+const avatarPickerOpen = ref(false);
 
 const mode = ref<"local" | ApiProfile["provider"]>("local");
 const direct = computed(() => isDirect(mode.value));
@@ -89,6 +91,7 @@ const profile = computed<ApiProfile | undefined>(() => {
 
 function applyPreset(): void {
   testResult.value = null;
+  avatarPickerOpen.value = false;
   candidateModels.value = [];
   secretInput.value = "";
   urlChangeConfirmed.value = false;
@@ -147,8 +150,10 @@ watch(
       }
       tempSecretWritten.value = false;
       secretInput.value = "";
+      avatarPickerOpen.value = false;
       return;
     }
+    avatarPickerOpen.value = false;
     testResult.value = null;
     secretInput.value = "";
     tempSecretWritten.value = false;
@@ -240,9 +245,14 @@ async function handleFetchModels(): Promise<void> {
     const models = await listApiModels(profile.value);
     candidateModels.value = models;
     if (models.length === 0) {
-      testResult.value = direct.value
-        ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
-        : "接口未返回可用模型，请手动输入模型 ID";
+      if (mode.value === "codex") {
+        testResult.value =
+          "未找到本机 Codex 模型缓存（~/.codex/models_cache.json），请先在终端运行一次 codex 或手动填写模型 ID";
+      } else {
+        testResult.value = direct.value
+          ? "当前 CLI 暂不支持自动枚举模型，请手动填写或留空使用 CLI 默认模型"
+          : "接口未返回可用模型，请手动输入模型 ID";
+      }
     } else {
       if (!direct.value && !model.value.trim()) {
         model.value = models[0];
@@ -358,7 +368,25 @@ async function handleDelete(): Promise<void> {
         <div class="mf-field-grid">
           <div class="mf-field">
             <label>头像 Emoji</label>
-            <input v-model="avatar" type="text" class="mf-input" maxlength="4" />
+            <div class="mf-avatar-field-row">
+              <button
+                type="button"
+                class="mf-avatar-pick-btn"
+                title="点击从图标库选择头像"
+                :aria-expanded="avatarPickerOpen"
+                @click="avatarPickerOpen = !avatarPickerOpen"
+              >
+                <span>{{ avatar.trim() || "🤖" }}</span>
+                <span class="mf-avatar-pick-caret">▾</span>
+              </button>
+              <input
+                v-model="avatar"
+                type="text"
+                class="mf-input mf-avatar-input"
+                maxlength="4"
+                placeholder="🤖"
+              />
+            </div>
           </div>
           <div class="mf-field">
             <label>主题色</label>
@@ -374,6 +402,20 @@ async function handleDelete(): Promise<void> {
           </div>
         </div>
 
+        <IconPickerPopover
+          v-if="avatarPickerOpen"
+          title="选择 Bot 头像"
+          :selected="avatar"
+          default-category="dev"
+          @select="
+            (ic) => {
+              avatar = ic;
+              avatarPickerOpen = false;
+            }
+          "
+          @close="avatarPickerOpen = false"
+        />
+
         <!-- Direct CLI Mode -->
         <template v-if="direct">
           <div class="mf-field">
@@ -386,7 +428,6 @@ async function handleDelete(): Promise<void> {
                 placeholder="留空则沿用本机 CLI 默认模型"
               />
               <button
-                v-if="mode !== 'codex'"
                 type="button"
                 class="mf-mini-btn"
                 :disabled="fetchingModels"

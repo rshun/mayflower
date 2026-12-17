@@ -2731,6 +2731,45 @@ select {
   gap: 10px;
 }
 
+.mf-avatar-field-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mf-avatar-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 37px;
+  min-width: 48px;
+  padding: 0 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 17px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.mf-avatar-pick-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mf-avatar-pick-caret {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.mf-avatar-input {
+  min-width: 0;
+  text-align: center;
+}
+
 .mf-project-title-row {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr);
@@ -4287,9 +4326,19 @@ select {
   text-align: left;
 }
 
-.mf-context-menu-item:hover {
+.mf-context-menu-item:hover:not(:disabled) {
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+
+.mf-context-menu-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.mf-context-menu-app {
+  z-index: 260;
+  min-width: 176px;
 }
 
 .mf-context-menu-state {
