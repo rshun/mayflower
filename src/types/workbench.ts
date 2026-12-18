@@ -72,6 +72,7 @@ export interface SyncDeviceState {
   shareGroupContextByChat?: Record<string, boolean>;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   promptPresets?: SystemPromptPreset[];
 }
@@ -214,6 +215,8 @@ export interface SystemPromptPreset {
   prompt: string;
 }
 
+export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh";
+
 export interface ApiProfile {
   provider:
     | "deepseek"
@@ -235,6 +238,7 @@ export interface ApiProfile {
   systemPrompt?: string;
   directMode?: "plan" | "build";
   thinkingBudget?: number;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export interface BotConfig {
@@ -516,6 +520,7 @@ export interface PersistedWorkbenchState {
   messageFontSize?: number;
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
+  topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
   peerReplyContextPolicy?: PeerReplyContextPolicy;
   peerReplyPolicyByChat?: Record<string, PeerReplyContextPolicy>;
   contextBudgetPreset?: ContextBudgetPreset;

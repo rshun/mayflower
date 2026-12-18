@@ -218,6 +218,24 @@ watch(() => store.activeChatId, (id, previous) => {
 
 const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
 const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
+const activeOpenCodeBot = computed(() => {
+  if (!isGroupChat.value) {
+    return store.activeBot?.api?.provider === "opencode" ? store.activeBot : null;
+  }
+  const selected = selectedGroupBotIds.value
+    .map((id) => store.groupBots.find((b) => b.id === id))
+    .find((b) => b?.api?.provider === "opencode");
+  return selected ?? store.groupBots.find((b) => b.api?.provider === "opencode") ?? null;
+});
+const activeOpenCodeIsBuild = computed(
+  () => activeOpenCodeBot.value?.api?.directMode === "build",
+);
+async function toggleActiveOpenCodeMode(): Promise<void> {
+  const bot = activeOpenCodeBot.value;
+  if (!bot) return;
+  const next = activeOpenCodeIsBuild.value ? "plan" : "build";
+  await store.setOpenCodeDirectMode(bot.id, next);
+}
 
 const activeMsgSignature = computed(() => {
   const list = store.activeMessages;
@@ -1414,6 +1432,21 @@ onBeforeUnmount(() => {
           >
             <span class="mf-slash-glyph">/</span>
             <span>{{ t("composer.menuBtn") }}</span>
+          </button>
+
+          <button
+            v-if="activeOpenCodeBot"
+            type="button"
+            class="mf-ghost-tool-btn mf-opencode-mode-btn"
+            :class="{ 'is-build': activeOpenCodeIsBuild }"
+            :title="
+              activeOpenCodeIsBuild
+                ? t('composer.opencodeSwitchToPlanTitle')
+                : t('composer.opencodeSwitchToBuildTitle')
+            "
+            @click="toggleActiveOpenCodeMode"
+          >
+            {{ activeOpenCodeIsBuild ? t("composer.opencodeBuildShort") : t("composer.opencodePlanShort") }}
           </button>
         </div>
 

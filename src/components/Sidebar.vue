@@ -592,6 +592,9 @@ function statusBadgeLabel(status: RequirementStatus): string {
             <span class="mf-project-name" :class="{ archived: proj.archived }">
               {{ proj.name }}
             </span>
+            <span v-if="reqsForProject(proj.id).length > 0" class="mf-project-count">
+              {{ reqsForProject(proj.id).length }}
+            </span>
             <button
               v-if="!proj.workDir && proj.repoHint"
               type="button"

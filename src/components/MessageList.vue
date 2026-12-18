@@ -49,6 +49,7 @@ const expandedDocKeys = ref<Record<string, boolean>>({});
 const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
 const canScrollTop = ref(false);
+const canScrollPrevAi = ref(false);
 const collapsedReports = ref<Record<string, boolean>>({});
 const editingReportId = ref<string | null>(null);
 const editingReportDraft = ref("");
@@ -221,11 +222,55 @@ function updateScrollIndicators(): void {
   const el = containerRef.value;
   if (!el) {
     canScrollTop.value = false;
+    canScrollPrevAi.value = false;
     return;
   }
   const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
   stickToBottom.value = distFromBottom < 72;
   canScrollTop.value = el.scrollTop > 40 || hasOlderHidden.value;
+  const elRect = el.getBoundingClientRect();
+  const aiNodes = el.querySelectorAll<HTMLElement>(".mf-msg-row.from-bot, .mf-compare-group");
+  let hasPrevAi = false;
+  for (const node of aiNodes) {
+    const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
+    if (top < el.scrollTop - 10) {
+      hasPrevAi = true;
+      break;
+    }
+  }
+  canScrollPrevAi.value = hasPrevAi || hasOlderHidden.value;
+}
+
+async function scrollToPrevAiStart(): Promise<void> {
+  const el = containerRef.value;
+  if (!el) return;
+  const findPrevTarget = (): number | null => {
+    const elRect = el.getBoundingClientRect();
+    const nodes = el.querySelectorAll<HTMLElement>(".mf-msg-row.from-bot, .mf-compare-group");
+    let targetTop: number | null = null;
+    for (const node of nodes) {
+      const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
+      if (top < el.scrollTop - 10) {
+        targetTop = top;
+      } else {
+        break;
+      }
+    }
+    return targetTop;
+  };
+
+  let targetTop = findPrevTarget();
+  if (targetTop === null && hasOlderHidden.value) {
+    visibleStart.value = Math.max(0, visibleStart.value - 80);
+    await nextTick();
+    targetTop = findPrevTarget();
+  }
+  if (targetTop !== null) {
+    stickToBottom.value = false;
+    el.scrollTo({ top: Math.max(0, targetTop - 8), behavior: "smooth" });
+  } else {
+    await scrollToTop();
+  }
 }
 
 function scrollToBottom(force = false): void {
@@ -1225,6 +1270,15 @@ onBeforeUnmount(() => {
       :disabled="!canScrollTop || renderedMessages.length === 0"
       :title="t('msg.scrollTop')"
       @click="scrollToTop"
+    >
+      ⤒
+    </button>
+    <button
+      type="button"
+      class="mf-rail-btn"
+      :disabled="!canScrollPrevAi || renderedMessages.length === 0"
+      :title="t('msg.scrollPrevAi')"
+      @click="scrollToPrevAiStart"
     >
       ↑
     </button>
