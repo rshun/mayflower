@@ -25,6 +25,7 @@ import {
   mentionsApi,
   parseHexRgb,
   resolveEffectiveBotModel,
+  resolveEffectiveReasoningEffort,
   resolveGroupBotColors,
   resolveMessageBotColor,
   resolveOrderedTargetBots,
@@ -516,4 +517,46 @@ test("Anthropic official API and keyless loopback Ollama/LM Studio validate clea
     }),
     "",
   );
+  assert.equal(
+    apiProfileError({
+      provider: "codex",
+      keyEnv: "",
+      model: "",
+      handle: "codex",
+      reasoningEffort: "xhigh",
+    }),
+    "",
+  );
+  assert.notEqual(
+    apiProfileError({
+      provider: "codex",
+      keyEnv: "",
+      model: "",
+      handle: "codex",
+      reasoningEffort: "extreme",
+    }),
+    "",
+  );
+
+  const effortBot = {
+    id: "b1",
+    api: {
+      provider: "deepseek",
+      keyEnv: "DEEPSEEK_API_KEY",
+      model: "deepseek-reasoner",
+      handle: "ds",
+      reasoningEffort: "medium",
+    },
+  };
+  assert.deepEqual(
+    resolveEffectiveReasoningEffort(effortBot, {
+      chatId: "c1",
+      topicEffortOverrides: { c1: { b1: "high" } },
+    }),
+    { effort: "high", source: "topic" },
+  );
+  assert.deepEqual(resolveEffectiveReasoningEffort(effortBot, { chatId: "c2" }), {
+    effort: "medium",
+    source: "bot",
+  });
 });

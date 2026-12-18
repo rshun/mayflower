@@ -39,6 +39,22 @@ pub struct ApiProfile {
     pub(crate) direct_mode: Option<String>,
     #[serde(default)]
     pub(crate) thinking_budget: Option<u32>,
+    #[serde(default)]
+    pub(crate) reasoning_effort: Option<String>,
+}
+
+pub(crate) fn sanitize_reasoning_effort(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed {
+        "none" => Ok(Some("none")),
+        "low" => Ok(Some("low")),
+        "medium" => Ok(Some("medium")),
+        "high" => Ok(Some("high")),
+        "xhigh" => Ok(Some("xhigh")),
+        _ => Err("思考强度仅支持 none / low / medium / high / xhigh".into()),
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -677,6 +693,7 @@ struct RoundError {
     message: String,
     retry_without_stream_options: bool,
     retry_without_tools: bool,
+    retry_without_reasoning_effort: bool,
 }
 
 fn merge_usage(
@@ -915,16 +932,19 @@ impl RoundError {
             message: message.into(),
             retry_without_stream_options: false,
             retry_without_tools: false,
+            retry_without_reasoning_effort: false,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_chat_round(
     profile: &ApiProfile,
     working_messages: &[Value],
     has_images: bool,
     tools: Option<&[Value]>,
     include_stream_options: bool,
+    include_reasoning_effort: bool,
     id: &str,
     url: &str,
     key: &str,
@@ -935,6 +955,13 @@ fn execute_chat_round(
         "stream": true,
         "messages": working_messages
     });
+    let effort = sanitize_reasoning_effort(profile.reasoning_effort.as_deref())
+        .map_err(RoundError::simple)?;
+    if include_reasoning_effort {
+        if let Some(eff) = effort {
+            payload["reasoning_effort"] = json!(eff);
+        }
+    }
     if include_stream_options {
         payload["stream_options"] = json!({ "include_usage": true });
     }
@@ -1048,11 +1075,14 @@ fn execute_chat_round(
         let is_400_422 = matches!(trimmed_code, "400" | "422");
         let retry_without_stream_options =
             include_stream_options && !saw_sse && is_400_422 && profile.provider == "compatible";
+        let retry_without_reasoning_effort =
+            include_reasoning_effort && effort.is_some() && !saw_sse && is_400_422;
         let retry_without_tools = tools.is_some() && is_400_422;
         return Err(RoundError {
             message: err,
             retry_without_stream_options,
             retry_without_tools,
+            retry_without_reasoning_effort,
         });
     }
 
@@ -1137,6 +1167,7 @@ fn send_with_mcp(
     let mut total_usage: Option<NormalizedUsage> = None;
     let mut use_tools = mcp_hub.as_ref().is_some_and(|h| !h.is_empty());
     let mut include_stream_options = matches!(profile.provider.as_str(), "deepseek" | "compatible");
+    let mut include_reasoning_effort = true;
     const MAX_TOOL_ROUNDS: usize = 6;
 
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -1151,6 +1182,7 @@ fn send_with_mcp(
             has_images,
             tools_slice,
             include_stream_options,
+            include_reasoning_effort,
             &id,
             &url,
             &key,
@@ -1168,6 +1200,26 @@ fn send_with_mcp(
                         &working_messages,
                         has_images,
                         tools_slice,
+                        false,
+                        include_reasoning_effort,
+                        &id,
+                        &url,
+                        &key,
+                        app,
+                    ) {
+                        Ok(out) => retried_outcome = Some(out),
+                        Err(next_err) => current_err = next_err,
+                    }
+                }
+
+                if retried_outcome.is_none() && current_err.retry_without_reasoning_effort {
+                    include_reasoning_effort = false;
+                    match execute_chat_round(
+                        &profile,
+                        &working_messages,
+                        has_images,
+                        tools_slice,
+                        include_stream_options,
                         false,
                         &id,
                         &url,
@@ -1190,6 +1242,7 @@ fn send_with_mcp(
                         has_images,
                         None,
                         include_stream_options,
+                        include_reasoning_effort,
                         &id,
                         &url,
                         &key,
@@ -1596,6 +1649,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let turns = vec![
             Turn {
@@ -1642,6 +1696,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let res2 = send(
             profile2,
@@ -1770,6 +1825,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let (base, key) = resolve_base_and_key(&profile, Some(&dir), true).unwrap();
         assert_eq!(base, "https://api.example.com/v1");
@@ -2007,6 +2063,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let ledger_dir = std::env::temp_dir().join(format!(
             "mayflower_api_mcp_ledger_test_{}",
@@ -2131,6 +2188,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let res = send_with_mcp(
             profile,
@@ -2204,6 +2262,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         assert!(resolve_base_and_key(&bad_ollama, None, true).is_err());
 
@@ -2218,6 +2277,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: None,
+            reasoning_effort: None,
         };
         let (loc_base, loc_key) = resolve_base_and_key(&good_ollama, None, true).unwrap();
         assert_eq!(loc_base, "http://127.0.0.1:11434/v1");
@@ -2288,6 +2348,7 @@ mod tests {
             channel: None,
             direct_mode: None,
             thinking_budget: Some(2048),
+            reasoning_effort: None,
         };
         let res = anthropic::send_with_mcp(
             profile,
@@ -2325,6 +2386,123 @@ mod tests {
         assert!(ledger_raw.contains("direct_api"));
         assert!(ledger_raw.contains("claude-sonnet-4-5"));
         let _ = std::fs::remove_dir_all(&ledger_dir);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reasoning_effort_sanitization_anthropic_mapping_and_openai_fallback() {
+        assert_eq!(sanitize_reasoning_effort(None).unwrap(), None);
+        assert_eq!(sanitize_reasoning_effort(Some("   ")).unwrap(), None);
+        assert_eq!(sanitize_reasoning_effort(Some("high")).unwrap(), Some("high"));
+        assert!(sanitize_reasoning_effort(Some("ultra")).is_err());
+
+        let make_ant = |effort: Option<&str>, budget: Option<u32>| ApiProfile {
+            provider: "anthropic".into(),
+            key_env: String::new(),
+            model: "claude-sonnet-4-5".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: None,
+            channel: None,
+            direct_mode: None,
+            thinking_budget: budget,
+            reasoning_effort: effort.map(str::to_owned),
+        };
+        assert_eq!(
+            anthropic::resolve_anthropic_thinking_budget(&make_ant(Some("none"), Some(4096)))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            anthropic::resolve_anthropic_thinking_budget(&make_ant(Some("high"), Some(2048)))
+                .unwrap(),
+            Some(16384)
+        );
+        assert_eq!(
+            anthropic::resolve_anthropic_thinking_budget(&make_ant(None, Some(4096))).unwrap(),
+            Some(4096)
+        );
+
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = endpoint(&format!("http://{}/v1", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut saw_effort = false;
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0);
+                }
+                let sz = headers
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let mut body = vec![0; sz];
+                reader.read_exact(&mut body).unwrap();
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                if parsed.get("reasoning_effort").is_some() {
+                    if attempt == 0 {
+                        assert_eq!(parsed["reasoning_effort"], "high");
+                        saw_effort = true;
+                    }
+                    let err_body = r#"{"error":{"message":"unknown parameter reasoning_effort"}}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    )
+                    .unwrap();
+                } else {
+                    assert!(saw_effort);
+                    let ok = r#"{"choices":[{"message":{"content":"已降级兼容返回"}}]}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok.len(),
+                        ok
+                    )
+                    .unwrap();
+                    return;
+                }
+            }
+            panic!("reasoning_effort fallback did not complete within 3 attempts");
+        });
+
+        let profile = ApiProfile {
+            provider: "compatible".into(),
+            key_env: String::new(),
+            model: "demo".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: Some("http://127.0.0.1:4000/v1".into()),
+            channel: None,
+            direct_mode: None,
+            thinking_budget: None,
+            reasoning_effort: Some("high".into()),
+        };
+        let res = send_with_mcp(
+            profile,
+            vec![Turn {
+                role: "user".into(),
+                content: "hi".into(),
+                images: vec![],
+            }],
+            "test_effort_fallback".into(),
+            url.clone(),
+            "example_key".into(),
+            None,
+            None,
+            &url,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.content, "已降级兼容返回");
         server.join().unwrap();
     }
 }

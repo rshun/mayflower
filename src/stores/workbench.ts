@@ -13,8 +13,10 @@ import {
   isDirectModelDefault,
   isSupportedImageFile,
   isSupportedTextFile,
+  isValidReasoningEffort,
   mentionsApi,
   resolveEffectiveBotModel,
+  resolveEffectiveReasoningEffort,
   resolveOrderedTargetBots,
   type ResolvedBotModel,
 } from "@/services/apiChat";
@@ -94,6 +96,7 @@ import type {
   ProjectFileEntry,
   ProjectItem,
   ProjectWriteLock,
+  ReasoningEffort,
   ReplyQuote,
   RequirementItem,
   RequirementStatus,
@@ -372,7 +375,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.8.1");
+  const appVersion = ref<string>("0.8.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -420,6 +423,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const messageFontSize = ref<number>(14);
   const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
+  const topicReasoningOverrides = reactive<Record<string, Record<string, ReasoningEffort>>>({});
   const peerReplyContextPolicy = ref<PeerReplyContextPolicy>("compact");
   const peerReplyPolicyByChat = reactive<Record<string, PeerReplyContextPolicy>>({});
   const contextBudgetPreset = ref<ContextBudgetPreset>("standard");
@@ -742,6 +746,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messageFontSize: messageFontSize.value,
       projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
       topicModelOverrides: JSON.parse(JSON.stringify(topicModelOverrides)),
+      topicReasoningOverrides: JSON.parse(JSON.stringify(topicReasoningOverrides)),
       peerReplyContextPolicy: peerReplyContextPolicy.value,
       peerReplyPolicyByChat: { ...peerReplyPolicyByChat },
       contextBudgetPreset: contextBudgetPreset.value,
@@ -856,6 +861,21 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       for (const [cid, map] of Object.entries(loaded.topicModelOverrides)) {
         if (map && typeof map === "object") {
           topicModelOverrides[cid] = { ...map };
+        }
+      }
+    }
+    if (loaded.topicReasoningOverrides) {
+      for (const [cid, map] of Object.entries(loaded.topicReasoningOverrides)) {
+        if (map && typeof map === "object") {
+          const cleanMap: Record<string, ReasoningEffort> = {};
+          for (const [bid, eff] of Object.entries(map)) {
+            if (isValidReasoningEffort(eff)) {
+              cleanMap[bid] = eff;
+            }
+          }
+          if (Object.keys(cleanMap).length > 0) {
+            topicReasoningOverrides[cid] = cleanMap;
+          }
         }
       }
     }
@@ -1004,7 +1024,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.8.1").then((ver) => {
+    void getAppVersionNative("0.8.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1695,11 +1715,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     await saveState();
     const labelMap: Record<PeerReplyContextPolicy, string> = {
-      compact: "智能跟进（未读全量 + 早期瘦身）",
-      full: "完整原文",
-      latest_only: "仅最近一轮",
+      compact: t("sidebar.policy.compact"),
+      full: t("sidebar.policy.full"),
+      latest_only: t("sidebar.policy.latest"),
     };
-    showToast(`🧭 已切换他方历史策略：${labelMap[policy]}`);
+    showToast(t("composer.peerPolicySwitched", { label: labelMap[policy] }));
   }
 
   async function setContextBudgetPreset(preset: ContextBudgetPreset): Promise<void> {
@@ -1857,9 +1877,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         flushedOnce = true;
       };
       const resolvedModel = resolveBotModelForChat(bot, chatId, proj?.id);
+      const resolvedEffort = resolveBotReasoningForChat(bot, chatId);
       const effectiveProfile: ApiProfile = resolvedModel
-        ? { ...bot.api, model: resolvedModel.model }
-        : bot.api;
+        ? { ...bot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+        : { ...bot.api, reasoningEffort: resolvedEffort.effort };
       const shouldEnableMcp =
         !isDirect(bot.api.provider) &&
         extensionsConfig.value.enableApiMcpTools &&
@@ -3057,9 +3078,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const req = requirements.value.find((r) => r.chatId === params.chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
     const resolvedModel = resolveBotModelForChat(writerBot, params.chatId, proj?.id);
+    const resolvedEffort = resolveBotReasoningForChat(writerBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...writerBot.api, model: resolvedModel.model }
-      : writerBot.api;
+      ? { ...writerBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...writerBot.api, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildMeetingReportPrompt({
       mode: params.mode,
@@ -3571,6 +3593,85 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       topicModelOverrides[chatId][botId] = clean;
     }
     await saveState();
+  }
+
+  function resolveBotReasoningForChat(
+    bot: BotConfig,
+    chatId?: string,
+  ): { effort: ReasoningEffort | undefined; source: "topic" | "bot" } {
+    if (!bot.api) return { effort: undefined, source: "bot" };
+    return resolveEffectiveReasoningEffort(
+      { id: bot.id, api: bot.api },
+      {
+        chatId,
+        topicEffortOverrides: topicReasoningOverrides,
+      },
+    );
+  }
+
+  async function setTopicBotReasoning(
+    chatId: string,
+    botId: string,
+    effort: ReasoningEffort | null,
+  ): Promise<void> {
+    if (!chatId || !botId) return;
+    const bot = bots.value.find((b) => b.id === botId);
+    if (!bot?.api) return;
+    if (effort === null) {
+      if (topicReasoningOverrides[chatId]) {
+        delete topicReasoningOverrides[chatId][botId];
+        if (Object.keys(topicReasoningOverrides[chatId]).length === 0) {
+          delete topicReasoningOverrides[chatId];
+        }
+      }
+    } else {
+      if (!isValidReasoningEffort(effort)) return;
+      if (!topicReasoningOverrides[chatId]) {
+        topicReasoningOverrides[chatId] = {};
+      }
+      topicReasoningOverrides[chatId][botId] = effort;
+    }
+    await saveState();
+  }
+
+  async function updateBotReasoningEffort(
+    botId: string,
+    effort: ReasoningEffort | undefined,
+  ): Promise<void> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0 || !bots.value[idx].api) return;
+    const prev = bots.value[idx].api!;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      api: { ...prev, reasoningEffort: effort },
+    };
+    await saveState();
+  }
+
+  async function setOpenCodeDirectMode(
+    botId: string,
+    nextMode: "plan" | "build",
+  ): Promise<boolean> {
+    const idx = bots.value.findIndex((b) => b.id === botId);
+    if (idx < 0 || bots.value[idx].api?.provider !== "opencode") return false;
+    if (nextMode === "build") {
+      const hasBoundDir =
+        activeTarget.value?.kind === "requirement" && Boolean(activeProject.value?.workDir?.trim());
+      if (!hasBoundDir) {
+        showToast(t("composer.opencodeBuildNeedWorkDir"), 3200);
+        return false;
+      }
+    }
+    const prev = bots.value[idx].api!;
+    bots.value[idx] = {
+      ...bots.value[idx],
+      api: { ...prev, directMode: nextMode },
+    };
+    await saveState();
+    const modeLabel =
+      nextMode === "build" ? t("composer.opencodeBuildShort") : t("composer.opencodePlanShort");
+    showToast(t("composer.opencodeModeSwitched", { name: bots.value[idx].name, mode: modeLabel }), 2000);
+    return true;
   }
 
   async function updateBotCachedModels(botId: string, cachedModels: string[]): Promise<void> {
@@ -4212,9 +4313,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const req = requirements.value.find((r) => r.chatId === params.chatId);
     const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
     const resolvedModel = resolveBotModelForChat(judgeBot, params.chatId, proj?.id);
+    const resolvedEffort = resolveBotReasoningForChat(judgeBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...judgeBot.api, model: resolvedModel.model }
-      : judgeBot.api;
+      ? { ...judgeBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...judgeBot.api, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildJudgeVerdictPrompt(
       params.triggerUserText,
@@ -4552,6 +4654,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete unreadByChat[req.chatId];
     delete cancelPhaseByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
+    delete topicReasoningOverrides[req.chatId];
     for (const [k, prog] of Object.entries(progressByKey)) {
       if (prog.chatId === req.chatId) {
         delete progressByKey[k];
@@ -4601,6 +4704,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       delete unreadByChat[req.chatId];
       delete cancelPhaseByChat[req.chatId];
       delete topicModelOverrides[req.chatId];
+      delete topicReasoningOverrides[req.chatId];
       for (const [k, prog] of Object.entries(progressByKey)) {
         if (prog.chatId === req.chatId) {
           delete progressByKey[k];
@@ -5089,6 +5193,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     groupFolded,
     projectModelOverrides,
     topicModelOverrides,
+    topicReasoningOverrides,
     peerReplyContextPolicy,
     peerReplyPolicyByChat,
     contextBudgetPreset,
@@ -5177,6 +5282,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     resolveBotModelForChat,
     setProjectBotModel,
     setTopicBotModel,
+    resolveBotReasoningForChat,
+    setTopicBotReasoning,
+    updateBotReasoningEffort,
+    setOpenCodeDirectMode,
     updateBotCachedModels,
     requestOpenTopicModelPicker,
     updateBotModel,

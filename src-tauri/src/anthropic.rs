@@ -186,6 +186,21 @@ fn build_messages_and_system(turns: &[Turn]) -> Result<(Option<Vec<Value>>, Vec<
     Ok((system_blocks, messages_json, has_images))
 }
 
+pub(super) fn resolve_anthropic_thinking_budget(profile: &ApiProfile) -> Result<Option<u32>, String> {
+    let effort = super::sanitize_reasoning_effort(profile.reasoning_effort.as_deref())?;
+    Ok(match effort {
+        Some("none") => None,
+        Some("low") => Some(2048),
+        Some("medium") => Some(8192),
+        Some("high") => Some(16384),
+        Some("xhigh") => Some(32768),
+        _ => profile
+            .thinking_budget
+            .filter(|&b| b >= 1024)
+            .map(|b| b.clamp(1024, 32768)),
+    })
+}
+
 fn execute_round(
     profile: &ApiProfile,
     system_blocks: Option<&[Value]>,
@@ -197,10 +212,8 @@ fn execute_round(
     key: &str,
     app: Option<&AppHandle>,
 ) -> Result<RoundOutcome, RoundError> {
-    let thinking_budget = profile
-        .thinking_budget
-        .filter(|&b| b >= 1024)
-        .map(|b| b.clamp(1024, 32768));
+    let thinking_budget =
+        resolve_anthropic_thinking_budget(profile).map_err(RoundError::simple)?;
     let max_tokens = thinking_budget.map(|b| b + 4096).unwrap_or(8192);
 
     let mut payload = json!({
@@ -347,6 +360,7 @@ fn execute_round(
             message: err,
             retry_without_stream_options: false,
             retry_without_tools: anthropic_tools.is_some() && is_400_422,
+            retry_without_reasoning_effort: false,
         });
     }
 

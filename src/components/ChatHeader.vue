@@ -3,21 +3,25 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, ProjectItem } from "@/types/workbench";
+import type { BotConfig, ProjectItem, ReasoningEffort } from "@/types/workbench";
 import {
   displayBotModeLabel,
   displayBotModelLabel,
   isDirect,
   isDirectModelDefault,
+  isValidReasoningEffort,
   validateDirectModel,
   type ModelOverrideSource,
 } from "@/services/apiChat";
 import { listApiModels } from "@/utils/nativeBridge";
 
+const props = defineProps<{ sidebarCollapsed?: boolean }>();
+
 const emit = defineEmits<{
   (e: "toggle-search"): void;
   (e: "open-project-modal", project: ProjectItem): void;
   (e: "open-quick-switch"): void;
+  (e: "toggle-sidebar"): void;
 }>();
 
 const store = useWorkbenchStore();
@@ -79,6 +83,40 @@ function sourceLabel(src: ModelOverrideSource): string {
   if (src === "topic") return t("header.sourceTopic");
   if (src === "project") return t("header.sourceProject");
   return t("header.sourceBot");
+}
+
+function effortLabel(effort: ReasoningEffort | undefined): string {
+  if (effort === "none") return t("effort.none");
+  if (effort === "low") return t("effort.low");
+  if (effort === "medium") return t("effort.medium");
+  if (effort === "high") return t("effort.high");
+  if (effort === "xhigh") return t("effort.xhigh");
+  return t("effort.default");
+}
+
+function activeEffortFor(bot: BotConfig): { effort: ReasoningEffort | undefined; source: "topic" | "bot" } {
+  return store.resolveBotReasoningForChat(bot, isTopicView.value ? store.activeChatId : undefined);
+}
+
+async function applyEffortChoice(bot: BotConfig, rawVal: string): Promise<void> {
+  if (!bot.api) return;
+  const nextEffort: ReasoningEffort | undefined = isValidReasoningEffort(rawVal) ? rawVal : undefined;
+  if (isTopicView.value && store.activeChatId) {
+    if (nextEffort) {
+      await store.setTopicBotReasoning(store.activeChatId, bot.id, nextEffort);
+      store.showToast(
+        t("header.effortToastTopic", { name: bot.name, label: effortLabel(nextEffort) }),
+      );
+    } else {
+      await store.setTopicBotReasoning(store.activeChatId, bot.id, null);
+      store.showToast(t("header.effortToastTopicReset", { name: bot.name }));
+    }
+    return;
+  }
+  await store.updateBotReasoningEffort(bot.id, nextEffort);
+  store.showToast(
+    t("header.effortToastGlobal", { name: bot.name, label: effortLabel(nextEffort) }),
+  );
 }
 
 const filterableBots = computed(() => {
@@ -345,6 +383,18 @@ onBeforeUnmount(() => {
 
 <template>
   <header class="mf-chat-header">
+    <button
+      type="button"
+      class="mf-header-btn mf-sidebar-toggle-btn"
+      :class="{ active: props.sidebarCollapsed }"
+      :title="props.sidebarCollapsed ? t('header.showSidebar') : t('header.hideSidebar')"
+      @click="emit('toggle-sidebar')"
+    >
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="1.5" y="2.2" width="13" height="11.6" rx="2.2" stroke="currentColor" stroke-width="1.4" />
+        <line x1="5.8" y1="2.4" x2="5.8" y2="13.6" stroke="currentColor" stroke-width="1.4" />
+      </svg>
+    </button>
     <div class="mf-header-left">
       <template v-if="store.activeTarget?.kind === 'dm' && store.activeBot">
         <div class="mf-breadcrumb">
@@ -358,7 +408,7 @@ onBeforeUnmount(() => {
               :title="t('header.dmModelTitle')"
               @click="toggleModelPicker"
             >
-              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }} ▾
+              {{ displayBotModeLabel(store.activeBot.api) }} · {{ displayBotModelLabel(store.activeBot.api) }}<template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template> ▾
             </button>
             <div v-if="modelPickerOpen" class="mf-model-popover">
               <div class="mf-model-popover-head">
@@ -371,6 +421,21 @@ onBeforeUnmount(() => {
                 >
                   {{ refreshingModels ? t("header.refreshing") : t("header.refreshList") }}
                 </button>
+              </div>
+              <div class="mf-model-effort-row">
+                <label>{{ t("header.reasoningEffortLabel") }}</label>
+                <select
+                  class="mf-input"
+                  :value="activeEffortFor(store.activeBot).effort ?? ''"
+                  @change="applyEffortChoice(store.activeBot, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">{{ t("effort.default") }}</option>
+                  <option value="none">{{ t("effort.none") }}</option>
+                  <option value="low">{{ t("effort.low") }}</option>
+                  <option value="medium">{{ t("effort.medium") }}</option>
+                  <option value="high">{{ t("effort.high") }}</option>
+                  <option value="xhigh">{{ t("effort.xhigh") }}</option>
+                </select>
               </div>
               <div class="mf-model-popover-custom">
                 <input
@@ -453,6 +518,7 @@ onBeforeUnmount(() => {
             >
               {{ displayBotModeLabel(store.activeBot.api) }} ·
               {{ activeResolvedModel?.displayLabel ?? displayBotModelLabel(store.activeBot.api) }}
+              <template v-if="activeEffortFor(store.activeBot).effort"> · 🧠 {{ activeEffortFor(store.activeBot).effort }}</template>
               <span
                 v-if="activeResolvedModel && activeResolvedModel.source !== 'bot'"
                 class="mf-model-source-badge"
@@ -482,6 +548,27 @@ onBeforeUnmount(() => {
                     {{ refreshingModels ? t("header.refreshing") : `↻ ${t("common.refresh")}` }}
                   </button>
                 </div>
+              </div>
+              <div class="mf-model-effort-row">
+                <label>{{ t("header.reasoningEffortLabel") }}</label>
+                <select
+                  class="mf-input"
+                  :value="activeEffortFor(store.activeBot).source === 'topic' ? (activeEffortFor(store.activeBot).effort ?? '') : ''"
+                  @change="applyEffortChoice(store.activeBot, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="">
+                    {{
+                      store.activeBot.api.reasoningEffort
+                        ? `${t("header.inheritShort")} (${effortLabel(store.activeBot.api.reasoningEffort)})`
+                        : t("effort.default")
+                    }}
+                  </option>
+                  <option value="none">{{ t("effort.none") }}</option>
+                  <option value="low">{{ t("effort.low") }}</option>
+                  <option value="medium">{{ t("effort.medium") }}</option>
+                  <option value="high">{{ t("effort.high") }}</option>
+                  <option value="xhigh">{{ t("effort.xhigh") }}</option>
+                </select>
               </div>
               <div class="mf-model-popover-custom">
                 <input
@@ -615,6 +702,27 @@ onBeforeUnmount(() => {
                     >
                       {{ t("common.apply") }}
                     </button>
+                  </div>
+                  <div class="mf-model-effort-row compact">
+                    <label>{{ t("header.reasoningEffortLabel") }}</label>
+                    <select
+                      class="mf-input"
+                      :value="activeEffortFor(gb).source === 'topic' ? (activeEffortFor(gb).effort ?? '') : ''"
+                      @change="applyEffortChoice(gb, ($event.target as HTMLSelectElement).value)"
+                    >
+                      <option value="">
+                        {{
+                          gb.api.reasoningEffort
+                            ? `${t("header.inheritShort")} (${effortLabel(gb.api.reasoningEffort)})`
+                            : t("effort.default")
+                        }}
+                      </option>
+                      <option value="none">{{ t("effort.none") }}</option>
+                      <option value="low">{{ t("effort.low") }}</option>
+                      <option value="medium">{{ t("effort.medium") }}</option>
+                      <option value="high">{{ t("effort.high") }}</option>
+                      <option value="xhigh">{{ t("effort.xhigh") }}</option>
+                    </select>
                   </div>
                   <div v-if="groupPickerErrors[gb.id]" class="mf-model-popover-err">
                     {{ groupPickerErrors[gb.id] }}

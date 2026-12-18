@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
+import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type { BotConfig, ProjectItem } from "@/types/workbench";
 import Sidebar from "@/components/Sidebar.vue";
@@ -23,6 +24,81 @@ import MeetingReportModal from "@/components/MeetingReportModal.vue";
 import JudgeModal from "@/components/JudgeModal.vue";
 
 const store = useWorkbenchStore();
+const { t } = useI18n();
+
+const SIDEBAR_WIDTH_STORAGE_KEY = "mayflower_sidebar_width";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "mayflower_sidebar_collapsed";
+const SIDEBAR_DEFAULT_WIDTH = 272;
+const SIDEBAR_MIN_WIDTH = 200;
+const SIDEBAR_MAX_WIDTH = 480;
+
+function readInitialSidebarWidth(): number {
+  if (typeof window === "undefined") return SIDEBAR_DEFAULT_WIDTH;
+  const raw = Number(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+  if (!Number.isFinite(raw) || raw < SIDEBAR_MIN_WIDTH) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.round(raw));
+}
+
+function readInitialSidebarCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+}
+
+const sidebarWidth = ref(readInitialSidebarWidth());
+const sidebarCollapsed = ref(readInitialSidebarCollapsed());
+const isResizingSidebar = ref(false);
+let resizeStartX = 0;
+let resizeStartWidth = SIDEBAR_DEFAULT_WIDTH;
+
+function toggleSidebar(): void {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(
+      SIDEBAR_COLLAPSED_STORAGE_KEY,
+      sidebarCollapsed.value ? "1" : "0",
+    );
+  }
+}
+
+function resetSidebarWidth(): void {
+  sidebarWidth.value = SIDEBAR_DEFAULT_WIDTH;
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(SIDEBAR_DEFAULT_WIDTH));
+  }
+}
+
+function handleSidebarResizeMove(ev: MouseEvent): void {
+  if (!isResizingSidebar.value) return;
+  const next = Math.max(
+    SIDEBAR_MIN_WIDTH,
+    Math.min(SIDEBAR_MAX_WIDTH, Math.round(resizeStartWidth + (ev.clientX - resizeStartX))),
+  );
+  sidebarWidth.value = next;
+}
+
+function stopSidebarResize(): void {
+  if (!isResizingSidebar.value) return;
+  isResizingSidebar.value = false;
+  document.removeEventListener("mousemove", handleSidebarResizeMove);
+  document.removeEventListener("mouseup", stopSidebarResize);
+  document.body.style.userSelect = "";
+  document.body.style.cursor = "";
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth.value));
+  }
+}
+
+function startSidebarResize(ev: MouseEvent): void {
+  if (ev.button !== 0 || sidebarCollapsed.value) return;
+  ev.preventDefault();
+  resizeStartX = ev.clientX;
+  resizeStartWidth = sidebarWidth.value;
+  isResizingSidebar.value = true;
+  document.body.style.userSelect = "none";
+  document.body.style.cursor = "col-resize";
+  document.addEventListener("mousemove", handleSidebarResizeMove);
+  document.addEventListener("mouseup", stopSidebarResize);
+}
 
 const searchOpen = ref(false);
 const botModalOpen = ref(false);
@@ -78,6 +154,11 @@ function handleGlobalKeydown(ev: KeyboardEvent): void {
   if (key === "0" || ev.code === "Numpad0") {
     ev.preventDefault();
     void store.resetUiZoomAuto();
+    return;
+  }
+  if (key === "\\" || ev.code === "Backslash") {
+    ev.preventDefault();
+    toggleSidebar();
   }
 }
 
@@ -87,6 +168,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopSidebarResize();
   document.removeEventListener("keydown", handleGlobalKeydown);
 });
 </script>
@@ -94,6 +176,8 @@ onBeforeUnmount(() => {
 <template>
   <div class="mf-shell">
     <Sidebar
+      :class="{ 'is-collapsed': sidebarCollapsed }"
+      :style="sidebarCollapsed ? undefined : { width: `${sidebarWidth}px` }"
       @open-bot-modal="openBotModal"
       @open-bot-ops="openBotOps"
       @open-group-modal="groupModalOpen = true"
@@ -102,9 +186,19 @@ onBeforeUnmount(() => {
       @open-settings="settingsModalOpen = true"
       @open-preset-modal="(t) => (presetModalTarget = t)"
     />
+    <div
+      v-if="!sidebarCollapsed"
+      class="mf-sidebar-resizer"
+      :class="{ dragging: isResizingSidebar }"
+      :title="t('sidebar.resizeTitle')"
+      @mousedown="startSidebarResize"
+      @dblclick="resetSidebarWidth"
+    />
 
     <main class="mf-main">
       <ChatHeader
+        :sidebar-collapsed="sidebarCollapsed"
+        @toggle-sidebar="toggleSidebar"
         @toggle-search="searchOpen = !searchOpen"
         @open-project-modal="openProjectModal"
         @open-quick-switch="quickSwitchOpen = true"

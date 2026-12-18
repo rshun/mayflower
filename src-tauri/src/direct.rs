@@ -241,12 +241,15 @@ struct DirectRunOptions<'a> {
     images: &'a [PathBuf],
     strict_readonly_fallback: bool,
     direct_mode: &'a str,
+    reasoning_effort: Option<&'a str>,
 }
 
 fn build_direct_prompt(
     messages: &[Turn],
     bound_work_dir: Option<&Path>,
     blocked_retry_tools: Option<&[String]>,
+    provider: &str,
+    direct_mode: &str,
 ) -> String {
     let (system_prompt, history) = if messages.first().is_some_and(|m| m.role == "system") {
         (Some(messages[0].content.trim()), &messages[1..])
@@ -257,12 +260,21 @@ fn build_direct_prompt(
         .iter()
         .map(|t| json!({ "role": t.role, "content": t.content }))
         .collect::<Vec<_>>());
+    let is_writable_build =
+        provider == "opencode" && direct_mode == "build" && bound_work_dir.is_some();
     let dir_notice = bound_work_dir
         .map(|dir| {
-            format!(
-                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但禁止修改工作区文件或执行破坏性命令。\n",
-                dir.to_string_lossy()
-            )
+            if is_writable_build {
+                format!(
+                    "当前已绑定项目可写工作目录：{}。你处于 OpenCode build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
+                    dir.to_string_lossy()
+                )
+            } else {
+                format!(
+                    "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但禁止修改工作区文件或执行破坏性命令。\n",
+                    dir.to_string_lossy()
+                )
+            }
         })
         .unwrap_or_default();
     let retry_notice = blocked_retry_tools
@@ -274,7 +286,11 @@ fn build_direct_prompt(
             )
         })
         .unwrap_or_default();
-    let base_guard = "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n";
+    let base_guard = if is_writable_build {
+        "当前处于无交互 OpenCode build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n"
+    } else {
+        "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n"
+    };
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => format!(
             "{base_guard}{dir_notice}{retry_notice}系统提示词/上下文约束：\n{sys}\n\n请仅回复最后一条用户消息。以下是本话题的对话记录（JSON）：\n{history_json}"
@@ -456,6 +472,10 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             if let Some(m) = opts.model {
                 cmd.args(["-m", m]);
             }
+            if let Some(eff) = opts.reasoning_effort {
+                let codex_eff = if eff == "none" { "minimal" } else { eff };
+                cmd.args(["-c", &format!("model_reasoning_effort={codex_eff}")]);
+            }
             for img in opts.images {
                 cmd.arg("-i").arg(img);
             }
@@ -476,6 +496,9 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             if opts.strict_readonly_fallback {
                 cmd.arg("--disable-slash-commands");
             }
+            if let Some(eff) = opts.reasoning_effort {
+                cmd.args(["--effort", eff]);
+            }
             if let Some(m) = opts.model {
                 cmd.args(["--model", m]);
             }
@@ -494,6 +517,10 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             if opts.strict_readonly_fallback {
                 cmd.args(["--tools", "read_file,list_dir,grep"]);
             }
+            if let Some(eff) = opts.reasoning_effort.filter(|&e| e != "none") {
+                let grok_eff = if eff == "xhigh" { "high" } else { eff };
+                cmd.args(["--reasoning-effort", grok_eff]);
+            }
             if let Some(m) = opts.model {
                 cmd.args(["-m", m]);
             }
@@ -507,7 +534,15 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
                 cmd.arg("--standalone");
             }
             if let Some(m) = opts.model {
-                cmd.args(["-m", m]);
+                if !m.contains('#') {
+                    if let Some(eff) = opts.reasoning_effort.filter(|&e| e != "none") {
+                        cmd.args(["-m", &format!("{m}#{eff}")]);
+                    } else {
+                        cmd.args(["-m", m]);
+                    }
+                } else {
+                    cmd.args(["-m", m]);
+                }
             }
         }
         _ => return Err("未知 CLI".into()),
@@ -1245,7 +1280,13 @@ fn execute_direct_attempt(
     let mut cmd = Command::new(bin);
     configure(&mut cmd, provider, opts)?;
     cmd.current_dir(exec_cwd);
-    let prompt = build_direct_prompt(messages, bound_work_dir, blocked_retry_tools);
+    let prompt = build_direct_prompt(
+        messages,
+        bound_work_dir,
+        blocked_retry_tools,
+        provider,
+        opts.direct_mode,
+    );
     let input = if provider == "antigravity" {
         format!("{}\n", json!({"event":"user","message":{"content":prompt}}))
     } else {
@@ -1309,6 +1350,7 @@ pub(super) fn run(
     let provider = profile.provider.as_str();
     let model = sanitize_model(&profile.model)?;
     let direct_mode = sanitize_direct_mode(provider, profile.direct_mode.as_deref())?;
+    let reasoning_effort = super::sanitize_reasoning_effort(profile.reasoning_effort.as_deref())?;
     let bin = executable(provider)?;
     let temp_dir = cli_work_dir(provider)?;
     let bound_work_dir = resolve_exec_work_dir(work_dir);
@@ -1322,6 +1364,7 @@ pub(super) fn run(
         images: &temp_images.0,
         strict_readonly_fallback: false,
         direct_mode,
+        reasoning_effort,
     };
     match execute_direct_attempt(
         &bin,
@@ -1352,6 +1395,7 @@ pub(super) fn run(
                 images: &temp_images.0,
                 strict_readonly_fallback: true,
                 direct_mode: "plan",
+                reasoning_effort,
             };
             match execute_direct_attempt(
                 &bin,
@@ -1406,6 +1450,7 @@ mod tests {
                     images: &[],
                     strict_readonly_fallback: fallback,
                     direct_mode: "plan",
+                    reasoning_effort: None,
                 };
                 configure(&mut cmd, name, &opts).unwrap();
                 let args = cmd
@@ -1444,6 +1489,7 @@ mod tests {
                 images: &img_list,
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
+                reasoning_effort: None,
             },
         )
         .unwrap();
@@ -1463,6 +1509,7 @@ mod tests {
                 images: &[],
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
+                reasoning_effort: None,
             },
         )
         .unwrap();
@@ -1496,6 +1543,7 @@ mod tests {
                 images: &[],
                 strict_readonly_fallback: false,
                 direct_mode: "build",
+                reasoning_effort: None,
             },
         )
         .unwrap();
@@ -1504,6 +1552,71 @@ mod tests {
             .map(|a| a.to_str().unwrap())
             .collect::<Vec<_>>();
         assert!(oc_build_args.windows(2).any(|w| w == ["--agent", "build"]));
+
+        // Verify reasoning_effort mapping across direct CLIs
+        let mut codex_eff = Command::new("unused");
+        configure(
+            &mut codex_eff,
+            "codex",
+            &DirectRunOptions {
+                v2: false,
+                model: Some("gpt-5.3-codex"),
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "plan",
+                reasoning_effort: Some("none"),
+            },
+        )
+        .unwrap();
+        let codex_eff_args = codex_eff
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(codex_eff_args
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=minimal"]));
+
+        let mut agy_eff = Command::new("unused");
+        configure(
+            &mut agy_eff,
+            "antigravity",
+            &DirectRunOptions {
+                v2: false,
+                model: None,
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "plan",
+                reasoning_effort: Some("xhigh"),
+            },
+        )
+        .unwrap();
+        let agy_eff_args = agy_eff
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(agy_eff_args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        let mut oc_eff = Command::new("unused");
+        configure(
+            &mut oc_eff,
+            "opencode",
+            &DirectRunOptions {
+                v2: true,
+                model: Some("openai/gpt-5"),
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "build",
+                reasoning_effort: Some("high"),
+            },
+        )
+        .unwrap();
+        let oc_eff_args = oc_eff
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(oc_eff_args
+            .windows(2)
+            .any(|w| w == ["-m", "openai/gpt-5#high"]));
     }
 
     #[test]
@@ -1550,7 +1663,7 @@ mod tests {
             },
         ];
         assert!(validate_direct_turns(&turns).is_ok());
-        let prompt = build_direct_prompt(&turns, None, None);
+        let prompt = build_direct_prompt(&turns, None, None, "codex", "plan");
         assert!(prompt.contains("请简短回答"));
         assert!(prompt.contains("\"你好\""));
         assert!(prompt.contains("无交互只读/Plan"));
@@ -1562,10 +1675,18 @@ mod tests {
             "/tmp/demo"
         });
         let blocked = vec!["rag-mcp__search_knowledge".to_owned()];
-        let prompt_with_dir = build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked));
+        let prompt_with_dir =
+            build_direct_prompt(&turns, Some(&bound_dir), Some(&blocked), "opencode", "plan");
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
+
+        let writable_prompt =
+            build_direct_prompt(&turns, Some(&bound_dir), None, "opencode", "build");
+        assert!(writable_prompt.contains("OpenCode build（可写）"));
+        assert!(writable_prompt.contains("当前已绑定项目可写工作目录："));
+        assert!(!writable_prompt.contains("只读/Plan"));
+        assert!(!writable_prompt.contains("禁止修改工作区文件"));
 
         // Verify relaxed turn count (40 chat turns + 1 system ok; 101 chat turns rejected)
         let mut turns_40 = vec![Turn {

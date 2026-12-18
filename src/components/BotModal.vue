@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import IconPickerPopover from "@/components/IconPickerPopover.vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { ApiProfile, BotConfig, LocalModelServiceInfo } from "@/types/workbench";
+import type { ApiProfile, BotConfig, LocalModelServiceInfo, ReasoningEffort } from "@/types/workbench";
 import {
   apiProfileError,
   directEngines,
@@ -11,6 +11,7 @@ import {
   isDirect,
   isDirectModelDefault,
   isLocalModelProvider,
+  isValidReasoningEffort,
 } from "@/services/apiChat";
 import {
   checkApiProfile,
@@ -48,6 +49,7 @@ const direct = computed(() => isDirect(mode.value));
 const isLocalModel = computed(() => isLocalModelProvider(mode.value));
 const authMode = ref<"stored" | "env" | "none">("stored");
 const thinkingBudget = ref<number | "">("");
+const reasoningEffort = ref<ReasoningEffort | "">("");
 const probingLocal = ref(false);
 const localProbeServices = ref<LocalModelServiceInfo[]>([]);
 const secretId = ref("");
@@ -86,6 +88,7 @@ const profile = computed<ApiProfile | undefined>(() => {
       cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
       systemPrompt: systemPrompt.value.trim() || undefined,
       directMode: mode.value === "opencode" ? directMode.value : undefined,
+      reasoningEffort: isValidReasoningEffort(reasoningEffort.value) ? reasoningEffort.value : undefined,
     };
   }
   const cleanBudget =
@@ -111,6 +114,7 @@ const profile = computed<ApiProfile | undefined>(() => {
     cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
     systemPrompt: systemPrompt.value.trim() || undefined,
     thinkingBudget: cleanBudget,
+    reasoningEffort: isValidReasoningEffort(reasoningEffort.value) ? reasoningEffort.value : undefined,
   };
 });
 
@@ -151,6 +155,7 @@ function applyPreset(): void {
   urlChangeConfirmed.value = false;
   systemPrompt.value = "";
   thinkingBudget.value = "";
+  reasoningEffort.value = "";
   directMode.value = "plan";
   initialDirectMode.value = "plan";
   buildModeConfirmed.value = false;
@@ -260,6 +265,7 @@ watch(
     candidateModels.value = api?.cachedModels ? [...api.cachedModels] : [];
     systemPrompt.value = api?.systemPrompt ?? "";
     thinkingBudget.value = api?.thinkingBudget ?? "";
+    reasoningEffort.value = isValidReasoningEffort(api?.reasoningEffort) ? api.reasoningEffort : "";
     localProbeServices.value = [];
     const loadedMode: "plan" | "build" =
       api?.provider === "opencode" && api.directMode === "build" ? "build" : "plan";
@@ -589,6 +595,18 @@ async function handleDelete(): Promise<void> {
             </select>
           </div>
 
+          <div class="mf-field">
+            <label>{{ t("bot.reasoningEffortLabel") }}</label>
+            <select v-model="reasoningEffort" class="mf-input">
+              <option value="">{{ t("effort.default") }}</option>
+              <option value="none">{{ t("effort.none") }}</option>
+              <option value="low">{{ t("effort.low") }}</option>
+              <option value="medium">{{ t("effort.medium") }}</option>
+              <option value="high">{{ t("effort.high") }}</option>
+              <option value="xhigh">{{ t("effort.xhigh") }}</option>
+            </select>
+          </div>
+
           <div v-if="mode === 'opencode'" class="mf-field">
             <label>{{ t("bot.opencodeModeLabel") }}</label>
             <div class="mf-segmented-row">
@@ -760,6 +778,18 @@ async function handleDelete(): Promise<void> {
             >
               <option value="" disabled>{{ t("bot.selectCandidateModel") }}</option>
               <option v-for="m in candidateModels" :key="m" :value="m">{{ m }}</option>
+            </select>
+          </div>
+
+          <div class="mf-field">
+            <label>{{ t("bot.reasoningEffortLabel") }}</label>
+            <select v-model="reasoningEffort" class="mf-input">
+              <option value="">{{ t("effort.default") }}</option>
+              <option value="none">{{ t("effort.none") }}</option>
+              <option value="low">{{ t("effort.low") }}</option>
+              <option value="medium">{{ t("effort.medium") }}</option>
+              <option value="high">{{ t("effort.high") }}</option>
+              <option value="xhigh">{{ t("effort.xhigh") }}</option>
             </select>
           </div>
 

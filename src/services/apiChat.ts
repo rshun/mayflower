@@ -323,6 +323,38 @@ export function resolveEffectiveBotModel(
   };
 }
 
+export const REASONING_EFFORT_VALUES = ["none", "low", "medium", "high", "xhigh"] as const;
+
+export function isValidReasoningEffort(raw: unknown): raw is NonNullable<ApiProfile["reasoningEffort"]> {
+  return (
+    raw === "none" ||
+    raw === "low" ||
+    raw === "medium" ||
+    raw === "high" ||
+    raw === "xhigh"
+  );
+}
+
+export function resolveEffectiveReasoningEffort(
+  bot: { id: string; api: ApiProfile },
+  ctx?: {
+    chatId?: string;
+    topicEffortOverrides?: Record<string, Record<string, ApiProfile["reasoningEffort"] | undefined>>;
+  },
+): { effort: ApiProfile["reasoningEffort"]; source: "topic" | "bot" } {
+  const chatMap = ctx?.chatId ? ctx.topicEffortOverrides?.[ctx.chatId] : undefined;
+  if (chatMap && Object.prototype.hasOwnProperty.call(chatMap, bot.id)) {
+    const val = chatMap[bot.id];
+    if (isValidReasoningEffort(val)) {
+      return { effort: val, source: "topic" };
+    }
+  }
+  return {
+    effort: isValidReasoningEffort(bot.api.reasoningEffort) ? bot.api.reasoningEffort : undefined,
+    source: "bot",
+  };
+}
+
 export function apiProfileError(
   profile: ApiProfile,
   opts?: { hasSavedSecret?: boolean; pendingSecret?: string },
@@ -335,6 +367,9 @@ export function apiProfileError(
   }
   if (profile.directMode === "build" && profile.provider !== "opencode") {
     return "仅 OpenCode 直连支持 build 可写模式";
+  }
+  if (profile.reasoningEffort !== undefined && !isValidReasoningEffort(profile.reasoningEffort)) {
+    return "思考强度仅支持 none / low / medium / high / xhigh";
   }
   if (isDirect(profile.provider)) {
     return validateDirectModel(profile.model);
