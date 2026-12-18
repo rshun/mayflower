@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
+import { mentionsApi } from "@/services/apiChat";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
@@ -225,7 +226,16 @@ const activeOpenCodeBot = computed(() => {
   const selected = selectedGroupBotIds.value
     .map((id) => store.groupBots.find((b) => b.id === id))
     .find((b) => b?.api?.provider === "opencode");
-  return selected ?? store.groupBots.find((b) => b.api?.provider === "opencode") ?? null;
+  if (selected) return selected;
+  if (inputText.value.includes("@")) {
+    const mentioned = store.groupBots.find(
+      (b) =>
+        b.api?.provider === "opencode" &&
+        mentionsApi(inputText.value, b.api.handle.toLowerCase()),
+    );
+    if (mentioned) return mentioned;
+  }
+  return null;
 });
 const activeOpenCodeIsBuild = computed(
   () => activeOpenCodeBot.value?.api?.directMode === "build",

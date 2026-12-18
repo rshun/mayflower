@@ -218,6 +218,9 @@ function loadOlderWindow(): void {
   });
 }
 
+const AI_REPLY_SELECTOR =
+  ".mf-msg-row.mf-msg-bot:not(.mf-msg-divider-row), .mf-compare-group, .mf-progress-card";
+
 function updateScrollIndicators(): void {
   const el = containerRef.value;
   if (!el) {
@@ -229,7 +232,7 @@ function updateScrollIndicators(): void {
   stickToBottom.value = distFromBottom < 72;
   canScrollTop.value = el.scrollTop > 40 || hasOlderHidden.value;
   const elRect = el.getBoundingClientRect();
-  const aiNodes = el.querySelectorAll<HTMLElement>(".mf-msg-row.from-bot, .mf-compare-group");
+  const aiNodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
   let hasPrevAi = false;
   for (const node of aiNodes) {
     const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
@@ -246,7 +249,7 @@ async function scrollToPrevAiStart(): Promise<void> {
   if (!el) return;
   const findPrevTarget = (): number | null => {
     const elRect = el.getBoundingClientRect();
-    const nodes = el.querySelectorAll<HTMLElement>(".mf-msg-row.from-bot, .mf-compare-group");
+    const nodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
     let targetTop: number | null = null;
     for (const node of nodes) {
       const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
@@ -521,6 +524,7 @@ watch(
   async () => {
     await nextTick();
     scheduleRichHydrate();
+    updateScrollIndicators();
   },
 );
 
