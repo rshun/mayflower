@@ -15,6 +15,7 @@ use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use storage::{LocalStore, SearchHit, StoredMessage};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -40,6 +41,124 @@ pub(crate) struct AppState {
     locks: Mutex<HashMap<String, ProjectWriteLock>>,
     cache_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
+    close_to_tray: AtomicBool,
+    active_global_shortcut: Mutex<Option<String>>,
+}
+
+fn normalize_shortcut_input(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 80 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("全局快捷键格式无效".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+#[cfg(desktop)]
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = win.hide();
+        } else {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn setup_system_tray(app: &AppHandle) {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "显示 Mayflower", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "tray_quit", "退出应用", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
+        return;
+    };
+    let mut tray_builder = TrayIconBuilder::with_id("mayflower-tray")
+        .menu(&menu)
+        .tooltip("Mayflower")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "tray_show" => show_main_window(app),
+            "tray_quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+    if let Err(err) = tray_builder.build(app) {
+        eprintln!("mayflower tray init warning: {err}");
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(state: State<AppState>, enabled: bool) -> Result<(), String> {
+    state.close_to_tray.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_global_shortcut(
+    app: AppHandle,
+    state: State<AppState>,
+    shortcut: Option<String>,
+) -> Result<Option<String>, String> {
+    let normalized = normalize_shortcut_input(shortcut.as_deref())?;
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+        let mut active_guard = state
+            .active_global_shortcut
+            .lock()
+            .map_err(|_| "快捷键状态锁异常".to_string())?;
+        if let Some(prev) = active_guard.take() {
+            if let Ok(prev_parsed) = prev.parse::<Shortcut>() {
+                let _ = app.global_shortcut().unregister(prev_parsed);
+            }
+        }
+        if let Some(ref clean) = normalized {
+            let parsed: Shortcut = clean
+                .parse()
+                .map_err(|e| format!("快捷键格式无效（示例：Ctrl+Shift+M）：{e}"))?;
+            app.global_shortcut()
+                .register(parsed)
+                .map_err(|e| format!("全局快捷键注册失败（可能已被其他应用占用）：{e}"))?;
+            *active_guard = Some(clean.clone());
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = (&app, &state);
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -437,17 +556,39 @@ async fn download_and_install_app_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init())
-        .on_window_event(|window, event| {
-            if matches!(
-                event,
-                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
-            ) {
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::{Builder as ShortcutBuilder, ShortcutState};
+        builder = builder.plugin(
+            ShortcutBuilder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_main_window(app);
+                    }
+                })
+                .build(),
+        );
+    }
+    builder
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 let _ = window.emit("window-metrics-changed", ());
             }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    if let Some(st) = window.try_state::<AppState>() {
+                        if st.close_to_tray.load(Ordering::Relaxed) {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+            }
+            _ => {}
         })
         .setup(|app| {
             let data_dir = app
@@ -465,7 +606,11 @@ pub fn run() {
                 locks: Mutex::new(HashMap::new()),
                 cache_dir,
                 data_dir,
+                close_to_tray: AtomicBool::new(false),
+                active_global_shortcut: Mutex::new(None),
             });
+            #[cfg(desktop)]
+            setup_system_tray(app.handle());
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.center();
             }
@@ -508,6 +653,8 @@ pub fn run() {
             get_window_zoom_metrics,
             set_webview_zoom,
             set_window_title,
+            set_close_to_tray,
+            set_global_shortcut,
             project_files::list_project_files,
             project_files::read_project_file,
             project_files::get_git_context,
@@ -589,5 +736,16 @@ mod tests {
         let read_back = std::fs::read_to_string(&saved).expect("read md");
         assert_eq!(read_back, "# 会议纪要\n\n- 结论\n");
         let _ = std::fs::remove_file(&saved);
+    }
+
+    #[test]
+    fn normalizes_shortcut_input_safely() {
+        assert_eq!(normalize_shortcut_input(None).unwrap(), None);
+        assert_eq!(normalize_shortcut_input(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_shortcut_input(Some("  Ctrl+Shift+M ")).unwrap(),
+            Some("Ctrl+Shift+M".into())
+        );
+        assert!(normalize_shortcut_input(Some("Ctrl+\nM")).is_err());
     }
 }

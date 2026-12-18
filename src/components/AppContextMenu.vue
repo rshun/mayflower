@@ -105,7 +105,8 @@ function handleContextMenu(ev: MouseEvent): void {
     return;
   }
 
-  const itemCount = (hasSelection ? 1 : 0) + (msg ? 2 : 0);
+  const inTopic = store.activeTarget?.kind === "requirement";
+  const itemCount = (hasSelection ? 1 : 0) + (msg ? 2 + (inTopic ? 2 : 1) : 0);
   const pos = clampMenuCoords(ev.clientX, ev.clientY, itemCount);
   menu.value = {
     kind: "general",
@@ -211,6 +212,22 @@ function handleReplyMessage(): void {
   };
 }
 
+function handleTogglePin(): void {
+  const cur = menu.value;
+  if (!cur || cur.kind !== "general" || !cur.msg) return;
+  const msg = cur.msg;
+  closeMenu();
+  void store.toggleMessagePin(msg.chatId, msg.id);
+}
+
+function handleForkTopic(): void {
+  const cur = menu.value;
+  if (!cur || cur.kind !== "general" || !cur.msg) return;
+  const msg = cur.msg;
+  closeMenu();
+  void store.forkTopicFromMessage(msg.chatId, msg.id);
+}
+
 onMounted(() => {
   window.addEventListener("contextmenu", handleContextMenu);
   window.addEventListener("mousedown", handleGlobalMouseDown, true);
@@ -295,6 +312,21 @@ onBeforeUnmount(() => {
             @click="handleReplyMessage"
           >
             <span>{{ t("ctxMenu.quoteReply") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="handleTogglePin"
+          >
+            <span>{{ menu.msg.pinned ? t("ctxMenu.unpinMsg") : t("ctxMenu.pinMsg") }}</span>
+          </button>
+          <button
+            v-if="store.activeTarget?.kind === 'requirement'"
+            type="button"
+            class="mf-context-menu-item"
+            @click="handleForkTopic"
+          >
+            <span>{{ t("ctxMenu.forkTopic") }}</span>
           </button>
         </template>
       </template>

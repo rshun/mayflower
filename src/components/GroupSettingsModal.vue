@@ -1,21 +1,33 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n } from "@/i18n";
 import { displayBotModeLabel } from "@/services/apiChat";
 import { useWorkbenchStore } from "@/stores/workbench";
+import type { DefaultGroupConfig } from "@/types/workbench";
 
-const props = defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean; editingGroup?: DefaultGroupConfig | null }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const store = useWorkbenchStore();
 const { t } = useI18n();
+const groupName = ref("");
 const selectedBotIds = ref<string[]>([]);
+const confirmingDelete = ref(false);
+
+const isCreating = computed(() => !props.editingGroup);
+const targetGroup = computed(() => props.editingGroup ?? store.group);
 
 watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
+  () => [props.open, props.editingGroup?.id] as const,
+  ([isOpen]) => {
+    if (!isOpen) return;
+    confirmingDelete.value = false;
+    if (props.editingGroup) {
+      groupName.value = props.editingGroup.name;
+      selectedBotIds.value = [...props.editingGroup.botIds];
+    } else {
+      groupName.value = "";
       selectedBotIds.value = [...store.group.botIds];
     }
   },
@@ -32,11 +44,35 @@ function toggleBot(botId: string): void {
 }
 
 async function handleSave(): Promise<void> {
-  await store.updateGroupSettings({
-    botIds: selectedBotIds.value,
-  });
-  store.showToast("已更新群组成员");
+  const cleanName = groupName.value.trim();
+  if (!cleanName) {
+    store.showToast(t("groupModal.namePlaceholder"));
+    return;
+  }
+  if (isCreating.value) {
+    await store.createGroup(cleanName, selectedBotIds.value);
+    store.showToast(`👥 ${cleanName}`);
+  } else {
+    await store.updateGroupSettings(
+      {
+        name: cleanName,
+        botIds: selectedBotIds.value,
+      },
+      targetGroup.value.id,
+    );
+    store.showToast(`👥 ${cleanName}`);
+  }
   emit("close");
+}
+
+async function handleDeleteGroup(): Promise<void> {
+  if (!props.editingGroup) return;
+  if (!confirmingDelete.value) {
+    confirmingDelete.value = true;
+    return;
+  }
+  const ok = await store.deleteGroup(props.editingGroup.id);
+  if (ok) emit("close");
 }
 </script>
 
@@ -44,11 +80,29 @@ async function handleSave(): Promise<void> {
   <div v-if="open" class="mf-modal-backdrop" @click.self="emit('close')">
     <div class="mf-modal">
       <div class="mf-modal-header">
-        <h3>{{ t("groupModal.title", { name: store.group.name }) }}</h3>
+        <h3>
+          {{
+            isCreating
+              ? t("groupModal.createTitle")
+              : t("groupModal.title", { name: targetGroup.name })
+          }}
+        </h3>
         <button type="button" class="mf-icon-btn" @click="emit('close')">✕</button>
       </div>
 
       <div class="mf-modal-body">
+        <div class="mf-field">
+          <label for="mf-group-name-input">{{ t("groupModal.nameLabel") }}</label>
+          <input
+            id="mf-group-name-input"
+            v-model="groupName"
+            type="text"
+            class="mf-input"
+            :placeholder="t('groupModal.namePlaceholder')"
+            @keydown.enter.prevent="handleSave"
+          />
+        </div>
+
         <div class="mf-field">
           <label>{{ t("groupModal.label") }}</label>
           <div class="mf-bot-check-list">
@@ -71,9 +125,19 @@ async function handleSave(): Promise<void> {
       </div>
 
       <div class="mf-modal-footer">
+        <button
+          v-if="!isCreating && store.groups.length > 1"
+          type="button"
+          class="mf-btn danger"
+          @click="handleDeleteGroup"
+        >
+          {{ confirmingDelete ? t("groupModal.deleteConfirm") : t("groupModal.deleteBtn") }}
+        </button>
         <div class="mf-spacer" />
         <button type="button" class="mf-btn" @click="emit('close')">{{ t("common.cancel") }}</button>
-        <button type="button" class="mf-btn primary" @click="handleSave">{{ t("groupModal.save") }}</button>
+        <button type="button" class="mf-btn primary" @click="handleSave">
+          {{ isCreating ? t("groupModal.createSave") : t("groupModal.save") }}
+        </button>
       </div>
     </div>
   </div>

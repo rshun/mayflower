@@ -4,6 +4,7 @@ import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
 import { mentionsApi } from "@/services/apiChat";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
+import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   BotConfig,
@@ -59,7 +60,7 @@ const BUDGET_LABEL_KEYS: Record<ContextBudgetPreset, I18nKey> = {
 };
 
 const store = useWorkbenchStore();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const composerWrapRef = ref<HTMLElement | null>(null);
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -78,6 +79,9 @@ let fileSearchSeq = 0;
 const plusMenuOpen = ref(false);
 const manualCmdMenuOpen = ref(false);
 const skillMenuOpen = ref(false);
+const snippetsMenuOpen = ref(false);
+const newSnippetTitle = ref("");
+const newSnippetContent = ref("");
 const skillSearchQuery = ref("");
 const slashDismissed = ref(false);
 const selectedCmdIndex = ref(0);
@@ -120,11 +124,68 @@ const filteredSkills = computed(() => {
   );
 });
 
+const allQuickSnippets = computed(() => [
+  ...store.quickSnippets.map((s) => ({
+    id: s.id,
+    title: s.title,
+    content: s.content,
+    builtin: false,
+  })),
+  ...BUILT_IN_QUICK_SNIPPETS.map((s) => ({
+    id: s.id,
+    title: locale.value === "en" ? s.titleEn : s.titleZh,
+    content: s.content,
+    builtin: true,
+  })),
+]);
+
+function toggleSnippetsMenu(): void {
+  snippetsMenuOpen.value = !snippetsMenuOpen.value;
+  if (snippetsMenuOpen.value) {
+    plusMenuOpen.value = false;
+    manualCmdMenuOpen.value = false;
+    skillMenuOpen.value = false;
+    contextPopoverOpen.value = false;
+    gitPopoverOpen.value = false;
+  }
+}
+
+function insertSnippet(content: string): void {
+  const el = textareaRef.value;
+  const start = el?.selectionStart ?? cursorPos.value ?? inputText.value.length;
+  const end = el?.selectionEnd ?? start;
+  const before = inputText.value.slice(0, start);
+  const after = inputText.value.slice(end);
+  const sep = before.length > 0 && !before.endsWith("\n") && !before.endsWith(" ") ? "\n" : "";
+  const nextVal = `${before}${sep}${content}${after}`;
+  inputText.value = nextVal;
+  const nextCursor = before.length + sep.length + content.length;
+  cursorPos.value = nextCursor;
+  snippetsMenuOpen.value = false;
+  void nextTick(() => {
+    const ta = textareaRef.value;
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(nextCursor, nextCursor);
+    }
+  });
+}
+
+async function handleAddSnippet(): Promise<void> {
+  const cleanTitle = newSnippetTitle.value.trim();
+  const cleanContent = newSnippetContent.value.trim();
+  if (!cleanTitle || !cleanContent) return;
+  await store.addQuickSnippet(cleanTitle, cleanContent);
+  newSnippetTitle.value = "";
+  newSnippetContent.value = "";
+}
+
 function toggleSkillMenu(): void {
   skillMenuOpen.value = !skillMenuOpen.value;
   if (skillMenuOpen.value) {
     plusMenuOpen.value = false;
     manualCmdMenuOpen.value = false;
+    snippetsMenuOpen.value = false;
     skillSearchQuery.value = "";
   }
 }
@@ -212,6 +273,7 @@ watch(() => store.activeChatId, (id, previous) => {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
   overridePeerPolicy.value = null;
@@ -764,6 +826,7 @@ function handleKeydown(ev: KeyboardEvent): void {
       showCommandPalette.value ||
       plusMenuOpen.value ||
       skillMenuOpen.value ||
+      snippetsMenuOpen.value ||
       contextPopoverOpen.value ||
       gitPopoverOpen.value ||
       mentionItems.value.length > 0
@@ -772,6 +835,7 @@ function handleKeydown(ev: KeyboardEvent): void {
       manualCmdMenuOpen.value = false;
       plusMenuOpen.value = false;
       skillMenuOpen.value = false;
+      snippetsMenuOpen.value = false;
       contextPopoverOpen.value = false;
       gitPopoverOpen.value = false;
       slashDismissed.value = true;
@@ -910,6 +974,7 @@ async function submit(forceLockOverride = false): Promise<void> {
   manualCmdMenuOpen.value = false;
   plusMenuOpen.value = false;
   skillMenuOpen.value = false;
+  snippetsMenuOpen.value = false;
   contextPopoverOpen.value = false;
   gitPopoverOpen.value = false;
   try {
@@ -953,6 +1018,7 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
     plusMenuOpen.value = false;
     manualCmdMenuOpen.value = false;
     skillMenuOpen.value = false;
+    snippetsMenuOpen.value = false;
     contextPopoverOpen.value = false;
     gitPopoverOpen.value = false;
   }
@@ -1384,6 +1450,59 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Quick Snippets Popover (FR-PROMPT-01) -->
+    <div v-if="snippetsMenuOpen" class="mf-floating-menu mf-snippets-popover">
+      <div class="mf-cmd-palette-header">
+        <span>{{ t("composer.snippetsHeader", { count: allQuickSnippets.length }) }}</span>
+      </div>
+      <div class="mf-snippets-list">
+        <div v-for="sn in allQuickSnippets" :key="sn.id" class="mf-snippet-row">
+          <button
+            type="button"
+            class="mf-snippet-insert-btn"
+            @click="insertSnippet(sn.content)"
+          >
+            <span class="mf-snippet-title">
+              {{ sn.title }}
+              <span v-if="sn.builtin" class="mf-ext-scope-badge">{{ t("composer.snippetsBuiltinTag") }}</span>
+            </span>
+            <span class="mf-snippet-preview">{{ sn.content }}</span>
+          </button>
+          <button
+            v-if="!sn.builtin"
+            type="button"
+            class="mf-mini-btn danger"
+            :title="t('composer.snippetsDeleteTitle')"
+            @click="void store.deleteQuickSnippet(sn.id)"
+          >
+            🗑
+          </button>
+        </div>
+      </div>
+      <div class="mf-snippets-add-form">
+        <input
+          v-model="newSnippetTitle"
+          type="text"
+          class="mf-input"
+          :placeholder="t('composer.snippetsTitlePlaceholder')"
+        />
+        <textarea
+          v-model="newSnippetContent"
+          rows="2"
+          class="mf-textarea-field"
+          :placeholder="t('composer.snippetsContentPlaceholder')"
+        />
+        <button
+          type="button"
+          class="mf-mini-btn primary"
+          :disabled="!newSnippetTitle.trim() || !newSnippetContent.trim()"
+          @click="void handleAddSnippet()"
+        >
+          {{ t("composer.snippetsAddBtn") }}
+        </button>
+      </div>
+    </div>
+
     <!-- Unified Composer Card (v0.8.1) -->
     <div class="mf-composer-card">
       <input
@@ -1442,6 +1561,17 @@ onBeforeUnmount(() => {
           >
             <span class="mf-slash-glyph">/</span>
             <span>{{ t("composer.menuBtn") }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="mf-ghost-tool-btn"
+            :class="{ active: snippetsMenuOpen }"
+            :title="t('composer.snippetsBtnTitle')"
+            @click="toggleSnippetsMenu"
+          >
+            <span>⚡</span>
+            <span>{{ t("composer.snippetsBtn") }}</span>
           </button>
 
           <button

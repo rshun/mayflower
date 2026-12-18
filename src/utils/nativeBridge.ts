@@ -754,7 +754,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.8.3"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.9.0"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -766,7 +766,7 @@ export async function getAppVersionNative(fallback = "0.8.3"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.8.3"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.9.0"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
@@ -831,6 +831,16 @@ export async function downloadAndInstallAppUpdateNative(
   } finally {
     unlisten();
   }
+}
+
+export async function setCloseToTrayNative(enabled: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>("set_close_to_tray", { enabled });
+}
+
+export async function setGlobalShortcutNative(shortcut: string | null): Promise<string | null> {
+  if (!isTauriRuntime()) return shortcut?.trim() || null;
+  return tauriInvoke<string | null>("set_global_shortcut", { shortcut });
 }
 
 export async function openExternalUrlNative(url: string): Promise<void> {

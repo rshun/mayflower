@@ -51,6 +51,11 @@ const scopedApiBots = computed<BotConfig[]>(() => {
     const bot = store.bots.find((b) => b.id === botId);
     return bot?.api ? [bot] : [];
   }
+  const grp = store.groups.find((g) => g.id === targetScope.value);
+  if (grp) {
+    const allowed = new Set(grp.botIds);
+    return store.bots.filter((b) => allowed.has(b.id) && Boolean(b.api));
+  }
   return store.groupBots.filter((b) => Boolean(b.api));
 });
 

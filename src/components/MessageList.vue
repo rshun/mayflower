@@ -53,6 +53,27 @@ const canScrollPrevAi = ref(false);
 const collapsedReports = ref<Record<string, boolean>>({});
 const editingReportId = ref<string | null>(null);
 const editingReportDraft = ref("");
+const pinnedBarExpanded = ref(false);
+
+const pinnedMessages = computed(() =>
+  store.activeMessages.filter((m) => Boolean(m.pinned) && m.kind !== "context_divider"),
+);
+const canConsolidatePinned = computed(
+  () => store.activeTarget?.kind === "requirement" && Boolean(store.activeProject),
+);
+const canForkTopic = computed(() => store.activeTarget?.kind === "requirement");
+
+function jumpToPinnedMessage(msgId: string): void {
+  stickToBottom.value = false;
+  if (store.highlightedMessageId === msgId) {
+    store.highlightedMessageId = null;
+    void nextTick(() => {
+      store.highlightedMessageId = msgId;
+    });
+  } else {
+    store.highlightedMessageId = msgId;
+  }
+}
 
 function isReportCollapsed(id: string): boolean {
   return Boolean(collapsedReports.value[id]);
@@ -643,6 +664,64 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="pinnedMessages.length > 0" class="mf-pinned-bar">
+      <div class="mf-pinned-bar-head">
+        <button
+          type="button"
+          class="mf-pinned-toggle"
+          @click="pinnedBarExpanded = !pinnedBarExpanded"
+        >
+          <span>{{ pinnedBarExpanded ? "▾" : "▸" }}</span>
+          <span>{{ t("msg.pinnedBarTitle", { count: pinnedMessages.length }) }}</span>
+        </button>
+        <div class="mf-pinned-head-actions">
+          <button
+            v-if="canConsolidatePinned"
+            type="button"
+            class="mf-mini-btn primary"
+            :title="t('msg.pinnedConsolidateAllTitle')"
+            @click="store.openConsolidatePinnedToBg(store.activeChatId)"
+          >
+            {{ t("msg.pinnedConsolidateAll") }}
+          </button>
+        </div>
+      </div>
+      <div v-if="pinnedBarExpanded" class="mf-pinned-list">
+        <div v-for="pm in pinnedMessages" :key="pm.id" class="mf-pinned-item">
+          <button
+            type="button"
+            class="mf-pinned-jump"
+            :title="t('msg.pinnedJumpTitle')"
+            @click="jumpToPinnedMessage(pm.id)"
+          >
+            <span class="mf-pinned-sender">{{ pm.senderName }}</span>
+            <span class="mf-pinned-snippet">{{
+              pm.summary?.trim() || pm.text.replace(/\s+/g, " ").slice(0, 96)
+            }}</span>
+          </button>
+          <div class="mf-pinned-item-actions">
+            <button
+              v-if="canConsolidatePinned"
+              type="button"
+              class="mf-msg-action-btn"
+              :title="t('msg.pinnedConsolidateOneTitle')"
+              @click="store.openConsolidatePinnedToBg(store.activeChatId, [pm.id])"
+            >
+              📥
+            </button>
+            <button
+              type="button"
+              class="mf-msg-action-btn"
+              :title="t('msg.unpin')"
+              @click="store.toggleMessagePin(pm.chatId, pm.id)"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div v-if="hasOlderHidden" class="mf-load-older">
       <button type="button" class="mf-mini-btn" @click="loadOlderWindow">{{ t("msg.loadOlder") }}</button>
     </div>
@@ -776,6 +855,23 @@ onBeforeUnmount(() => {
                     @click.stop="startReply(msg)"
                   >
                     {{ t("msg.replyBtn") }}
+                  </button>
+                  <button
+                    type="button"
+                    class="mf-msg-action-btn"
+                    :title="msg.pinned ? t('msg.unpin') : t('msg.pin')"
+                    @click.stop="store.toggleMessagePin(msg.chatId, msg.id)"
+                  >
+                    {{ msg.pinned ? "📌" : "📍" }}
+                  </button>
+                  <button
+                    v-if="canForkTopic"
+                    type="button"
+                    class="mf-msg-action-btn"
+                    :title="t('msg.forkTopicTitle')"
+                    @click.stop="store.forkTopicFromMessage(msg.chatId, msg.id)"
+                  >
+                    🌿
                   </button>
                   <button
                     type="button"
@@ -977,6 +1073,7 @@ onBeforeUnmount(() => {
         <div class="mf-bubble-meta">
           <span class="mf-sender-name">{{ msg.senderName }}</span>
           <span class="mf-msg-time">{{ formatTime(msg.createdAt) }}</span>
+          <span v-if="msg.pinned" class="mf-pinned-badge">{{ t("msg.pinnedBadge") }}</span>
           <button
             v-if="msg.excludeFromContext"
             type="button"
@@ -1053,6 +1150,23 @@ onBeforeUnmount(() => {
                 @click.stop="store.toggleMessageExcludeFromContext(msg.chatId, msg.id)"
               >
                 {{ msg.excludeFromContext ? t("msg.includeBtn") : t("msg.excludeBtn") }}
+              </button>
+              <button
+                type="button"
+                class="mf-msg-action-btn"
+                :title="msg.pinned ? t('msg.unpin') : t('msg.pin')"
+                @click.stop="store.toggleMessagePin(msg.chatId, msg.id)"
+              >
+                {{ msg.pinned ? "📌" : "📍" }}
+              </button>
+              <button
+                v-if="canForkTopic"
+                type="button"
+                class="mf-msg-action-btn"
+                :title="t('msg.forkTopicTitle')"
+                @click.stop="store.forkTopicFromMessage(msg.chatId, msg.id)"
+              >
+                🌿
               </button>
               <button
                 type="button"

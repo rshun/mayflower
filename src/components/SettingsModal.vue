@@ -44,6 +44,17 @@ const probingServer = reactive<Record<string, boolean>>({});
 const expandedMcpTools = reactive<Record<string, boolean>>({});
 const zoomPercentDraft = ref<string>("100");
 const fontSizeDraft = ref<string>("14");
+const shortcutDraft = ref<string>("");
+
+watch(
+  () => [props.open, store.globalShortcut] as const,
+  ([isOpen, curShortcut]) => {
+    if (isOpen) {
+      shortcutDraft.value = curShortcut || "";
+    }
+  },
+  { immediate: true },
+);
 
 // Usage stats tab state (FR-OBS-01)
 const usageRangeDays = ref<number | undefined>(30);
@@ -783,6 +794,80 @@ onBeforeUnmount(() => {
                       : t("settings.checkUpdateBtn")
                 }}
               </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. Desktop Tray & Global Shortcut (FR-DESK-01) -->
+        <section class="mf-settings-section">
+          <div class="mf-settings-section-title">{{ t("settings.trayTitle") }}</div>
+
+          <div class="mf-settings-row">
+            <div>
+              <div>{{ t("settings.closeToTray") }}</div>
+              <div class="mf-muted">{{ t("settings.closeToTrayDesc") }}</div>
+            </div>
+            <button
+              type="button"
+              class="mf-btn"
+              :class="{ primary: store.closeToTray }"
+              @click="void store.setCloseToTray(!store.closeToTray)"
+            >
+              {{ store.closeToTray ? t("settings.closeToTrayOn") : t("settings.closeToTrayOff") }}
+            </button>
+          </div>
+
+          <div class="mf-settings-row mf-shortcut-row">
+            <div>
+              <div>{{ t("settings.globalShortcut") }}</div>
+              <div class="mf-muted">{{ t("settings.globalShortcutDesc") }}</div>
+            </div>
+            <div class="mf-shortcut-controls">
+              <div class="mf-settings-actions-inline">
+                <input
+                  v-model="shortcutDraft"
+                  type="text"
+                  class="mf-input mf-shortcut-input"
+                  :placeholder="t('settings.globalShortcutPlaceholder')"
+                  @keydown.enter.prevent="void store.setGlobalShortcut(shortcutDraft)"
+                />
+                <button
+                  type="button"
+                  class="mf-btn primary"
+                  @click="void store.setGlobalShortcut(shortcutDraft)"
+                >
+                  {{ t("settings.globalShortcutApply") }}
+                </button>
+                <button
+                  v-if="store.globalShortcut || shortcutDraft"
+                  type="button"
+                  class="mf-btn"
+                  @click="
+                    shortcutDraft = '';
+                    void store.setGlobalShortcut('');
+                  "
+                >
+                  {{ t("settings.globalShortcutClear") }}
+                </button>
+              </div>
+              <div class="mf-shortcut-presets">
+                <button
+                  v-for="preset in ['Ctrl+Shift+M', 'Alt+Space', 'Ctrl+Alt+M']"
+                  :key="preset"
+                  type="button"
+                  class="mf-mini-btn"
+                  :class="{ primary: store.globalShortcut === preset }"
+                  @click="
+                    shortcutDraft = preset;
+                    void store.setGlobalShortcut(preset);
+                  "
+                >
+                  {{ preset }}
+                </button>
+              </div>
+              <div v-if="store.globalShortcutError" class="mf-error-text">
+                {{ store.globalShortcutError }}
+              </div>
             </div>
           </div>
         </section>
