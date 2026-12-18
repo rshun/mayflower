@@ -4615,7 +4615,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         shareGroupContextByChat,
         projectModelOverrides,
         topicModelOverrides,
-    topicReasoningOverrides,
         peerReplyPolicyByChat,
       });
       const stateJson = JSON.stringify(localSnapshot);
