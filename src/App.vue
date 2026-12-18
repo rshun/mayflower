@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/stores/workbench";
-import type { BotConfig, ProjectItem } from "@/types/workbench";
+import type { BotConfig, DefaultGroupConfig, ProjectItem } from "@/types/workbench";
 import Sidebar from "@/components/Sidebar.vue";
 import ChatHeader from "@/components/ChatHeader.vue";
 import MessageList from "@/components/MessageList.vue";
@@ -105,6 +105,12 @@ const botModalOpen = ref(false);
 const editingBot = ref<BotConfig | null>(null);
 const opsBotId = ref<string | null>(null);
 const groupModalOpen = ref(false);
+const editingGroup = ref<DefaultGroupConfig | null>(null);
+
+function openGroupModal(targetGroup?: DefaultGroupConfig | null): void {
+  editingGroup.value = targetGroup ?? null;
+  groupModalOpen.value = true;
+}
 const projectModalOpen = ref(false);
 const editingProject = ref<ProjectItem | null>(null);
 const importModalOpen = ref(false);
@@ -180,7 +186,7 @@ onBeforeUnmount(() => {
       :style="sidebarCollapsed ? undefined : { width: `${sidebarWidth}px` }"
       @open-bot-modal="openBotModal"
       @open-bot-ops="openBotOps"
-      @open-group-modal="groupModalOpen = true"
+      @open-group-modal="openGroupModal"
       @open-project-modal="openProjectModal"
       @open-import-projects="openImportProjects"
       @open-settings="settingsModalOpen = true"
@@ -234,7 +240,11 @@ onBeforeUnmount(() => {
         }
       "
     />
-    <GroupSettingsModal :open="groupModalOpen" @close="groupModalOpen = false" />
+    <GroupSettingsModal
+      :open="groupModalOpen"
+      :editing-group="editingGroup"
+      @close="groupModalOpen = false"
+    />
     <ProjectModal
       :open="projectModalOpen"
       :editing-project="editingProject"

@@ -364,6 +364,23 @@ export interface DefaultGroupConfig {
   botIds: string[];
   mode: GroupMode;
   maxTurns: number;
+  createdAt?: string;
+}
+
+export type GroupConfig = DefaultGroupConfig;
+
+export interface CustomPromptPreset {
+  id: string;
+  label: string;
+  prompt: string;
+  updatedAt: string;
+}
+
+export interface QuickSnippet {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: string;
 }
 
 export interface ProjectItem {
@@ -517,7 +534,12 @@ export interface PersistedWorkbenchState {
   multiBotDispatchMode?: MultiBotDispatchMode;
   dmGroupFolded?: boolean;
   groupFolded?: boolean;
+  groupFoldedById?: Record<string, boolean>;
   messageFontSize?: number;
+  closeToTray?: boolean;
+  globalShortcut?: string;
+  customPromptPresets?: CustomPromptPreset[];
+  quickSnippets?: QuickSnippet[];
   projectModelOverrides?: Record<string, Record<string, string>>;
   topicModelOverrides?: Record<string, Record<string, string>>;
   topicReasoningOverrides?: Record<string, Record<string, ReasoningEffort>>;
@@ -532,6 +554,7 @@ export interface PersistedWorkbenchState {
   deletedMessageTombstones?: Record<string, string>;
   bots: BotConfig[];
   group: DefaultGroupConfig;
+  groups?: DefaultGroupConfig[];
   projects: ProjectItem[];
   requirements: RequirementItem[];
   unreadByChat: Record<string, number>;

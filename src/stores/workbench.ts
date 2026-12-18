@@ -51,6 +51,12 @@ import {
   mergeSyncStates,
   sanitizeMessageForSync,
 } from "@/services/syncEngine";
+import {
+  buildForkedTopicMessages,
+  buildPinnedSummaryMarkdown,
+  normalizeGroupsState,
+  reorderById,
+} from "@/services/workspace";
 import { currentLocale, setLocale, t } from "@/i18n";
 import {
   cancelApiChat,
@@ -78,6 +84,7 @@ import type {
   ColorPalette,
   ConnectionStatus,
   ContextBudgetPreset,
+  CustomPromptPreset,
   DefaultGroupConfig,
   DesktopEventEnvelope,
   DetectedExtensionPaths,
@@ -96,6 +103,7 @@ import type {
   ProjectFileEntry,
   ProjectItem,
   ProjectWriteLock,
+  QuickSnippet,
   ReasoningEffort,
   ReplyQuote,
   RequirementItem,
@@ -161,6 +169,8 @@ import {
   saveWorkbenchState,
   sendNativeNotification,
   setBotCursor,
+  setCloseToTrayNative,
+  setGlobalShortcutNative,
   setLocalBotAutostart,
   setWebviewZoomNative,
   setWindowTitleNative,
@@ -348,13 +358,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   );
   const bots = ref<BotConfig[]>([]);
   const botRuntime = reactive<Record<string, BotRuntimeState>>({});
-  const group = ref<DefaultGroupConfig>({
-    id: "default",
-    name: "群聊",
-    botIds: [],
-    mode: "mention",
-    maxTurns: 4,
-  });
+  const groups = ref<DefaultGroupConfig[]>([
+    {
+      id: "default",
+      name: "群聊",
+      botIds: [],
+      mode: "mention",
+      maxTurns: 4,
+    },
+  ]);
+  const activeGroupScope = ref<string>("default");
+  const groupFoldedById = reactive<Record<string, boolean>>({ default: true });
   const projects = ref<ProjectItem[]>([]);
   const requirements = ref<RequirementItem[]>([]);
   const unreadByChat = reactive<Record<string, number>>({});
@@ -375,7 +389,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.8.3");
+  const appVersion = ref<string>("0.9.0");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -419,7 +433,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let lastSyncPullAt = 0;
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
-  const groupFolded = ref<boolean>(true);
+  const closeToTray = ref<boolean>(false);
+  const globalShortcut = ref<string>("");
+  const globalShortcutError = ref<string>("");
+  const customPromptPresets = ref<CustomPromptPreset[]>([]);
+  const quickSnippets = ref<QuickSnippet[]>([]);
   const messageFontSize = ref<number>(14);
   const projectModelOverrides = reactive<Record<string, Record<string, string>>>({});
   const topicModelOverrides = reactive<Record<string, Record<string, string>>>({});
@@ -629,9 +647,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const projectScope = computed(() => {
     const target = activeTarget.value;
     if (target?.kind === "dm") return dmChatId(target.botId);
-    return target?.groupId ?? group.value.id;
+    if (target?.groupId) return target.groupId;
+    return groups.value.some((g) => g.id === activeGroupScope.value)
+      ? activeGroupScope.value
+      : (groups.value[0]?.id ?? "default");
   });
   const isPrivate = computed(() => projectScope.value.startsWith("dm:"));
+  const group = computed<DefaultGroupConfig>(() => {
+    if (!isPrivate.value) {
+      const matched = groups.value.find((g) => g.id === projectScope.value);
+      if (matched) return matched;
+    }
+    return groups.value[0] || {
+      id: "default",
+      name: "群聊",
+      botIds: [],
+      mode: "mention",
+      maxTurns: 4,
+    };
+  });
+  const groupFolded = computed(() => isGroupFolded(group.value.id));
   const activeBot = computed(() =>
     bots.value.find((b) => dmChatId(b.id) === projectScope.value) || null,
   );
@@ -742,8 +777,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       compareViewByChat: { ...compareViewByChat },
       multiBotDispatchMode: multiBotDispatchMode.value,
       dmGroupFolded: dmGroupFolded.value,
-      groupFolded: groupFolded.value,
+      groupFolded: Boolean(groupFoldedById[groups.value[0]?.id ?? "default"]),
+      groupFoldedById: { ...groupFoldedById },
       messageFontSize: messageFontSize.value,
+      closeToTray: closeToTray.value,
+      globalShortcut: globalShortcut.value || undefined,
+      customPromptPresets: JSON.parse(JSON.stringify(customPromptPresets.value)),
+      quickSnippets: JSON.parse(JSON.stringify(quickSnippets.value)),
       projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
       topicModelOverrides: JSON.parse(JSON.stringify(topicModelOverrides)),
       topicReasoningOverrides: JSON.parse(JSON.stringify(topicReasoningOverrides)),
@@ -757,7 +797,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       deletedRequirementTombstones: { ...deletedRequirementTombstones },
       deletedMessageTombstones: { ...deletedMessageTombstones },
       bots: snapshotBots,
-      group: group.value,
+      group: groups.value[0] || group.value,
+      groups: JSON.parse(JSON.stringify(groups.value)),
       projects: projects.value,
       requirements: requirements.value,
       unreadByChat: { ...unreadByChat },
@@ -847,9 +888,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     multiBotDispatchMode.value = loaded.multiBotDispatchMode === "parallel" ? "parallel" : "sequential";
     dmGroupFolded.value = loaded.dmGroupFolded === true;
-    groupFolded.value = loaded.groupFolded !== false;
+    closeToTray.value = loaded.closeToTray === true;
+    globalShortcut.value = typeof loaded.globalShortcut === "string" ? loaded.globalShortcut.trim() : "";
+    customPromptPresets.value = Array.isArray(loaded.customPromptPresets)
+      ? loaded.customPromptPresets
+          .filter((p): p is CustomPromptPreset => Boolean(p && typeof p.id === "string" && typeof p.label === "string" && typeof p.prompt === "string"))
+          .map((p) => ({ ...p }))
+      : [];
+    quickSnippets.value = Array.isArray(loaded.quickSnippets)
+      ? loaded.quickSnippets
+          .filter((s): s is QuickSnippet => Boolean(s && typeof s.id === "string" && typeof s.title === "string" && typeof s.content === "string"))
+          .map((s) => ({ ...s }))
+      : [];
     messageFontSize.value = clampMessageFontSize(loaded.messageFontSize ?? 14);
     applyMessageFontSizeToDom();
+    void setCloseToTrayNative(closeToTray.value);
+    if (globalShortcut.value) {
+      void setGlobalShortcutNative(globalShortcut.value)
+        .then((applied) => {
+          globalShortcutError.value = "";
+          if (applied) globalShortcut.value = applied;
+        })
+        .catch((err) => {
+          globalShortcutError.value = err instanceof Error ? err.message : String(err);
+        });
+    }
     if (loaded.projectModelOverrides) {
       for (const [projId, map] of Object.entries(loaded.projectModelOverrides)) {
         if (map && typeof map === "object") {
@@ -951,15 +1014,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         await saveState();
       }
     }
-    group.value = {
-      ...loaded.group,
-      name: !loaded.group.name || loaded.group.name === "默认群组" ? "群聊" : loaded.group.name,
-      mode: "mention",
-    };
-    projects.value = loaded.projects.map((p) => ({
+    const normProjects = loaded.projects.map((p) => ({
       ...p,
       icon: p.icon || "📁",
     }));
+    const legacyGroup = {
+      ...loaded.group,
+      name: !loaded.group.name || loaded.group.name === "默认群组" ? "群聊" : loaded.group.name,
+      mode: "mention" as const,
+    };
+    groups.value = normalizeGroupsState(legacyGroup, loaded.groups, normProjects);
+    for (const key of Object.keys(groupFoldedById)) {
+      delete groupFoldedById[key];
+    }
+    const primaryGroupId = groups.value[0]?.id ?? "default";
+    groupFoldedById[primaryGroupId] = loaded.groupFolded !== false;
+    if (loaded.groupFoldedById) {
+      for (const [gid, folded] of Object.entries(loaded.groupFoldedById)) {
+        if (typeof folded === "boolean") {
+          groupFoldedById[gid] = folded;
+        }
+      }
+    }
+    for (const g of groups.value) {
+      if (!(g.id in groupFoldedById)) {
+        groupFoldedById[g.id] = false;
+      }
+    }
+    if (loaded.activeTarget?.kind === "requirement" && loaded.activeTarget.groupId) {
+      activeGroupScope.value = loaded.activeTarget.groupId;
+    } else {
+      activeGroupScope.value = primaryGroupId;
+    }
+    projects.value = normProjects;
     requirements.value = loaded.requirements.map((r) => ({
       ...r,
       icon: r.icon || "💬",
@@ -1024,7 +1111,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.8.3").then((ver) => {
+    void getAppVersionNative("0.9.0").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1286,6 +1373,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function selectProjectHome(scope: string): Promise<void> {
+    if (!scope.startsWith("dm:") && groups.value.some((g) => g.id === scope)) {
+      activeGroupScope.value = scope;
+    }
     const available = new Set(projects.value.filter((p) => p.groupId === scope && !p.archived).map((p) => p.id));
     const req = requirements.value.find((r) => available.has(r.projectId));
     if (req) return selectRequirement(req.id);
@@ -1697,7 +1787,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (chatId && peerReplyPolicyByChat[chatId]) {
       return peerReplyPolicyByChat[chatId];
     }
-    const gid = group.value.id;
+    const req = chatId ? requirements.value.find((r) => r.chatId === chatId) : undefined;
+    const gid = req?.groupId || group.value.id;
     if (chatId && !chatId.startsWith("dm:") && peerReplyPolicyByChat[gid]) {
       return peerReplyPolicyByChat[gid];
     }
@@ -2947,6 +3038,95 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast("🧹 已开启新上下文，之后提问不会再携带上方历史");
   }
 
+  async function toggleMessagePin(chatId: string, msgId: string): Promise<void> {
+    const list = messagesByChat[chatId];
+    if (!list) return;
+    const msg = list.find((m) => m.id === msgId);
+    if (!msg || msg.kind === "context_divider") return;
+    msg.pinned = !msg.pinned;
+    msg.updatedAt = new Date().toISOString();
+    await persistMessage(msg);
+    emitPatchSyncOp(msg, { pinned: msg.pinned, updatedAt: msg.updatedAt });
+    showToast(msg.pinned ? "📌 已置顶该消息" : "↩ 已取消置顶");
+  }
+
+  function openConsolidatePinnedToBg(chatId: string, singleMsgId?: string): void {
+    const list = (messagesByChat[chatId] || []).filter((m) => !m.deletedAt);
+    const pinned = singleMsgId
+      ? list.filter((m) => m.id === singleMsgId)
+      : list.filter((m) => Boolean(m.pinned));
+    if (pinned.length === 0) {
+      showToast("当前话题暂无可沉淀的置顶消息");
+      return;
+    }
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const md = buildPinnedSummaryMarkdown(req?.title || "当前话题", pinned);
+    if (!md) return;
+    openAppendToProjectBg(chatId, md);
+  }
+
+  async function forkTopicFromMessage(chatId: string, msgId: string): Promise<RequirementItem | null> {
+    const srcReq = requirements.value.find((r) => r.chatId === chatId);
+    if (!srcReq) {
+      showToast("仅项目话题内支持从历史消息创建分支");
+      return null;
+    }
+    const history = messagesByChat[chatId] || (await loadMessagesForChat(chatId, 500));
+    const now = new Date().toISOString();
+    const newReqId = createId("req");
+    const newChatId = requirementChatId(srcReq.groupId, srcReq.projectId, newReqId);
+    const cloned = buildForkedTopicMessages(history, msgId, newChatId, (p) => createId(p || "msg"));
+    if (!cloned || cloned.length === 0) {
+      showToast("未找到分支起点消息");
+      return null;
+    }
+
+    const siblings = requirements.value
+      .filter((r) => r.projectId === srcReq.projectId)
+      .map((r) => r.title);
+    const title = dedupeTitle(`${srcReq.title} (分支)`, siblings);
+    const forkedReq: RequirementItem = {
+      id: newReqId,
+      projectId: srcReq.projectId,
+      groupId: srcReq.groupId,
+      title,
+      icon: "🌿",
+      status: "active",
+      chatId: newChatId,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    for (const m of cloned) {
+      await persistMessage(m);
+    }
+    messagesByChat[newChatId] = cloned;
+    if (chatSystemPrompts[chatId]) {
+      chatSystemPrompts[newChatId] = chatSystemPrompts[chatId];
+    }
+    if (chatId in includeProjectBgByChat) {
+      includeProjectBgByChat[newChatId] = includeProjectBgByChat[chatId];
+    }
+    if (chatId in shareGroupContextByChat) {
+      shareGroupContextByChat[newChatId] = shareGroupContextByChat[chatId];
+    }
+    if (topicModelOverrides[chatId]) {
+      topicModelOverrides[newChatId] = { ...topicModelOverrides[chatId] };
+    }
+    if (topicReasoningOverrides[chatId]) {
+      topicReasoningOverrides[newChatId] = { ...topicReasoningOverrides[chatId] };
+    }
+    if (peerReplyPolicyByChat[chatId]) {
+      peerReplyPolicyByChat[newChatId] = peerReplyPolicyByChat[chatId];
+    }
+
+    requirements.value.push(forkedReq);
+    await saveState();
+    await selectRequirement(forkedReq.id);
+    showToast(`🌿 已创建分支话题「${title}」（继承 ${cloned.length} 条对话）`, 3200);
+    return forkedReq;
+  }
+
   async function toggleMessageExcludeFromContext(chatId: string, msgId: string): Promise<void> {
     const list = messagesByChat[chatId];
     if (!list) return;
@@ -3376,9 +3556,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
-  async function setGroupSystemPrompt(prompt: string): Promise<void> {
+  async function setGroupSystemPrompt(prompt: string, targetGroupId?: string): Promise<void> {
     const clean = prompt.trim();
-    const gid = group.value.id;
+    const gid = targetGroupId || group.value.id;
     if (clean) {
       chatSystemPrompts[gid] = clean;
     } else {
@@ -3395,8 +3575,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  async function toggleGroupProjectBackground(): Promise<void> {
-    const gid = group.value.id;
+  async function toggleGroupProjectBackground(targetGroupId?: string): Promise<void> {
+    const gid = targetGroupId || group.value.id;
     const next = !Boolean(includeProjectBgByChat[gid]);
     includeProjectBgByChat[gid] = next;
     for (const r of requirements.value) {
@@ -3408,8 +3588,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast(next ? "📎 群聊已开启：所有群组话题自动带入项目背景" : "群聊已关闭：不再自动带入项目背景");
   }
 
-  async function toggleGroupShareContext(): Promise<void> {
-    const gid = group.value.id;
+  async function toggleGroupShareContext(targetGroupId?: string): Promise<void> {
+    const gid = targetGroupId || group.value.id;
     const next = !(shareGroupContextByChat[gid] !== false);
     shareGroupContextByChat[gid] = next;
     for (const r of requirements.value) {
@@ -3425,8 +3605,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
-  async function exportGroupProjectsToJson(): Promise<void> {
-    const gid = group.value.id;
+  async function exportGroupProjectsToJson(targetGroupId?: string): Promise<void> {
+    const gid = targetGroupId || group.value.id;
     if (activeProject.value && activeProject.value.groupId === gid) {
       await exportProjectToJson(activeProject.value.id);
       return;
@@ -3435,7 +3615,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       projects.value.find((p) => p.groupId === gid && !p.archived) ||
       projects.value.find((p) => p.groupId === gid);
     if (!targetProj) {
-      showToast("群聊下暂无可导出的工作项目");
+      showToast("该群组下暂无可导出的工作项目");
       return;
     }
     await exportProjectToJson(targetProj.id);
@@ -3458,15 +3638,113 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  async function toggleGroupFolded(): Promise<void> {
-    groupFolded.value = !groupFolded.value;
+  function isGroupFolded(groupId?: string): boolean {
+    const gid = groupId || group.value.id;
+    return Boolean(groupFoldedById[gid]);
+  }
+
+  async function toggleGroupFolded(groupId?: string): Promise<void> {
+    const gid = groupId || group.value.id;
+    groupFoldedById[gid] = !Boolean(groupFoldedById[gid]);
     await saveState();
   }
 
-  async function setGroupFolded(folded: boolean): Promise<void> {
-    if (groupFolded.value === folded) return;
-    groupFolded.value = folded;
+  async function setGroupFolded(folded: boolean, groupId?: string): Promise<void> {
+    const gid = groupId || group.value.id;
+    if (Boolean(groupFoldedById[gid]) === folded) return;
+    groupFoldedById[gid] = folded;
     await saveState();
+  }
+
+  async function saveCustomPromptPreset(input: {
+    id?: string;
+    label: string;
+    prompt: string;
+  }): Promise<CustomPromptPreset | null> {
+    const label = input.label.trim();
+    const prompt = input.prompt.trim();
+    if (!label || !prompt) return null;
+    const now = new Date().toISOString();
+    if (input.id) {
+      const idx = customPromptPresets.value.findIndex((p) => p.id === input.id);
+      if (idx >= 0) {
+        const updated: CustomPromptPreset = { ...customPromptPresets.value[idx], label, prompt, updatedAt: now };
+        customPromptPresets.value[idx] = updated;
+        await saveState();
+        return updated;
+      }
+    }
+    const created: CustomPromptPreset = { id: createId("preset"), label, prompt, updatedAt: now };
+    customPromptPresets.value.push(created);
+    await saveState();
+    return created;
+  }
+
+  async function deleteCustomPromptPreset(id: string): Promise<void> {
+    customPromptPresets.value = customPromptPresets.value.filter((p) => p.id !== id);
+    await saveState();
+  }
+
+  async function moveCustomPromptPreset(id: string, direction: "up" | "down"): Promise<void> {
+    customPromptPresets.value = reorderById(customPromptPresets.value, id, direction);
+    await saveState();
+  }
+
+  async function saveQuickSnippet(input: {
+    id?: string;
+    title: string;
+    content: string;
+  }): Promise<QuickSnippet | null> {
+    const title = input.title.trim();
+    const content = input.content.trim();
+    if (!title || !content) return null;
+    const now = new Date().toISOString();
+    if (input.id) {
+      const idx = quickSnippets.value.findIndex((s) => s.id === input.id);
+      if (idx >= 0) {
+        const updated: QuickSnippet = { ...quickSnippets.value[idx], title, content, updatedAt: now };
+        quickSnippets.value[idx] = updated;
+        await saveState();
+        return updated;
+      }
+    }
+    const created: QuickSnippet = { id: createId("snip"), title, content, updatedAt: now };
+    quickSnippets.value.push(created);
+    await saveState();
+    return created;
+  }
+
+  async function deleteQuickSnippet(id: string): Promise<void> {
+    quickSnippets.value = quickSnippets.value.filter((s) => s.id !== id);
+    await saveState();
+  }
+
+  async function setCloseToTray(enabled: boolean): Promise<void> {
+    closeToTray.value = enabled;
+    await setCloseToTrayNative(enabled);
+    await saveState();
+    showToast(enabled ? "🖥 已开启：关闭窗口时最小化到系统托盘" : "已关闭：点击关闭按钮将直接退出应用");
+  }
+
+  async function setGlobalShortcut(shortcut: string): Promise<boolean> {
+    const clean = shortcut.trim();
+    globalShortcutError.value = "";
+    try {
+      const applied = await setGlobalShortcutNative(clean || null);
+      globalShortcut.value = applied || "";
+      await saveState();
+      showToast(
+        globalShortcut.value
+          ? `⌨️ 全局快捷键已生效：${globalShortcut.value}`
+          : "已清除全局唤起快捷键",
+      );
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      globalShortcutError.value = msg;
+      showToast(msg, 4500);
+      return false;
+    }
   }
 
   function prefillComposer(text: string): void {
@@ -3738,13 +4016,73 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  // --- Default Group settings ---
-  async function updateGroupSettings(patch: { botIds: string[] }): Promise<void> {
-    group.value.botIds = [...patch.botIds];
+  // --- Multi-Group settings ---
+  async function createGroup(name: string, botIds: string[]): Promise<DefaultGroupConfig | null> {
+    const cleanName = name.trim();
+    if (!cleanName) return null;
+    const newGrp: DefaultGroupConfig = {
+      id: createId("grp"),
+      name: cleanName,
+      botIds: [...botIds],
+      mode: "mention",
+      maxTurns: 4,
+      createdAt: new Date().toISOString(),
+    };
+    groups.value.push(newGrp);
+    groupFoldedById[newGrp.id] = false;
+    activeGroupScope.value = newGrp.id;
     await saveState();
-    if (activeRequirement.value) {
+    return newGrp;
+  }
+
+  async function updateGroupSettings(
+    patch: { name?: string; botIds: string[] },
+    groupId?: string,
+  ): Promise<void> {
+    const gid = groupId || group.value.id;
+    const idx = groups.value.findIndex((g) => g.id === gid);
+    if (idx < 0) return;
+    const current = groups.value[idx];
+    const cleanName = patch.name?.trim();
+    groups.value[idx] = {
+      ...current,
+      ...(cleanName ? { name: cleanName } : {}),
+      botIds: [...patch.botIds],
+    };
+    await saveState();
+    if (activeRequirement.value && activeRequirement.value.groupId === gid) {
       await syncRequirementContext(activeRequirement.value.id);
     }
+  }
+
+  async function deleteGroup(groupId: string): Promise<boolean> {
+    if (groups.value.length <= 1) {
+      showToast("至少需要保留一个工作群组");
+      return false;
+    }
+    const target = groups.value.find((g) => g.id === groupId);
+    if (!target) return false;
+    const remaining = groups.value.filter((g) => g.id !== groupId);
+    const fallbackGroupId = remaining[0]?.id ?? "default";
+    const fallbackGroupName = remaining[0]?.name ?? "默认群组";
+    projects.value = projects.value.map((p) =>
+      p.groupId === groupId ? { ...p, groupId: fallbackGroupId } : p,
+    );
+    requirements.value = requirements.value.map((r) =>
+      r.groupId === groupId ? { ...r, groupId: fallbackGroupId } : r,
+    );
+    groups.value = remaining;
+    delete groupFoldedById[groupId];
+    delete chatSystemPrompts[groupId];
+    delete includeProjectBgByChat[groupId];
+    delete shareGroupContextByChat[groupId];
+    delete peerReplyPolicyByChat[groupId];
+    if (activeGroupScope.value === groupId) {
+      activeGroupScope.value = fallbackGroupId;
+    }
+    await saveState();
+    showToast(`🗑 已删除群组「${target.name}」（原有项目已保留至「${fallbackGroupName}」）`);
+    return true;
   }
 
   // --- Project CRUD ---
@@ -3793,8 +4131,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         updatedAt: now,
       };
       projects.value.push(saved);
-      if (saved.groupId === group.value.id) {
-        groupFolded.value = false;
+      if (!saved.groupId.startsWith("dm:")) {
+        groupFoldedById[saved.groupId] = false;
       }
       // Create an initial topic automatically for convenience
       const initialReq = await createRequirement(saved.id, "默认话题", "💬");
@@ -3980,8 +4318,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messagesByChat[chatId] = materialized;
       requirements.value.push(newReq);
 
-      if (proj.groupId === group.value.id) {
-        groupFolded.value = false;
+      if (!proj.groupId.startsWith("dm:")) {
+        groupFoldedById[proj.groupId] = false;
       }
       await saveState();
       await selectRequirement(newReq.id);
@@ -4102,8 +4440,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       totalImportedMessages += materialized.length;
     }
 
-    if (targetScope === group.value.id) {
-      groupFolded.value = false;
+    if (!targetScope.startsWith("dm:")) {
+      groupFoldedById[targetScope] = false;
     }
     await saveState();
 
@@ -4790,8 +5128,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     if (importedCount > 0) {
-      if (projectScope.value === group.value.id) {
-        groupFolded.value = false;
+      if (!projectScope.value.startsWith("dm:")) {
+        groupFoldedById[projectScope.value] = false;
       }
       await saveState();
       if (lastCreatedReqId) {
@@ -5125,6 +5463,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     bots,
     botRuntime,
     group,
+    groups,
+    groupFoldedById,
+    isGroupFolded,
+    customPromptPresets,
+    quickSnippets,
+    closeToTray,
+    globalShortcut,
+    globalShortcutError,
     projects,
     requirements,
     unreadByChat,
@@ -5247,6 +5593,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     insertContextDivider,
     toggleMessageExcludeFromContext,
     setMessagesExcludeFromContext,
+    toggleMessagePin,
+    openConsolidatePinnedToBg,
+    forkTopicFromMessage,
     getEffectivePeerReplyPolicy,
     setPeerReplyPolicy,
     setContextBudgetPreset,
@@ -5299,6 +5648,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     triggerManagedBotUpgrade,
     fetchManagedBotLog,
     updateGroupSettings,
+    createGroup,
+    deleteGroup,
+    saveCustomPromptPreset,
+    deleteCustomPromptPreset,
+    moveCustomPromptPreset,
+    saveQuickSnippet,
+    deleteQuickSnippet,
+    setCloseToTray,
+    setGlobalShortcut,
     saveProject,
     updateProjectIcon,
     toggleProjectArchive,

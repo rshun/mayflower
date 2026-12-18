@@ -5,6 +5,7 @@ import type { PresetModalTarget } from "@/components/PromptPresetModal.vue";
 import { useWorkbenchStore } from "@/stores/workbench";
 import type {
   BotConfig,
+  DefaultGroupConfig,
   PeerReplyContextPolicy,
   ProjectItem,
   RequirementItem,
@@ -19,7 +20,7 @@ import { useI18n } from "@/i18n";
 const emit = defineEmits<{
   (e: "open-bot-modal", bot?: BotConfig): void;
   (e: "open-bot-ops", botId: string): void;
-  (e: "open-group-modal"): void;
+  (e: "open-group-modal", group?: DefaultGroupConfig | null): void;
   (e: "open-project-modal", project?: ProjectItem): void;
   (e: "open-import-projects", tab?: "scan" | "bundle"): void;
   (e: "open-settings"): void;
@@ -51,10 +52,11 @@ const renameReqTitle = ref("");
 
 type SidebarContextMenuState =
   | { kind: "topic"; x: number; y: number; req: RequirementItem; isPrivate: boolean }
-  | { kind: "group"; x: number; y: number };
+  | { kind: "group"; x: number; y: number; group: DefaultGroupConfig };
 
 const contextMenu = ref<SidebarContextMenuState | null>(null);
 const contextMenuRef = ref<HTMLElement | null>(null);
+const confirmingDeleteGroupId = ref<string | null>(null);
 
 function clampMenuCoords(x: number, y: number): { x: number; y: number } {
   if (typeof window === "undefined") return { x, y };
@@ -66,16 +68,32 @@ function clampMenuCoords(x: number, y: number): { x: number; y: number } {
 
 function openTopicContextMenu(ev: MouseEvent, req: RequirementItem, isPrivate: boolean): void {
   const pos = clampMenuCoords(ev.clientX, ev.clientY);
+  confirmingDeleteGroupId.value = null;
   contextMenu.value = { kind: "topic", x: pos.x, y: pos.y, req, isPrivate };
 }
 
-function openGroupContextMenu(ev: MouseEvent): void {
+function openGroupContextMenu(ev: MouseEvent, grp: DefaultGroupConfig): void {
   const pos = clampMenuCoords(ev.clientX, ev.clientY);
-  contextMenu.value = { kind: "group", x: pos.x, y: pos.y };
+  confirmingDeleteGroupId.value = null;
+  contextMenu.value = { kind: "group", x: pos.x, y: pos.y, group: grp };
 }
 
 function closeContextMenu(): void {
   contextMenu.value = null;
+  confirmingDeleteGroupId.value = null;
+}
+
+function groupForRequirement(req: RequirementItem): DefaultGroupConfig {
+  return store.groups.find((g) => g.id === req.groupId) ?? store.group;
+}
+
+async function handleContextDeleteGroup(grp: DefaultGroupConfig): Promise<void> {
+  if (confirmingDeleteGroupId.value !== grp.id) {
+    confirmingDeleteGroupId.value = grp.id;
+    return;
+  }
+  closeContextMenu();
+  await store.deleteGroup(grp.id);
 }
 
 function handleGlobalMouseDown(ev: MouseEvent): void {
@@ -114,32 +132,39 @@ const botSections = computed(() =>
   }),
 );
 
-const groupSection = computed(() => {
-  const scope = store.group.id;
-  const allProjects = store.projects.filter((p) => p.groupId === scope);
-  return {
-    bot: null as BotConfig | null,
-    scope,
-    projects: allProjects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
-    hasArchived: allProjects.some((p) => p.archived),
-  };
-});
+const groupSections = computed(() =>
+  store.groups.map((grp) => {
+    const scope = grp.id;
+    const allProjects = store.projects.filter((p) => p.groupId === scope);
+    return {
+      bot: null as BotConfig | null,
+      grp,
+      scope,
+      projects: allProjects.filter((p) => !p.archived || showArchivedProjects.value[scope]),
+      hasArchived: allProjects.some((p) => p.archived),
+    };
+  }),
+);
 
 const visibleSections = computed(() =>
-  store.dmGroupFolded ? [groupSection.value] : [...botSections.value, groupSection.value],
+  store.dmGroupFolded
+    ? groupSections.value
+    : [
+        ...botSections.value.map((sec) => ({ ...sec, grp: null as DefaultGroupConfig | null })),
+        ...groupSections.value,
+      ],
 );
 
 const totalPrivateUnread = computed(() =>
   store.bots.reduce((sum, bot) => sum + privateUnread(bot.id), 0),
 );
 
-const groupTotalUnread = computed(() => {
-  const gid = store.group.id;
+function groupUnreadCount(groupId: string): number {
   return store.requirements.reduce(
-    (sum, r) => sum + (r.groupId === gid ? store.unreadByChat[r.chatId] || 0 : 0),
-    store.unreadByChat[gid] || 0,
+    (sum, r) => sum + (r.groupId === groupId ? store.unreadByChat[r.chatId] || 0 : 0),
+    store.unreadByChat[groupId] || 0,
   );
-});
+}
 
 async function openInScope(
   scope: string,
@@ -447,7 +472,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
       </div>
       <div class="mf-conversations">
       <section
-        v-for="{ bot, scope, projects, hasArchived } in visibleSections"
+        v-for="{ bot, grp, scope, projects, hasArchived } in visibleSections"
         :key="scope"
         :class="{ 'mf-group-section': !bot, 'is-top': !bot && store.dmGroupFolded }"
       >
@@ -515,18 +540,27 @@ function statusBadgeLabel(status: RequirementStatus): string {
         class="mf-section-header"
         :class="{ clickable: !bot }"
         :title="!bot ? t('sidebar.groupHeaderTitle') : undefined"
-        @click="!bot && store.toggleGroupFolded()"
-        @contextmenu.prevent="!bot && openGroupContextMenu($event)"
+        @click="grp && store.toggleGroupFolded(grp.id)"
+        @contextmenu.prevent="grp && openGroupContextMenu($event, grp)"
       >
         <span v-if="bot" class="mf-group-name">{{ t("sidebar.privateProjects") }}</span>
-        <span v-else class="mf-group-title">
-          <span class="mf-section-chevron">{{ store.groupFolded ? "▸" : "▾" }}</span>
-          <span class="mf-group-name" :title="store.group.name">👥 {{ store.group.name }}</span>
-          <span v-if="store.groupFolded && groupTotalUnread > 0" class="mf-unread-pill">
-            {{ groupTotalUnread }}
+        <span v-else-if="grp" class="mf-group-title">
+          <span class="mf-section-chevron">{{ store.isGroupFolded(grp.id) ? "▸" : "▾" }}</span>
+          <span class="mf-group-name" :title="grp.name">👥 {{ grp.name }}</span>
+          <span v-if="store.isGroupFolded(grp.id) && groupUnreadCount(grp.id) > 0" class="mf-unread-pill">
+            {{ groupUnreadCount(grp.id) }}
           </span>
         </span>
-        <div class="mf-header-actions" @click.stop>
+        <div class="mf-header-actions mf-group-header-actions" @click.stop>
+          <button
+            v-if="grp && scope === store.groups[0]?.id"
+            type="button"
+            class="mf-mini-btn"
+            :title="t('sidebar.menu.newGroupTitle')"
+            @click.stop="emit('open-group-modal', null)"
+          >
+            {{ t("sidebar.menu.newGroup") }}
+          </button>
           <button
             v-if="bot"
             type="button"
@@ -547,7 +581,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
         </div>
       </div>
 
-      <div v-if="bot || !store.groupFolded" class="mf-tree">
+      <div v-if="bot || (grp && !store.isGroupFolded(grp.id))" class="mf-tree">
         <div v-if="!bot" class="mf-project-import-bar">
           <button
             type="button"
@@ -1079,54 +1113,58 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              emit('open-group-modal');
+              emit('open-group-modal', groupForRequirement(contextMenu.req));
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.groupManageBots") }}</span>
-            <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
+            <span class="mf-context-menu-state">{{ groupForRequirement(contextMenu.req).botIds.length }}</span>
           </button>
         </template>
 
         <template v-else>
-          <div class="mf-context-menu-head">👥 {{ store.group.name }}</div>
+          <div class="mf-context-menu-head">👥 {{ contextMenu.group.name }}</div>
           <button
             type="button"
             class="mf-context-menu-item"
             @click="
-              emit('open-preset-modal', { scope: 'group', title: store.group.name });
+              emit('open-preset-modal', {
+                scope: 'group',
+                groupId: contextMenu.group.id,
+                title: contextMenu.group.name,
+              });
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.preset") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.chatSystemPrompts[store.group.id]?.trim() ? t("sidebar.menu.presetSet") : t("common.default") }}
+              {{ store.chatSystemPrompts[contextMenu.group.id]?.trim() ? t("sidebar.menu.presetSet") : t("common.default") }}
             </span>
           </button>
           <button
             type="button"
             class="mf-context-menu-item"
             @click="
-              void store.toggleGroupProjectBackground();
+              void store.toggleGroupProjectBackground(contextMenu.group.id);
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.topicBg") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.includeProjectBgByChat[store.group.id] ? t("common.on") : t("common.off") }}
+              {{ store.includeProjectBgByChat[contextMenu.group.id] ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
             type="button"
             class="mf-context-menu-item"
             @click="
-              void store.toggleGroupShareContext();
+              void store.toggleGroupShareContext(contextMenu.group.id);
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.groupShare") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.shareGroupContextByChat[store.group.id] !== false ? t("common.on") : t("common.off") }}
+              {{ store.shareGroupContextByChat[contextMenu.group.id] !== false ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
@@ -1135,15 +1173,15 @@ function statusBadgeLabel(status: RequirementStatus): string {
             :title="t('sidebar.menu.groupPeerPolicyTitle')"
             @click="
               void store.setPeerReplyPolicy(
-                'global',
-                nextPeerPolicy(store.peerReplyContextPolicy),
+                contextMenu.group.id,
+                nextPeerPolicy(store.peerReplyPolicyByChat[contextMenu.group.id] || store.peerReplyContextPolicy),
               );
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.groupPeerPolicy") }}</span>
             <span class="mf-context-menu-state">
-              {{ peerPolicyShortLabel(store.peerReplyContextPolicy) }}
+              {{ peerPolicyShortLabel(store.peerReplyPolicyByChat[contextMenu.group.id] || store.peerReplyContextPolicy) }}
             </span>
           </button>
           <div class="mf-context-menu-sep" />
@@ -1151,7 +1189,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              emit('open-import-projects', 'bundle');
+              void openInScope(contextMenu.group.id, 'import', undefined, 'bundle');
               closeContextMenu();
             "
           >
@@ -1161,7 +1199,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              emit('open-import-projects', 'scan');
+              void openInScope(contextMenu.group.id, 'import', undefined, 'scan');
               closeContextMenu();
             "
           >
@@ -1171,22 +1209,47 @@ function statusBadgeLabel(status: RequirementStatus): string {
             type="button"
             class="mf-context-menu-item"
             @click="
-              void store.exportGroupProjectsToJson();
+              void store.exportGroupProjectsToJson(contextMenu.group.id);
               closeContextMenu();
             "
           >
             <span>{{ t("sidebar.menu.groupExport") }}</span>
           </button>
+          <div class="mf-context-menu-sep" />
           <button
             type="button"
             class="mf-context-menu-item"
             @click="
-              emit('open-group-modal');
+              emit('open-group-modal', null);
               closeContextMenu();
             "
           >
-            <span>{{ t("sidebar.menu.groupManageBots") }}</span>
-            <span class="mf-context-menu-state">{{ store.groupBots.length }}</span>
+            <span>{{ t("sidebar.menu.groupNewCustom") }}</span>
+          </button>
+          <button
+            type="button"
+            class="mf-context-menu-item"
+            @click="
+              emit('open-group-modal', contextMenu.group);
+              closeContextMenu();
+            "
+          >
+            <span>{{ t("sidebar.menu.groupEditSettings") }}</span>
+            <span class="mf-context-menu-state">{{ contextMenu.group.botIds.length }}</span>
+          </button>
+          <button
+            v-if="store.groups.length > 1"
+            type="button"
+            class="mf-context-menu-item danger"
+            @click="void handleContextDeleteGroup(contextMenu.group)"
+          >
+            <span>
+              {{
+                confirmingDeleteGroupId === contextMenu.group.id
+                  ? t("sidebar.menu.groupDeleteConfirm", { name: contextMenu.group.name })
+                  : t("sidebar.menu.groupDelete")
+              }}
+            </span>
           </button>
         </template>
       </div>
