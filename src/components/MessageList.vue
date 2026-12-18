@@ -705,7 +705,7 @@ onBeforeUnmount(() => {
               type="button"
               class="mf-msg-action-btn"
               :title="t('msg.pinnedConsolidateOneTitle')"
-              @click="store.openConsolidatePinnedToBg(store.activeChatId, [pm.id])"
+              @click="store.openConsolidatePinnedToBg(store.activeChatId, pm.id)"
             >
               📥
             </button>

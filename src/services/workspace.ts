@@ -57,7 +57,7 @@ export function normalizeGroupsState(
       botIds: Array.isArray(raw.botIds)
         ? raw.botIds.filter((b): b is string => typeof b === "string" && b.trim().length > 0)
         : [],
-      mode: raw.mode === "sequential" || raw.mode === "broadcast" ? raw.mode : "mention",
+      mode: "mention",
       maxTurns: typeof raw.maxTurns === "number" && raw.maxTurns > 0 ? Math.round(raw.maxTurns) : 4,
       createdAt: raw.createdAt,
     });

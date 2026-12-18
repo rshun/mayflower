@@ -175,7 +175,7 @@ async function handleAddSnippet(): Promise<void> {
   const cleanTitle = newSnippetTitle.value.trim();
   const cleanContent = newSnippetContent.value.trim();
   if (!cleanTitle || !cleanContent) return;
-  await store.addQuickSnippet(cleanTitle, cleanContent);
+  await store.saveQuickSnippet({ title: cleanTitle, content: cleanContent });
   newSnippetTitle.value = "";
   newSnippetContent.value = "";
 }

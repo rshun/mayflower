@@ -39,12 +39,12 @@ async function saveDraftAsCustomPreset(): Promise<void> {
   const cleanName = newPresetName.value.trim();
   const cleanPrompt = draft.value.trim();
   if (!cleanName || !cleanPrompt) return;
-  await store.addCustomPromptPreset(cleanName, cleanPrompt);
+  await store.saveCustomPromptPreset({ label: cleanName, prompt: cleanPrompt });
   newPresetName.value = "";
 }
 
 async function copyBuiltinToMine(name: string, prompt: string): Promise<void> {
-  await store.addCustomPromptPreset(name, prompt);
+  await store.saveCustomPromptPreset({ label: name, prompt });
   draft.value = prompt;
 }
 
@@ -127,7 +127,7 @@ async function applyPrompt(prompt: string): Promise<void> {
                 :class="{ active: currentPrompt === cp.prompt }"
                 @click="applyPrompt(cp.prompt)"
               >
-                {{ cp.name }}
+                {{ cp.label }}
               </button>
               <div class="mf-preset-row-actions">
                 <button
@@ -135,7 +135,7 @@ async function applyPrompt(prompt: string): Promise<void> {
                   class="mf-mini-btn"
                   :disabled="idx === 0"
                   :title="t('presetModal.moveUpTitle')"
-                  @click="void store.moveCustomPromptPreset(cp.id, -1)"
+                  @click="void store.moveCustomPromptPreset(cp.id, 'up')"
                 >
                   ↑
                 </button>
@@ -144,7 +144,7 @@ async function applyPrompt(prompt: string): Promise<void> {
                   class="mf-mini-btn"
                   :disabled="idx === store.customPromptPresets.length - 1"
                   :title="t('presetModal.moveDownTitle')"
-                  @click="void store.moveCustomPromptPreset(cp.id, 1)"
+                  @click="void store.moveCustomPromptPreset(cp.id, 'down')"
                 >
                   ↓
                 </button>
