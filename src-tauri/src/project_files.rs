@@ -596,6 +596,39 @@ fn run_readonly_git(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub fn get_git_branch(work_dir: String) -> Result<Option<String>, String> {
+    let trimmed_dir = work_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Ok(None);
+    }
+    let Ok(root) = PathBuf::from(trimmed_dir).canonicalize() else {
+        return Ok(None);
+    };
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let Ok(inside) = run_readonly_git(&root, &["rev-parse", "--is-inside-work-tree"]) else {
+        return Ok(None);
+    };
+    if !inside.trim().eq_ignore_ascii_case("true") {
+        return Ok(None);
+    }
+    if let Ok(sym) = run_readonly_git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+        let clean = sym.trim();
+        if !clean.is_empty() {
+            return Ok(Some(clean.to_owned()));
+        }
+    }
+    if let Ok(sha) = run_readonly_git(&root, &["rev-parse", "--short", "HEAD"]) {
+        let clean = sha.trim();
+        if !clean.is_empty() {
+            return Ok(Some(format!("HEAD@{clean}")));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 pub fn get_git_context(
     work_dir: String,
     kind: String,
@@ -803,6 +836,28 @@ mod tests {
 
         let root = make_temp_project("git_bad_kind");
         assert!(get_git_context(root.to_string_lossy().into_owned(), "push".into(), None).is_err());
+        assert_eq!(get_git_branch(String::new()).unwrap(), None);
+        assert_eq!(
+            get_git_branch(root.join("missing_subdir").to_string_lossy().into_owned()).unwrap(),
+            None
+        );
+        if std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .arg("init")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["symbolic-ref", "HEAD", "refs/heads/feat/branch-indicator"])
+                .output();
+            assert_eq!(
+                get_git_branch(root.to_string_lossy().into_owned()).unwrap(),
+                Some("feat/branch-indicator".to_owned())
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

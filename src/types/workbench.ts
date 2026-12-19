@@ -461,6 +461,8 @@ export interface ChatMessage {
   durationMs?: number;
   modelName?: string;
   triggerMessageId?: string;
+  /** Explicit switch-bot approval, scoped to this reply and its trigger. */
+  regenerateRecipientId?: string;
   replyTo?: ReplyQuote;
   buttons?: InlineButton[][];
   attachments?: AttachmentMeta[];
@@ -479,6 +481,7 @@ export interface ChatMessage {
 }
 
 export interface ActiveProgress {
+  source: "local" | "api" | "queue";
   progressId: string;
   chatId: string;
   botId: string;
@@ -496,6 +499,7 @@ export interface ProjectWriteLock {
   requirement_id: string;
   requirement_title: string;
   acquired_at: string;
+  lease_id?: string;
 }
 
 export interface SearchHit {

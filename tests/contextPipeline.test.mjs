@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildContextPlan,
+  restorePromptImages,
   buildMeetingReportPrompt,
   compactPeerReplyText,
   estimateTextTokens,
@@ -279,7 +280,7 @@ test("FR-CTX-04 supports >21 turns under standard budget and detects 512KB hard 
   assert.equal(compactTrim.breakdown.overHardLimit, true);
 });
 
-test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window trigger summary, and quoteOnly", () => {
+test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window quote isolation, and quoteOnly", () => {
   const bigCode = Array.from({ length: 16 }, (_, i) => `step_${i}()`).join("\n");
   const history = [
     {
@@ -352,7 +353,7 @@ test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window trigge
   assert.equal(allTextInWin.split("WINDOW_BODY_UNIQUE_777").length - 1, 2); // once in history, once in 80-char anchor snippet; not full duplicate
   assert.ok(allTextInWin.includes("[针对上方 BotB 的回复"));
 
-  // 2) Quoting a pre-divider Bot reply brings full body + triggering user question summary
+  // 2) Quoting a pre-divider Bot reply includes the quoted body only
   const crossWinPlan = buildContextPlan(
     [
       ...history,
@@ -373,7 +374,7 @@ test("FR-CTX-05 handles in-window anchor, compact exemption, cross-window trigge
   );
   const crossText = crossWinPlan.turns.map((t) => t.content).join("\n");
   assert.ok(crossText.includes("SPANISH_FULL_CONTENT_888"));
-  assert.ok(crossText.includes("触发该回复的原用户提问：最初的问题：数据库选型原因"));
+  assert.ok(!crossText.includes("最初的问题：数据库选型原因"));
 
   // 3) quoteOnly skips group history completely
   const quoteOnlyPlan = buildContextPlan(
@@ -633,4 +634,118 @@ test("BUG-14 & BUG-17: excluding target cutoff prompt never falls back to previo
   });
   assert.equal(nonUserCutoffPlan.cutoffTargetMismatch, true);
   assert.deepEqual(nonUserCutoffPlan.turns, []);
+});
+
+test("BUG-19: regenerating a quote never appends another recipient's private prompt", () => {
+  const history = [
+    { id: "u", chatId: CHAT, senderType: "user", text: "PRIVATE_B", apiRecipients: ["B"] },
+    { id: "r", chatId: CHAT, senderType: "bot", botId: "B", text: "QUOTED_REPLY" },
+    { id: "q", chatId: CHAT, senderType: "user", text: "FOLLOW_UP", apiRecipients: ["A"],
+      replyTo: { messageId: "r", senderName: "B", excerpt: "QUOTED_REPLY" } },
+  ];
+  for (const bot of ["A", "C"]) {
+    const plan = buildContextPlan(history, bot, CHAT, {
+      cutoffMessageId: "q",
+      shareGroupContext: false,
+      allowCutoffTargetWithoutRecipient: bot === "C",
+    });
+    const text = plan.turns.map((turn) => turn.content).join(" ");
+    assert.match(text, /QUOTED_REPLY/);
+    assert.match(text, /FOLLOW_UP/);
+    assert.doesNotMatch(text, /PRIVATE_B/);
+  }
+});
+
+test("BUG-27: restore embedded images or reject an incomplete replay", () => {
+  const image = { mime: "image/png", name: "a.png", is_image: true, url: "data:image/png;base64,YQ==" };
+  assert.deepEqual(restorePromptImages({ attachments: [image] }),
+    [{ mime: image.mime, name: image.name, dataBase64: "YQ==" }]);
+  const upperMimeWithSpace = {
+    mime: "Image/PNG",
+    name: "b.png",
+    is_image: true,
+    url: "data:Image/PNG;base64, YQ==\n",
+  };
+  assert.deepEqual(restorePromptImages({ attachments: [upperMimeWithSpace] }),
+    [{ mime: "image/png", name: "b.png", dataBase64: "YQ==" }]);
+  assert.equal(restorePromptImages({ attachments: [image, { ...image, url: "" }] }), null);
+});
+
+test("BUG-28: active context anchor and excludeFromContext isolate quoted prompts while non-anchor report cards keep continuity", () => {
+  const historyWithAnchor = [
+    { id: "u_old", chatId: CHAT, senderType: "user", text: "PRE_ANCHOR_SECRET_PROMPT", apiRecipients: ["A", "B"] },
+    { id: "r_old", chatId: CHAT, senderType: "bot", botId: "B", senderName: "BotB", text: "PRE_ANCHOR_BOT_REPLY", triggerMessageId: "u_old" },
+    { id: "div_1", chatId: CHAT, kind: "context_divider", senderType: "system", text: "新上下文" },
+    {
+      id: "u_new",
+      chatId: CHAT,
+      senderType: "user",
+      text: "POST_ANCHOR_FOLLOWUP",
+      apiRecipients: ["A"],
+      replyTo: { messageId: "r_old", senderName: "BotB", excerpt: "SHORT_EXCERPT" },
+    },
+  ];
+  const anchorPlan = buildContextPlan(historyWithAnchor, "A", CHAT, { shareGroupContext: false });
+  const anchorJoined = anchorPlan.turns.map((t) => t.content).join("\n");
+  assert.doesNotMatch(anchorJoined, /PRE_ANCHOR_SECRET_PROMPT/);
+  assert.match(anchorJoined, /PRE_ANCHOR_BOT_REPLY/);
+
+  // Non-anchor report card (useAsContextAnchor: false) must NOT break trigger prompt lookup in the same context window
+  const historyWithNonAnchorReport = [
+    { id: "u_win", chatId: CHAT, senderType: "user", text: "SAME_WINDOW_SHARED_PROMPT", apiRecipients: ["A", "B"] },
+    { id: "r_win", chatId: CHAT, senderType: "bot", botId: "B", senderName: "BotB", text: "SAME_WINDOW_BOT_B_REPLY", triggerMessageId: "u_win" },
+    {
+      id: "report_card",
+      chatId: CHAT,
+      kind: "context_divider",
+      senderType: "system",
+      text: "会议报告",
+      summary: "REPORT_SUMMARY_NOT_ANCHOR",
+      useAsContextAnchor: false,
+    },
+    {
+      id: "u_follow",
+      chatId: CHAT,
+      senderType: "user",
+      text: "PLEASE_REVIEW_B",
+      apiRecipients: ["A"],
+      replyTo: { messageId: "r_win", senderName: "BotB", excerpt: "SAME_WINDOW_BOT_B_REPLY" },
+    },
+  ];
+  const nonAnchorPlan = buildContextPlan(historyWithNonAnchorReport, "A", CHAT, { shareGroupContext: false });
+  const nonAnchorJoined = nonAnchorPlan.turns.map((t) => t.content).join("\n");
+  assert.match(nonAnchorJoined, /SAME_WINDOW_SHARED_PROMPT/);
+
+  // Excluded trigger prompt must NOT be appended when quoting the Bot reply that answered it
+  const historyWithExcludedTrigger = [
+    {
+      id: "u_excl_prompt",
+      chatId: CHAT,
+      senderType: "user",
+      text: "EXCLUDED_TRIGGER_PROMPT_SECRET_9999",
+      apiRecipients: ["A", "B"],
+      excludeFromContext: true,
+    },
+    {
+      id: "r_from_excl",
+      chatId: CHAT,
+      senderType: "bot",
+      botId: "B",
+      senderName: "BotB",
+      text: "QUOTED_BOT_REPLY_SAFE",
+      triggerMessageId: "u_excl_prompt",
+    },
+    {
+      id: "u_q",
+      chatId: CHAT,
+      senderType: "user",
+      text: "CHECK_QUOTE",
+      apiRecipients: ["A"],
+      replyTo: { messageId: "r_from_excl", senderName: "BotB", excerpt: "QUOTED_BOT_REPLY_SAFE" },
+    },
+  ];
+  const exclPlan = buildContextPlan(historyWithExcludedTrigger, "A", CHAT, { shareGroupContext: false });
+  const exclJoined = exclPlan.turns.map((t) => t.content).join("\n");
+  assert.doesNotMatch(exclJoined, /EXCLUDED_TRIGGER_PROMPT_SECRET_9999/);
+  assert.match(exclJoined, /QUOTED_BOT_REPLY_SAFE/);
 });

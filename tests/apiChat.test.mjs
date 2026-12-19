@@ -447,21 +447,30 @@ test("buildSkillSystemSection injects active skill content and deduplicates inde
   assert.equal(buildSkillSystemSection({ autoIndexSkills: [], activeSkills: [] }), "");
 });
 
-test("OpenCode directMode label/validation and zoom/font clamps work cleanly", () => {
-  assert.equal(
-    displayBotModeLabel({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "plan" }),
-    "直连",
-  );
-  assert.equal(
-    displayBotModeLabel({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "build" }),
-    "直连 · 可写(build)",
-  );
-  assert.equal(
-    apiProfileError({ provider: "opencode", keyEnv: "", model: "", handle: "oc-cli", directMode: "build" }),
-    "",
-  );
+test("Direct CLI directMode label/validation across all 4 CLIs and zoom/font clamps work cleanly", () => {
+  for (const provider of ["codex", "antigravity", "grok", "opencode"]) {
+    assert.equal(
+      displayBotModeLabel({ provider, keyEnv: "", model: "", handle: `${provider}-cli`, directMode: "plan" }),
+      "直连",
+    );
+    assert.equal(
+      displayBotModeLabel({ provider, keyEnv: "", model: "", handle: `${provider}-cli`, directMode: "build" }),
+      "直连 · 可写(build)",
+    );
+    assert.equal(
+      apiProfileError({ provider, keyEnv: "", model: "", handle: `${provider}-cli`, directMode: "build" }),
+      "",
+    );
+  }
   assert.notEqual(
-    apiProfileError({ provider: "codex", keyEnv: "", model: "", handle: "codex-cli", directMode: "build" }),
+    apiProfileError({
+      provider: "deepseek",
+      authMode: "env",
+      keyEnv: "DEEPSEEK_API_KEY",
+      model: "deepseek-chat",
+      handle: "deepseek",
+      directMode: "build",
+    }),
     "",
   );
   assert.notEqual(

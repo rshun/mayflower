@@ -42,13 +42,22 @@ const groupPickerErrors = reactive<Record<string, string>>({});
 const activeApiBot = computed(() => (store.activeBot?.api ? store.activeBot : null));
 const activeBotIsOpenCodeBuild = computed(
   () =>
-    activeApiBot.value?.api?.provider === "opencode" &&
-    activeApiBot.value.api.directMode === "build",
+    Boolean(
+      activeApiBot.value?.api &&
+        isDirect(activeApiBot.value.api.provider) &&
+        activeApiBot.value.api.directMode === "build",
+    ),
 );
 const groupOpenCodeBuildBots = computed(() =>
   groupApiBots.value.filter(
-    (b) => b.api.provider === "opencode" && b.api.directMode === "build",
+    (b) => isDirect(b.api.provider) && b.api.directMode === "build",
   ),
+);
+const hasLocalWritableProject = computed(
+  () =>
+    store.activeTarget?.kind === "requirement" &&
+    store.chatBots.some((b) => !b.api) &&
+    (store.activeProject?.writeDirs?.length ?? 0) > 0,
 );
 const activeBotModels = computed(() => activeApiBot.value?.api?.cachedModels ?? []);
 const isTopicView = computed(() => store.activeTarget?.kind === "requirement");
@@ -740,9 +749,12 @@ onBeforeUnmount(() => {
             {{ t("header.topicSubRecent") }}
           </span>
         </div>
-        <div v-else-if="groupOpenCodeBuildBots.length > 0" class="mf-header-sub">
-          <span class="mf-writable-badge">
+        <div v-else-if="groupOpenCodeBuildBots.length > 0 || hasLocalWritableProject" class="mf-header-sub">
+          <span v-if="groupOpenCodeBuildBots.length > 0" class="mf-writable-badge">
             {{ t("header.writableBuildBadge") }}: {{ groupOpenCodeBuildBots.map((b) => b.name).join(", ") }}
+          </span>
+          <span v-if="hasLocalWritableProject" class="mf-writable-badge">
+            {{ t("header.localWritableBadge") }}
           </span>
         </div>
       </template>

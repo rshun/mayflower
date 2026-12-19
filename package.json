@@ -1,6 +1,6 @@
 {
   "name": "mayflower",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "private": true,
   "description": "Cross-platform multi-bot desktop workbench for agent-bot (Tauri 2 + Vue 3)",
   "type": "module",

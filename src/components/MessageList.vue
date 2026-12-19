@@ -50,6 +50,7 @@ const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
 const canScrollTop = ref(false);
 const canScrollPrevAi = ref(false);
+const canScrollNextAi = ref(false);
 const collapsedReports = ref<Record<string, boolean>>({});
 const editingReportId = ref<string | null>(null);
 const editingReportDraft = ref("");
@@ -247,22 +248,53 @@ function updateScrollIndicators(): void {
   if (!el) {
     canScrollTop.value = false;
     canScrollPrevAi.value = false;
+    canScrollNextAi.value = false;
     return;
   }
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  const distFromBottom = maxScrollTop - el.scrollTop;
   stickToBottom.value = distFromBottom < 72;
   canScrollTop.value = el.scrollTop > 40 || hasOlderHidden.value;
   const elRect = el.getBoundingClientRect();
   const aiNodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
   let hasPrevAi = false;
+  let hasNextAi = false;
   for (const node of aiNodes) {
     const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
     if (top < el.scrollTop - 10) {
       hasPrevAi = true;
+    }
+    if (el.scrollTop < maxScrollTop - 4 && top > el.scrollTop + 16) {
+      hasNextAi = true;
+    }
+    if (hasPrevAi && hasNextAi) {
       break;
     }
   }
   canScrollPrevAi.value = hasPrevAi || hasOlderHidden.value;
+  canScrollNextAi.value = hasNextAi;
+}
+
+function scrollToNextAiStart(): void {
+  const el = containerRef.value;
+  if (!el) return;
+  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (el.scrollTop >= maxScrollTop - 4) return;
+  const elRect = el.getBoundingClientRect();
+  const nodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
+  let targetTop: number | null = null;
+  for (const node of nodes) {
+    const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
+    if (top > el.scrollTop + 16) {
+      targetTop = top;
+      break;
+    }
+  }
+  if (targetTop !== null) {
+    const nextTop = Math.min(maxScrollTop, Math.max(0, targetTop - 8));
+    stickToBottom.value = maxScrollTop - nextTop < 72;
+    el.scrollTo({ top: nextTop, behavior: "smooth" });
+  }
 }
 
 async function scrollToPrevAiStart(): Promise<void> {
@@ -1417,11 +1449,20 @@ onBeforeUnmount(() => {
     <button
       type="button"
       class="mf-rail-btn"
+      :disabled="!canScrollNextAi || renderedMessages.length === 0"
+      :title="t('msg.scrollNextAi')"
+      @click="scrollToNextAiStart"
+    >
+      ↓
+    </button>
+    <button
+      type="button"
+      class="mf-rail-btn"
       :disabled="stickToBottom || renderedMessages.length === 0"
       :title="t('msg.scrollBottom')"
       @click="scrollToBottom(true)"
     >
-      ↓
+      ⤓
     </button>
   </div>
   </div>

@@ -1,4 +1,4 @@
-import { dedupeAttachmentBlocksInTurns, type ApiTurnPayload } from "./apiChat.ts";
+import { isSupportedImageFile, dedupeAttachmentBlocksInTurns, type ApiTurnPayload } from "./apiChat.ts";
 import type {
   ApiImageInput,
   ChatMessage,
@@ -238,6 +238,24 @@ function resolveQuoteText(opts: {
   return rq.excerpt ? `引用 ${sender}：\n${rq.excerpt}` : "";
 }
 
+export function restorePromptImages(msg: ChatMessage): ApiImageInput[] | null {
+  const images: ApiImageInput[] = [];
+  for (const att of msg.attachments ?? []) {
+    if (!att.is_image) continue;
+    const cleanMime = (att.mime || "").trim().toLowerCase();
+    if (!isSupportedImageFile(cleanMime) || images.length >= 3) return null;
+    const rawUrl = (att.url || "").trim();
+    const match = rawUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
+    if (!match || match[1].trim().toLowerCase() !== cleanMime) return null;
+    const dataBase64 = match[2].replace(/\s+/g, "");
+    if (!dataBase64 || dataBase64.length > 5592408 || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) {
+      return null;
+    }
+    images.push({ mime: cleanMime, dataBase64, name: att.name });
+  }
+  return images;
+}
+
 export function buildContextPlan(
   history: readonly ChatMessage[],
   botId: string,
@@ -285,26 +303,43 @@ export function buildContextPlan(
     });
   }
 
-  const msgById = new Map<string, ChatMessage>();
-  const triggerPromptByBotMsgId = new Map<string, string>();
-  let latestUserPrompt = "";
-  for (const m of scoped) {
-    if (m.id) msgById.set(m.id, m);
-    if (m.kind === "context_divider") {
-      latestUserPrompt = "";
-      continue;
-    }
-    if (m.senderType === "user" && m.text.trim()) {
-      latestUserPrompt = singleLineExcerpt(m.text, 400);
-    } else if (m.senderType === "bot" && m.id && latestUserPrompt) {
-      triggerPromptByBotMsgId.set(m.id, latestUserPrompt);
-    }
-  }
-
+  const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
   const { anchorIndex, anchorSummary, anchorMessage } = findActiveContextAnchor(scoped);
   const sliceAfterAnchor = scoped.slice(anchorIndex + 1);
 
-  const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
+  const msgById = new Map<string, ChatMessage>();
+  for (const m of scoped) {
+    if (m.id) {
+      msgById.set(m.id, m);
+    }
+  }
+
+  // Only associate trigger prompts within the active post-anchor window so
+  // quoting a pre-divider reply never drags pre-divider prompts into a new context,
+  // while non-anchor report cards (useAsContextAnchor=false) preserve continuity.
+  const triggerPromptByBotMsgId = new Map<string, string>();
+  const promptsInContext = new Map<string, ChatMessage>();
+  let latestUserPrompt: ChatMessage | undefined;
+  for (const m of sliceAfterAnchor) {
+    if (m.kind === "context_divider") continue;
+    if (m.senderType === "user") {
+      promptsInContext.set(m.id, m);
+      latestUserPrompt = m;
+    } else if (m.senderType === "bot" && m.id) {
+      // Quoting a reply does not grant access to the question behind it.
+      const prompt = m.triggerMessageId ? promptsInContext.get(m.triggerMessageId) : latestUserPrompt;
+      if (
+        prompt?.senderType === "user" &&
+        !prompt.excludeFromContext &&
+        (shareGroup ||
+          prompt.apiRecipients?.includes(botId) ||
+          (m.botId === botId && m.regenerateRecipientId === botId))
+      ) {
+        triggerPromptByBotMsgId.set(m.id, singleLineExcerpt(prompt.text, 400));
+      }
+    }
+  }
+
   const peerPolicy: PeerReplyContextPolicy = opts?.peerPolicy || "compact";
   const presetSpec = CONTEXT_BUDGET_PRESETS[opts?.budgetPreset || "standard"];
 

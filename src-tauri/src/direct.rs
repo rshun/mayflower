@@ -39,10 +39,10 @@ pub(super) fn sanitize_direct_mode(
     match trimmed {
         "" | "plan" => Ok("plan"),
         "build" => {
-            if provider == "opencode" {
+            if supported(provider) {
                 Ok("build")
             } else {
-                Err("仅 OpenCode 直连支持 build 可写模式".into())
+                Err("仅直连 CLI Bot 支持 build 可写模式".into())
             }
         }
         _ => Err("直连执行模式无效（仅允许 plan 或 build）".into()),
@@ -54,10 +54,23 @@ fn validate_direct_mode_work_dir(
     direct_mode: &str,
     bound_work_dir: Option<&Path>,
 ) -> Result<(), String> {
-    if provider == "opencode" && direct_mode == "build" && bound_work_dir.is_none() {
-        return Err("OpenCode 可写模式（build）要求当前话题所属项目已绑定有效工作目录".into());
+    if supported(provider) && direct_mode == "build" && bound_work_dir.is_none() {
+        return Err(format!(
+            "{} 可写模式（build）要求当前话题所属项目已绑定有效工作目录",
+            direct_provider_label(provider)
+        ));
     }
     Ok(())
+}
+
+fn direct_provider_label(provider: &str) -> &'static str {
+    match provider {
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "grok" => "Grok",
+        "opencode" => "OpenCode",
+        _ => "直连 CLI",
+    }
 }
 
 fn is_allowed_env_for_provider(provider: &str, upper_name: &str) -> bool {
@@ -277,15 +290,17 @@ fn build_direct_prompt(
         .map(|t| json!({ "role": t.role, "content": t.content }))
         .collect::<Vec<_>>());
     let is_writable_build =
-        provider == "opencode" && direct_mode == "build" && bound_work_dir.is_some();
+        supported(provider) && direct_mode == "build" && bound_work_dir.is_some();
+    let provider_label = direct_provider_label(provider);
     let read_blocked = is_file_read_tool_blocked(blocked_retry_tools);
     let dir_notice = if read_blocked {
         String::new()
     } else if let Some(dir) = bound_work_dir {
         if is_writable_build {
             format!(
-                "当前已绑定项目可写工作目录：{}。你处于 OpenCode build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
-                dir.to_string_lossy()
+                "当前已绑定项目可写工作目录：{}。你处于 {} build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
+                dir.to_string_lossy(),
+                provider_label
             )
         } else {
             format!(
@@ -313,9 +328,12 @@ fn build_direct_prompt(
         })
         .unwrap_or_default();
     let base_guard = if is_writable_build {
-        "当前处于无交互 OpenCode build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n"
+        format!(
+            "当前处于无交互 {} build（可写）模式（后台无法弹窗审批交互式确认，请直接完成文件修改与验证并在单轮内一次性给出完整结果与最终结论，不要停留在“我先去核对/修改……”之类的过渡句）。\n",
+            provider_label
+        )
     } else {
-        "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n"
+        "当前处于无交互只读/Plan 对话模式（后台无法弹窗审批终端命令或未预授权的外部/MCP 工具），禁止修改工作区文件或执行破坏性命令。\n请优先基于对话材料与只读目录文件在单轮内一次性给出完整分析与最终结论，不要停留在“我先去核对/查询……”之类的过渡句。\n".to_owned()
     };
     match system_prompt.filter(|s| !s.is_empty()) {
         Some(sys) => format!(
@@ -513,13 +531,19 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             // `codex exec --ephemeral` does not write rollout JSONL files under `~/.codex/sessions`,
             // so AetherMeter's CodexAdapter does not collect these direct runs. We enable `--json`
             // and record usage into Mayflower's usage_ledger.jsonl without double-counting.
+            let mode = sanitize_direct_mode("codex", Some(opts.direct_mode))?;
+            let sandbox_policy = if !opts.strict_readonly_fallback && mode == "build" {
+                "workspace-write"
+            } else {
+                "read-only"
+            };
             cmd.args([
                 "exec",
                 "--ephemeral",
                 "--json",
                 "--skip-git-repo-check",
                 "--sandbox",
-                "read-only",
+                sandbox_policy,
                 "--color",
                 "never",
             ]);
@@ -536,6 +560,12 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             cmd.arg("-");
         }
         "antigravity" => {
+            let mode = sanitize_direct_mode("antigravity", Some(opts.direct_mode))?;
+            let agy_mode = if !opts.strict_readonly_fallback && mode == "build" {
+                "accept-edits"
+            } else {
+                "plan"
+            };
             let print_timeout = if opts.strict_readonly_fallback {
                 "240s"
             } else {
@@ -547,7 +577,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
                 "--output-format",
                 "stream-json",
                 "--mode",
-                "plan",
+                agy_mode,
                 "--sandbox",
                 "--disable-slash-commands",
                 "--print-timeout",
@@ -568,10 +598,16 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             }
         }
         "grok" => {
+            let mode = sanitize_direct_mode("grok", Some(opts.direct_mode))?;
+            let perm_mode = if !opts.strict_readonly_fallback && mode == "build" {
+                "acceptEdits"
+            } else {
+                "plan"
+            };
             cmd.args([
                 "--no-memory",
                 "--permission-mode",
-                "plan",
+                perm_mode,
                 "--no-subagents",
                 "--output-format",
                 "streaming-json",
@@ -1664,38 +1700,54 @@ mod tests {
         assert!(!v2_args.contains(&"-m"));
         assert!(executable("cmd").is_err());
 
-        assert_eq!(sanitize_direct_mode("opencode", None).unwrap(), "plan");
-        assert_eq!(
-            sanitize_direct_mode("opencode", Some("build")).unwrap(),
-            "build"
-        );
-        assert!(sanitize_direct_mode("opencode", Some("admin")).is_err());
-        assert!(sanitize_direct_mode("codex", Some("build")).is_err());
-        assert!(validate_direct_mode_work_dir("opencode", "build", None).is_err());
-        assert!(
-            validate_direct_mode_work_dir("opencode", "build", Some(Path::new("."))).is_ok()
-        );
+        for p in ["codex", "antigravity", "grok", "opencode"] {
+            assert_eq!(sanitize_direct_mode(p, None).unwrap(), "plan");
+            assert_eq!(sanitize_direct_mode(p, Some("build")).unwrap(), "build");
+            assert!(sanitize_direct_mode(p, Some("admin")).is_err());
+            assert!(validate_direct_mode_work_dir(p, "build", None).is_err());
+            assert!(validate_direct_mode_work_dir(p, "build", Some(Path::new("."))).is_ok());
+        }
+        assert!(sanitize_direct_mode("deepseek", Some("build")).is_err());
 
-        let mut oc_build = Command::new("unused");
-        configure(
-            &mut oc_build,
-            "opencode",
-            &DirectRunOptions {
-                v2: true,
-                model: None,
-                images: &[],
-                strict_readonly_fallback: false,
-                direct_mode: "build",
-                reasoning_effort: None,
-                bound_work_dir: None,
-            },
-        )
-        .unwrap();
-        let oc_build_args = oc_build
-            .get_args()
-            .map(|a| a.to_str().unwrap())
-            .collect::<Vec<_>>();
-        assert!(oc_build_args.windows(2).any(|w| w == ["--agent", "build"]));
+        for (p, expected_pair) in [
+            ("codex", ["--sandbox", "workspace-write"]),
+            ("antigravity", ["--mode", "accept-edits"]),
+            ("grok", ["--permission-mode", "acceptEdits"]),
+            ("opencode", ["--agent", "build"]),
+        ] {
+            let mut build_cmd = Command::new("unused");
+            configure(
+                &mut build_cmd,
+                p,
+                &DirectRunOptions {
+                    v2: true,
+                    model: None,
+                    images: &[],
+                    strict_readonly_fallback: false,
+                    direct_mode: "build",
+                    reasoning_effort: None,
+                    bound_work_dir: Some(Path::new("/tmp/mayflower-demo")),
+                },
+            )
+            .unwrap();
+            let build_args = build_cmd
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                !build_args.iter().any(|a| {
+                    a.contains("dangerously")
+                        || a.contains("bypass")
+                        || a.contains("always-approve")
+                        || a.contains("danger-full-access")
+                }),
+                "must never use unsafe bypass flags for {p}: {build_args:?}"
+            );
+            assert!(
+                build_args.windows(2).any(|w| w == expected_pair),
+                "expected {expected_pair:?} for {p}, got {build_args:?}"
+            );
+        }
 
         // Verify reasoning_effort mapping across direct CLIs
         let mut codex_eff = Command::new("unused");
@@ -1923,6 +1975,11 @@ mod tests {
         assert!(writable_prompt.contains("当前已绑定项目可写工作目录："));
         assert!(!writable_prompt.contains("只读/Plan"));
         assert!(!writable_prompt.contains("禁止修改工作区文件"));
+
+        let codex_writable_prompt =
+            build_direct_prompt(&turns, Some(&bound_dir), None, "codex", "build");
+        assert!(codex_writable_prompt.contains("Codex build（可写）"));
+        assert!(!codex_writable_prompt.contains("只读/Plan"));
 
         // Verify relaxed turn count (40 chat turns + 1 system ok; 101 chat turns rejected)
         let mut turns_40 = vec![Turn {

@@ -104,7 +104,7 @@ const profile = computed<ApiProfile | undefined>(() => {
       handle: handle.value.trim().toLowerCase(),
       cachedModels: candidateModels.value.length > 0 ? [...candidateModels.value] : undefined,
       systemPrompt: systemPrompt.value.trim() || undefined,
-      directMode: mode.value === "opencode" ? directMode.value : undefined,
+      directMode: direct.value ? directMode.value : undefined,
       reasoningEffort: isValidReasoningEffort(reasoningEffort.value) ? reasoningEffort.value : undefined,
     };
   }
@@ -339,7 +339,7 @@ watch(
     reasoningEffort.value = isValidReasoningEffort(api?.reasoningEffort) ? api.reasoningEffort : "";
     localProbeServices.value = [];
     const loadedMode: "plan" | "build" =
-      api?.provider === "opencode" && api.directMode === "build" ? "build" : "plan";
+      api && isDirect(api.provider) && api.directMode === "build" ? "build" : "plan";
     directMode.value = loadedMode;
     initialDirectMode.value = loadedMode;
     buildModeConfirmed.value = loadedMode === "build";
@@ -474,12 +474,12 @@ async function handleSubmit(): Promise<void> {
   }
   if (profile.value) {
     if (
-      profile.value.provider === "opencode" &&
+      isDirect(profile.value.provider) &&
       profile.value.directMode === "build" &&
       initialDirectMode.value !== "build" &&
       !buildModeConfirmed.value
     ) {
-      testResult.value = "首次启用 OpenCode 可写模式（build）前，请先勾选下方的安全确认框";
+      testResult.value = "首次启用直连 CLI 可写模式（build）前，请先勾选下方的安全确认框";
       return;
     }
     if (baseUrlChangedWithSavedSecret.value && !urlChangeConfirmed.value) {
@@ -693,7 +693,7 @@ async function handleDelete(): Promise<void> {
             </select>
           </div>
 
-          <div v-if="mode === 'opencode'" class="mf-field">
+          <div class="mf-field">
             <label>{{ t("bot.opencodeModeLabel") }}</label>
             <div class="mf-segmented-row">
               <button
@@ -727,7 +727,7 @@ async function handleDelete(): Promise<void> {
 
           <div class="mf-ops-hint-box">
             {{ t("bot.directHintPrefix") }}
-            <template v-if="mode === 'opencode' && directMode === 'build'">
+            <template v-if="directMode === 'build'">
               {{ t("bot.directHintBuild") }}
             </template>
             <template v-else>

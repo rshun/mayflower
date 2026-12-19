@@ -44,8 +44,10 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>, isCurrent?: () => boolean): Promise<T> {
+  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
   const { invoke } = await import("@tauri-apps/api/core");
+  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
   return invoke<T>(cmd, args);
 }
 
@@ -88,6 +90,7 @@ export async function requestApiChat(
   onChunk?: (chunk: ApiChatChunkEvent) => void,
   workDir?: string,
   enableMcp?: boolean,
+  isCurrent?: () => boolean,
 ): Promise<ApiChatResult> {
   if (!isTauriRuntime() || !onChunk) {
     return tauriInvoke<ApiChatResult>("api_chat", {
@@ -96,22 +99,25 @@ export async function requestApiChat(
       requestId,
       workDir: workDir || null,
       enableMcp: Boolean(enableMcp),
-    });
+    }, isCurrent);
   }
   const { listen } = await import("@tauri-apps/api/event");
+  if (isCurrent && !isCurrent()) throw new Error("请求已取消");
   const unlisten = await listen<ApiChatChunkEvent>("api-chat-chunk", (ev) => {
     if (ev.payload?.requestId === requestId) {
+      if (isCurrent && !isCurrent()) return;
       onChunk(ev.payload);
     }
   });
   try {
+    if (isCurrent && !isCurrent()) throw new Error("请求已取消");
     return await tauriInvoke<ApiChatResult>("api_chat", {
       profile,
       messages,
       requestId,
       workDir: workDir || null,
       enableMcp: Boolean(enableMcp),
-    });
+    }, isCurrent);
   } finally {
     unlisten();
   }
@@ -236,6 +242,18 @@ export async function readProjectFileNative(
   return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
 }
 
+export async function getGitBranchNative(workDir: string): Promise<string | null> {
+  if (!isTauriRuntime() || !workDir.trim()) {
+    return null;
+  }
+  try {
+    const branch = await tauriInvoke<string | null>("get_git_branch", { workDir: workDir.trim() });
+    return typeof branch === "string" && branch.trim() ? branch.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getGitContextNative(
   workDir: string,
   kind: "status" | "diff" | "diff_staged" | "log",
@@ -328,7 +346,12 @@ export async function listenWindowMetricsChanged(onChange: () => void): Promise<
 }
 const LS_MSGS_PREFIX = "mayflower:msgs:";
 const LS_CURSOR_PREFIX = "mayflower:cursor:";
-const browserLocks = new Map<string, ProjectWriteLock>();
+interface BrowserLockEntry {
+  lock: ProjectWriteLock;
+  leases: Set<string>;
+}
+let nextBrowserLeaseSeq = 1;
+const browserLocks = new Map<string, BrowserLockEntry>();
 
 export async function loadWorkbenchState(): Promise<PersistedWorkbenchState | null> {
   if (isTauriRuntime()) {
@@ -471,29 +494,61 @@ export async function acquireProjectWriteLock(
     return { acquired: res.acquired, holder: res.holder ?? undefined };
   }
   const existing = browserLocks.get(projectId);
-  if (existing && existing.requirement_id !== requirementId && !force) {
-    return { acquired: false, holder: existing };
+  if (existing && existing.lock.requirement_id !== requirementId && !force) {
+    return { acquired: false, holder: { ...existing.lock } };
+  }
+  const leaseId = `lease_b_${nextBrowserLeaseSeq++}`;
+  if (existing && existing.lock.requirement_id === requirementId) {
+    existing.leases.add(leaseId);
+    existing.lock = {
+      ...existing.lock,
+      requirement_title: requirementTitle,
+      lease_id: leaseId,
+    };
+    return { acquired: true, holder: { ...existing.lock } };
   }
   const lock: ProjectWriteLock = {
     project_id: projectId,
     requirement_id: requirementId,
     requirement_title: requirementTitle,
     acquired_at: new Date().toISOString(),
+    lease_id: leaseId,
   };
-  browserLocks.set(projectId, lock);
-  return { acquired: true, holder: lock };
+  browserLocks.set(projectId, { lock, leases: new Set([leaseId]) });
+  return { acquired: true, holder: { ...lock } };
 }
 
 export async function releaseProjectWriteLock(
   projectId: string,
   requirementId: string,
+  leaseId?: string,
 ): Promise<void> {
   if (isTauriRuntime()) {
-    await tauriInvoke<void>("release_project_write_lock", { projectId, requirementId });
+    await tauriInvoke<void>("release_project_write_lock", {
+      projectId,
+      requirementId,
+      leaseId: leaseId || null,
+    });
+    return;
+  }
+  if (requirementId === "*") {
+    browserLocks.delete(projectId);
     return;
   }
   const existing = browserLocks.get(projectId);
-  if (existing && (existing.requirement_id === requirementId || requirementId === "*")) {
+  if (!existing || existing.lock.requirement_id !== requirementId) {
+    return;
+  }
+  const cleanLease = leaseId?.trim();
+  if (cleanLease) {
+    existing.leases.delete(cleanLease);
+    if (existing.leases.size === 0) {
+      browserLocks.delete(projectId);
+    } else if (existing.lock.lease_id === cleanLease) {
+      const remaining = Array.from(existing.leases);
+      existing.lock = { ...existing.lock, lease_id: remaining[remaining.length - 1] };
+    }
+  } else {
     browserLocks.delete(projectId);
   }
 }
@@ -502,7 +557,7 @@ export async function getProjectWriteLocks(): Promise<ProjectWriteLock[]> {
   if (isTauriRuntime()) {
     return tauriInvoke<ProjectWriteLock[]>("get_project_write_locks");
   }
-  return Array.from(browserLocks.values());
+  return Array.from(browserLocks.values(), (entry) => ({ ...entry.lock }));
 }
 
 export async function pickLocalDirectory(): Promise<string | null> {
@@ -754,7 +809,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.9.6"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.9.7"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -766,7 +821,7 @@ export async function getAppVersionNative(fallback = "0.9.6"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.9.6"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.9.7"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }

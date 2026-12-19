@@ -427,7 +427,7 @@ export function materializeImportedMessages(params: {
 
   const matchedHandles = new Set<string>();
   const materialized: ChatMessage[] = messages.map((raw, index) => {
-    const { seqId: _dropSeqId, ...rest } = raw;
+    const { seqId: _dropSeqId, regenerateRecipientId: _dropApproval, ...rest } = raw;
     const handle = normalizeHandle(raw.botHandle);
     const matchedBot =
       (handle ? botByHandle[handle] : undefined) ||
