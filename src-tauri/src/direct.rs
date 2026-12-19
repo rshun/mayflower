@@ -449,7 +449,7 @@ pub(super) fn executable(provider: &str) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "未找到 {name}，请确认官方 CLI 已安装并在 PATH 中，然后重启 Mayflower"
+        "未找到 {name}，请确认官方 CLI 已安装并在 PATH 中，然后重启 Moonstone"
     ))
 }
 
@@ -460,7 +460,7 @@ fn cli_work_dir(provider: &str) -> Result<PathBuf, String> {
         "HOME"
     })
     .ok_or("找不到本机用户目录")?;
-    let cwd = PathBuf::from(home).join(".mayflower/cli").join(provider);
+    let cwd = PathBuf::from(home).join(".moonstone/cli").join(provider);
     std::fs::create_dir_all(&cwd).map_err(|_| "无法创建 CLI 工作目录")?;
     Ok(cwd)
 }
@@ -530,7 +530,7 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
         "codex" => {
             // `codex exec --ephemeral` does not write rollout JSONL files under `~/.codex/sessions`,
             // so AetherMeter's CodexAdapter does not collect these direct runs. We enable `--json`
-            // and record usage into Mayflower's usage_ledger.jsonl without double-counting.
+            // and record usage into Moonstone's usage_ledger.jsonl without double-counting.
             let mode = sanitize_direct_mode("codex", Some(opts.direct_mode))?;
             let sandbox_policy = if !opts.strict_readonly_fallback && mode == "build" {
                 "workspace-write"
@@ -1624,7 +1624,7 @@ mod tests {
                     strict_readonly_fallback: fallback,
                     direct_mode: "plan",
                     reasoning_effort: None,
-                    bound_work_dir: Some(Path::new("/tmp/mayflower-demo")),
+                    bound_work_dir: Some(Path::new("/tmp/moonstone-demo")),
                 };
                 configure(&mut cmd, name, &opts).unwrap();
                 let args = cmd
@@ -1726,7 +1726,7 @@ mod tests {
                     strict_readonly_fallback: false,
                     direct_mode: "build",
                     reasoning_effort: None,
-                    bound_work_dir: Some(Path::new("/tmp/mayflower-demo")),
+                    bound_work_dir: Some(Path::new("/tmp/moonstone-demo")),
                 },
             )
             .unwrap();
@@ -1894,7 +1894,7 @@ mod tests {
         assert!(decode_base64("").is_err());
         assert!(decode_base64("bad*char").is_err());
 
-        let cwd = std::env::temp_dir().join(format!("mayflower_img_test_{}", std::process::id()));
+        let cwd = std::env::temp_dir().join(format!("moonstone_img_test_{}", std::process::id()));
         std::fs::create_dir_all(&cwd).unwrap();
         let turns = vec![Turn {
             role: "user".into(),
@@ -1961,8 +1961,8 @@ mod tests {
         assert!(retry_no_read_prompt.contains("严禁调用任何本地文件读取"));
 
         assert_eq!(
-            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Dev\mayflower")),
-            PathBuf::from(r"C:\Dev\mayflower")
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Dev\moonstone")),
+            PathBuf::from(r"C:\Dev\moonstone")
         );
         assert_eq!(
             strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\repo")),
@@ -2106,7 +2106,7 @@ mod tests {
 
     #[test]
     fn cli_pipe_round_trip() {
-        const MARK: &str = "MAYFLOWER_PIPE_TEST";
+        const MARK: &str = "MOONSTONE_PIPE_TEST";
         if std::env::var_os(MARK).is_some() {
             let body = std::io::read_to_string(std::io::stdin()).unwrap();
             assert_eq!(body, "中文 & | $(example)");
@@ -2262,7 +2262,7 @@ mod tests {
     #[test]
     fn finds_opencode_windows_npm_layouts() {
         let root = std::env::temp_dir().join(format!(
-            "mayflower_opencode_npm_test_{}_{:?}",
+            "moonstone_opencode_npm_test_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -2377,7 +2377,7 @@ mod tests {
         assert_eq!(codex_no_usage_comp.ledger_usage, None);
 
         let ledger_dir = std::env::temp_dir().join(format!(
-            "mayflower_direct_ledger_test_{}",
+            "moonstone_direct_ledger_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&ledger_dir);

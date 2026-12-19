@@ -13,8 +13,8 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/rshun/mayflower/releases/latest";
-const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/rshun/mayflower/releases/download/";
+    "https://api.github.com/repos/rshun/moonstone/releases/latest";
+const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/rshun/moonstone/releases/download/";
 const UPDATE_PROGRESS_EVENT: &str = "app-update-progress";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,7 +266,7 @@ fn curl_binary_name() -> &'static str {
 }
 
 fn fetch_latest_release_json() -> Result<String, String> {
-    let user_agent = format!("Mayflower-Desktop/{}", current_app_version());
+    let user_agent = format!("Moonstone-Desktop/{}", current_app_version());
     let mut cmd = Command::new(curl_binary_name());
     configure_hidden_cmd(&mut cmd);
     cmd.args([
@@ -399,7 +399,7 @@ pub fn check_latest_update_sync() -> Result<AppUpdateCheckInfo, String> {
             release.tag_name
         },
         release_name: if release.name.trim().is_empty() {
-            format!("Mayflower v{latest}")
+            format!("Moonstone v{latest}")
         } else {
             release.name
         },
@@ -445,7 +445,7 @@ fn download_file_with_progress(
     let total = expected_size.unwrap_or(0);
     emit_progress(app, "downloading", 0, total, 0.0, "正在连接 GitHub 下载更新包…");
 
-    let user_agent = format!("Mayflower-Desktop/{}", current_app_version());
+    let user_agent = format!("Moonstone-Desktop/{}", current_app_version());
     let part_str = part_path.to_string_lossy().to_string();
 
     let mut cmd = Command::new(curl_binary_name());
@@ -724,7 +724,7 @@ fn launch_platform_installer(
         }
 
         let extracted_app = find_extracted_app_bundle(&stage_dir)
-            .ok_or_else(|| "更新包内未找到 Mayflower.app 应用包".to_string())?;
+            .ok_or_else(|| "更新包内未找到 Moonstone.app 应用包".to_string())?;
 
         if let Some(target_app) = find_current_macos_app_bundle() {
             Command::new("/bin/sh")
@@ -985,37 +985,37 @@ mod tests {
     fn selects_expected_release_asset_per_os_and_arch() {
         let sample_assets = vec![
             GithubReleaseAsset {
-                name: "Mayflower_0.3.2_aarch64.dmg".into(),
+                name: "Moonstone_0.3.2_aarch64.dmg".into(),
                 browser_download_url:
-                    "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_0.3.2_aarch64.dmg".into(),
+                    "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_0.3.2_aarch64.dmg".into(),
                 size: 5188729,
                 digest: Some("sha256:4649bd27bbe7405cb1dc2270dd3a3fef0242accee3db492a47a105f947a5af3f".into()),
             },
             GithubReleaseAsset {
-                name: "Mayflower_0.3.2_x64-setup.exe".into(),
+                name: "Moonstone_0.3.2_x64-setup.exe".into(),
                 browser_download_url:
-                    "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_0.3.2_x64-setup.exe".into(),
+                    "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_0.3.2_x64-setup.exe".into(),
                 size: 3482568,
                 digest: Some("sha256:3b25b30d03c6c4d07ebf810e6fed7bb4030cd8f7aca836df652812e527db11e6".into()),
             },
             GithubReleaseAsset {
-                name: "Mayflower_0.3.2_x64_en-US.msi".into(),
+                name: "Moonstone_0.3.2_x64_en-US.msi".into(),
                 browser_download_url:
-                    "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_0.3.2_x64_en-US.msi".into(),
+                    "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_0.3.2_x64_en-US.msi".into(),
                 size: 4902912,
                 digest: None,
             },
             GithubReleaseAsset {
-                name: "Mayflower_aarch64.app.tar.gz".into(),
+                name: "Moonstone_aarch64.app.tar.gz".into(),
                 browser_download_url:
-                    "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_aarch64.app.tar.gz".into(),
+                    "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_aarch64.app.tar.gz".into(),
                 size: 4897236,
                 digest: None,
             },
             GithubReleaseAsset {
-                name: "Mayflower_x64.app.tar.gz".into(),
+                name: "Moonstone_x64.app.tar.gz".into(),
                 browser_download_url:
-                    "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_x64.app.tar.gz".into(),
+                    "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_x64.app.tar.gz".into(),
                 size: 5046505,
                 digest: None,
             },
@@ -1024,27 +1024,27 @@ mod tests {
         assert_eq!(
             select_asset_for_platform(&sample_assets, "windows", "x86_64")
                 .map(|a| a.name.as_str()),
-            Some("Mayflower_0.3.2_x64-setup.exe")
+            Some("Moonstone_0.3.2_x64-setup.exe")
         );
         assert_eq!(
             select_asset_for_platform(&sample_assets, "macos", "aarch64")
                 .map(|a| a.name.as_str()),
-            Some("Mayflower_aarch64.app.tar.gz")
+            Some("Moonstone_aarch64.app.tar.gz")
         );
         assert_eq!(
             select_asset_for_platform(&sample_assets, "macos", "x86_64")
                 .map(|a| a.name.as_str()),
-            Some("Mayflower_x64.app.tar.gz")
+            Some("Moonstone_x64.app.tar.gz")
         );
     }
 
     #[test]
     fn enforces_official_github_release_download_prefix() {
         assert!(validate_release_download_url(
-            "https://github.com/rshun/mayflower/releases/download/v0.3.2/Mayflower_0.3.2_x64-setup.exe"
+            "https://github.com/rshun/moonstone/releases/download/v0.3.2/Moonstone_0.3.2_x64-setup.exe"
         )
         .is_ok());
-        assert!(validate_release_download_url("https://evil.example.com/Mayflower.exe").is_err());
+        assert!(validate_release_download_url("https://evil.example.com/Moonstone.exe").is_err());
         assert!(
             parse_sha256_digest(Some(
                 "sha256:3b25b30d03c6c4d07ebf810e6fed7bb4030cd8f7aca836df652812e527db11e6"

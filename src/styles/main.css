@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Mayflower Workbench — Modern Tactile 3D & Adaptive Light / Soft-Dark Theme
+   Moonstone Workbench — Modern Tactile 3D & Adaptive Light / Soft-Dark Theme
    ========================================================================== */
 
 :root,
@@ -7,9 +7,9 @@
   color-scheme: light;
   --mf-msg-font-size: 14px;
 
-  /* Light Palette: Airy Pearl-Slate & Nautical Azure */
+  /* Light Palette: Airy Pearl-Slate & Moonstone Blue */
   --bg-root: #f1f5fb;
-  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(56, 139, 253, 0.08) 0%, rgba(241, 245, 251, 0) 65%);
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(44, 95, 150, 0.08) 0%, rgba(241, 245, 251, 0) 65%);
   --bg-sidebar: linear-gradient(180deg, #eaf0f9 0%, #e4ecf7 100%);
   --bg-header: rgba(245, 248, 253, 0.86);
   --bg-surface: #ffffff;
@@ -19,7 +19,7 @@
   --bg-popover: rgba(255, 255, 255, 0.94);
 
   --bg-bubble-bot: linear-gradient(180deg, #ffffff 0%, #f9fbff 100%);
-  --bg-bubble-user: linear-gradient(180deg, #3584fc 0%, #226ee6 100%);
+  --bg-bubble-user: linear-gradient(180deg, #356ca6 0%, #245184 100%);
   --text-bubble-user: #ffffff;
 
   --border: rgba(15, 28, 51, 0.09);
@@ -27,14 +27,14 @@
   --text-primary: #162033;
   --text-secondary: #4e5f79;
   --text-muted: #7b8ba4;
-  --link-color: #1d6ce6;
+  --link-color: #245a94;
 
-  --accent: #2573f0;
-  --accent-hover: #1b62d6;
-  --accent-grad: linear-gradient(180deg, #3b8bff 0%, #226ce6 100%);
-  --accent-soft: rgba(37, 115, 240, 0.12);
-  --accent-soft-strong: rgba(37, 115, 240, 0.18);
-  --accent-text: #195ec9;
+  --accent: #2c5f96;
+  --accent-hover: #224d7d;
+  --accent-grad: linear-gradient(180deg, #3b74b0 0%, #245082 100%);
+  --accent-soft: rgba(44, 95, 150, 0.11);
+  --accent-soft-strong: rgba(44, 95, 150, 0.18);
+  --accent-text: #1e4b7c;
 
   --success: #0ea574;
   --success-soft: rgba(14, 165, 116, 0.13);
@@ -52,7 +52,7 @@
   --bevel-top: rgba(255, 255, 255, 0.92);
   --bevel-bottom: rgba(15, 28, 51, 0.06);
   --btn-edge: rgba(15, 28, 51, 0.11);
-  --btn-primary-edge: #1553ba;
+  --btn-primary-edge: #183a61;
 
   --shadow-card:
     0 1px 0 var(--bevel-top) inset,
@@ -66,9 +66,9 @@
     0 3px 6px -2px rgba(20, 38, 72, 0.08);
 
   --shadow-btn-primary:
-    0 1px 0 rgba(255, 255, 255, 0.32) inset,
+    0 1px 0 rgba(255, 255, 255, 0.28) inset,
     0 2px 0 var(--btn-primary-edge),
-    0 5px 12px -2px rgba(37, 115, 240, 0.3);
+    0 5px 12px -2px rgba(36, 80, 130, 0.28);
 
   --shadow-inset:
     inset 0 1.5px 3px rgba(15, 28, 51, 0.06),
@@ -99,9 +99,9 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Soft-Dark Palette: Airy Twilight Slate-Navy (Never pitch-black or oppressive) */
+  /* Soft-Dark Palette: Airy Twilight Slate-Navy & Moonstone Blue */
   --bg-root: #1c2432;
-  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(79, 149, 255, 0.1) 0%, rgba(28, 36, 50, 0) 65%);
+  --bg-canvas-glow: radial-gradient(120% 70% at 50% 0%, rgba(85, 146, 214, 0.11) 0%, rgba(28, 36, 50, 0) 65%);
   --bg-sidebar: linear-gradient(180deg, #222b3b 0%, #1e2736 100%);
   --bg-header: rgba(34, 43, 59, 0.86);
   --bg-surface: #283346;
@@ -111,7 +111,7 @@
   --bg-popover: rgba(39, 50, 69, 0.95);
 
   --bg-bubble-bot: linear-gradient(180deg, #293549 0%, #242f42 100%);
-  --bg-bubble-user: linear-gradient(180deg, #3680f7 0%, #2568d8 100%);
+  --bg-bubble-user: linear-gradient(180deg, #3c6ea5 0%, #274f7d 100%);
   --text-bubble-user: #ffffff;
 
   --border: rgba(203, 219, 245, 0.1);
@@ -119,14 +119,14 @@
   --text-primary: #edf2fa;
   --text-secondary: #a9b8cf;
   --text-muted: #7e90ab;
-  --link-color: #7ab6ff;
+  --link-color: #93c1f0;
 
-  --accent: #3d89ff;
-  --accent-hover: #2977f2;
-  --accent-grad: linear-gradient(180deg, #438fff 0%, #2568d8 100%);
-  --accent-soft: rgba(61, 137, 255, 0.17);
-  --accent-soft-strong: rgba(61, 137, 255, 0.25);
-  --accent-text: #94c3ff;
+  --accent: #5592d6;
+  --accent-hover: #4480c4;
+  --accent-grad: linear-gradient(180deg, #4b82bd 0%, #2c578a 100%);
+  --accent-soft: rgba(85, 146, 214, 0.16);
+  --accent-soft-strong: rgba(85, 146, 214, 0.25);
+  --accent-text: #a8cef5;
 
   --success: #24c38e;
   --success-soft: rgba(36, 195, 142, 0.17);
@@ -144,7 +144,7 @@
   --bevel-top: rgba(255, 255, 255, 0.085);
   --bevel-bottom: rgba(8, 12, 20, 0.28);
   --btn-edge: rgba(9, 14, 23, 0.42);
-  --btn-primary-edge: #174aa6;
+  --btn-primary-edge: #1b3a60;
 
   --shadow-card:
     0 1px 0 var(--bevel-top) inset,
@@ -158,9 +158,9 @@
     0 3px 8px -2px rgba(8, 13, 22, 0.26);
 
   --shadow-btn-primary:
-    0 1px 0 rgba(255, 255, 255, 0.28) inset,
+    0 1px 0 rgba(211, 230, 244, 0.26) inset,
     0 2px 0 var(--btn-primary-edge),
-    0 5px 13px -2px rgba(37, 104, 216, 0.36);
+    0 5px 13px -2px rgba(24, 52, 88, 0.42);
 
   --shadow-inset:
     inset 0 1.5px 3px rgba(8, 13, 22, 0.32),
@@ -546,7 +546,7 @@ select {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  border: 1px solid rgba(59, 130, 246, 0.2);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .mf-section {
@@ -641,7 +641,7 @@ select {
 
 .mf-mode-chip.clickable:hover {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent-text);
   transform: translateY(-0.5px);
 }
@@ -699,7 +699,7 @@ select {
 
 .mf-bot-row.active {
   background: var(--bg-surface);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   box-shadow: var(--shadow-card), 0 0 0 2px var(--accent-soft);
 }
 
@@ -1169,7 +1169,7 @@ select {
 
 .mf-req-row.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
@@ -1294,7 +1294,7 @@ select {
 
 .mf-crumb-link {
   background: var(--accent-soft);
-  border: 1px solid rgba(59, 130, 246, 0.2);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   border-radius: 7px;
   padding: 2px 8px;
   color: var(--accent-text);
@@ -2033,7 +2033,7 @@ select {
   gap: 10px;
   padding: 11px 15px;
   background: var(--bg-surface);
-  border: 1px solid rgba(59, 130, 246, 0.35);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
   border-radius: 12px;
   box-shadow: var(--shadow-card);
   max-width: min(92%, 1080px);
@@ -2200,7 +2200,7 @@ select {
 }
 
 .mf-staged-chip.project-file {
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   background: var(--accent-soft);
   color: var(--accent-text);
 }
@@ -2555,7 +2555,7 @@ select {
 
 .mf-ghost-tool-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent-text);
 }
 
@@ -2777,7 +2777,7 @@ select {
 
 .mf-header-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.38);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent-text);
 }
 
@@ -3334,7 +3334,7 @@ select {
 
 .mf-ver-badge.update {
   background: var(--accent-soft-strong);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent-text);
 }
 
@@ -3718,7 +3718,7 @@ select {
   padding: 11px 13px;
   border-radius: 10px;
   background: var(--accent-soft);
-  border: 1px solid rgba(59, 130, 246, 0.28);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .mf-update-progress-top {
@@ -3885,7 +3885,7 @@ select {
 
 .mf-model-option.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent-text);
   font-weight: 650;
 }
@@ -4005,7 +4005,7 @@ select {
 
 .mf-auto-update-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent-text);
 }
 
@@ -4253,7 +4253,7 @@ select {
 .mf-quick-switch-item:hover,
 .mf-quick-switch-item.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.35);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
 }
 
 .mf-quick-switch-icon {
@@ -5515,7 +5515,7 @@ select {
 
 .mf-ctx-policy-btn.active {
   background: var(--accent-soft);
-  border-color: rgba(59, 130, 246, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent-text);
 }
 

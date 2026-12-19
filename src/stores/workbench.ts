@@ -426,7 +426,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.7");
+  const appVersion = ref<string>("0.9.8");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -494,7 +494,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const composerPrefillText = ref<{ text: string; seq: number } | null>(null);
   const extensionsConfig = ref<ExtensionsConfig>(defaultExtensionsConfig());
   const detectedExtensionPaths = ref<DetectedExtensionPaths>({
-    configPath: "~/.mayflower/extensions.json",
+    configPath: "~/.moonstone/extensions.json",
     configExists: false,
     items: [],
   });
@@ -718,14 +718,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       if (!granted) {
         desktopNotifications.value = false;
         await saveState();
-        showToast("系统通知权限未开启，请在系统设置中允许 Mayflower 发送通知");
+        showToast("系统通知权限未开启，请在系统设置中允许 Moonstone 发送通知");
         return;
       }
       desktopNotifications.value = true;
       await saveState();
       showToast("🔔 已开启系统消息推送");
       void sendNativeNotification(
-        "Mayflower 消息推送已开启",
+        "Moonstone 消息推送已开启",
         "当窗口处于后台或收到其他会话回复时，将通过系统通知提醒你。",
       );
       return;
@@ -1239,7 +1239,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.7").then((ver) => {
+    void getAppVersionNative("0.9.8").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1432,7 +1432,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const id of cleanIds) {
       deletedMessageTombstones[id] = deletedAt;
       enqueueSyncOp({
-        schema: "mayflower.sync_op.v1",
+        schema: "moonstone.sync_op.v1",
         opId: createId("sop"),
         deviceId: syncConfig.value.deviceId || "local",
         createdAt: deletedAt,
@@ -1582,7 +1582,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
     const sanitized = sanitizeMessageForSync(msg, handleByBotId);
     enqueueSyncOp({
-      schema: "mayflower.sync_op.v1",
+      schema: "moonstone.sync_op.v1",
       opId: createId("sop"),
       deviceId: syncConfig.value.deviceId || "local",
       createdAt: msg.updatedAt || msg.createdAt || new Date().toISOString(),
@@ -4115,7 +4115,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       list.splice(insertIdx, 0, reportCard);
       await persistMessage(reportCard);
       enqueueSyncOp({
-        schema: "mayflower.sync_op.v1",
+        schema: "moonstone.sync_op.v1",
         opId: createId("sop"),
         deviceId: syncConfig.value.deviceId || "local",
         createdAt: reportCard.createdAt,
@@ -4246,7 +4246,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         includeReasoning: opts?.includeReasoning ?? false,
         foldLongAttachments: opts?.foldLongAttachments ?? true,
       });
-      const defaultName = makeExportFileName("mayflower-minutes", req.title).replace(/\.json$/, ".md");
+      const defaultName = makeExportFileName("moonstone-minutes", req.title).replace(/\.json$/, ".md");
       const savedPath = await exportMarkdownDocument(defaultName, md, "导出话题为 Markdown 纪要");
       if (savedPath) {
         showToast(`✅ 已导出 Markdown 纪要：${savedPath}`, 4200);
@@ -4271,7 +4271,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         includeReasoning: false,
         foldLongAttachments: true,
       });
-      const defaultName = makeExportFileName("mayflower-selection", req?.title || "notes").replace(
+      const defaultName = makeExportFileName("moonstone-selection", req?.title || "notes").replace(
         /\.json$/,
         ".md",
       );
@@ -4290,7 +4290,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     try {
       const header = `# ${req?.title || "话题"} · 会议报告\n\n- 生成时间：${msg.compactedAt || msg.createdAt}\n- 涵盖消息：${msg.compactedCount ?? "-"} 条\n\n`;
       const content = `${header}${msg.summary.trim()}\n`;
-      const defaultName = makeExportFileName("mayflower-report", req?.title || "report").replace(
+      const defaultName = makeExportFileName("moonstone-report", req?.title || "report").replace(
         /\.json$/,
         ".md",
       );
@@ -5189,7 +5189,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         shareGroupContextByChat,
       });
 
-      const defaultName = makeExportFileName("mayflower-project", proj.name);
+      const defaultName = makeExportFileName("moonstone-project", proj.name);
       const savedPath = await exportJsonDocument(
         defaultName,
         serializeTransferBundle(bundle),
@@ -5214,7 +5214,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         messages: rawMessages,
         handleByBotId,
       });
-      const defaultName = makeExportFileName("mayflower-topic", req.title);
+      const defaultName = makeExportFileName("moonstone-topic", req.title);
       const savedPath = await exportJsonDocument(
         defaultName,
         serializeTransferBundle(bundle),
@@ -5693,7 +5693,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     patch: NonNullable<SyncOpRecord["patch"]>,
   ): void {
     enqueueSyncOp({
-      schema: "mayflower.sync_op.v1",
+      schema: "moonstone.sync_op.v1",
       opId: createId("sop"),
       deviceId: syncConfig.value.deviceId || "local",
       createdAt: patch.updatedAt,
@@ -5882,7 +5882,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             line = await decryptSyncEnvelope(line, passphrase);
           }
           const op = JSON.parse(line) as SyncOpRecord;
-          if (op?.schema === "mayflower.sync_op.v1") {
+          if (op?.schema === "moonstone.sync_op.v1" || op?.schema === "mayflower.sync_op.v1") {
             decodedOps.push(op);
           }
         } catch {
@@ -6182,7 +6182,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         listSkillsNative(targetWorkDir),
         listMcpServersNative().catch(() => [] as McpServerSummary[]),
       ]);
-      extensionsConfig.value = cfg;
+      extensionsConfig.value = {
+        ...cfg,
+        disabledMcpServers: (cfg.disabledMcpServers || []).map((k) =>
+          k.startsWith("mayflower::") ? `moonstone::${k.slice("mayflower::".length)}` : k,
+        ),
+      };
       detectedExtensionPaths.value = detected;
       skills.value = skillList;
       mcpServers.value = mcpList;
@@ -6372,7 +6377,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           appUpdateModalOpen.value = true;
         } else if (previouslyNotifiedVer !== info.latest_version) {
           showToast(
-            `✨ 发现新版本 Mayflower v${info.latest_version}，点击左下角「检查更新」即可自动升级`,
+            `✨ 发现新版本 Moonstone v${info.latest_version}，点击左下角「检查更新」即可自动升级`,
             4800,
           );
         }
@@ -6403,7 +6408,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function openAppReleasePage(): Promise<void> {
     const url =
-      appUpdateInfo.value?.release_url || "https://github.com/rshun/mayflower/releases/latest";
+      appUpdateInfo.value?.release_url || "https://github.com/rshun/moonstone/releases/latest";
     try {
       await openExternalUrlNative(url);
     } catch (err) {

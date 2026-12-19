@@ -116,10 +116,13 @@ fn contains_api_key_pattern(raw: &str) -> bool {
 }
 
 /// Enforces the zero-credentials-in-cloud boundary before writing any plaintext sync artifact.
-/// Encrypted envelopes (`"schema":"mayflower.e2ee.v1"`) are verified structurally.
+/// Encrypted envelopes (`"schema":"moonstone.e2ee.v1"` or legacy `"mayflower.e2ee.v1"`) are verified structurally.
 pub fn assert_no_secrets_in_payload(raw: &str) -> Result<(), String> {
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
-        if val.get("schema").and_then(|v| v.as_str()) == Some("mayflower.e2ee.v1") {
+        if matches!(
+            val.get("schema").and_then(|v| v.as_str()),
+            Some("moonstone.e2ee.v1") | Some("mayflower.e2ee.v1")
+        ) {
             if val.get("ciphertext").and_then(|v| v.as_str()).is_some()
                 && val.get("iv").and_then(|v| v.as_str()).is_some()
                 && val.get("salt").and_then(|v| v.as_str()).is_some()
@@ -255,7 +258,7 @@ fn write_manifest_if_missing(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     let manifest = serde_json::json!({
-        "schema": "mayflower.sync.v1",
+        "schema": "moonstone.sync.v1",
         "layout": "per-device-exclusive-write",
         "note": "Zero credentials. Each device only writes under devices/<deviceId>/."
     });
@@ -282,7 +285,9 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
 
     for env_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
         if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
-            push_if_dir("OneDrive", PathBuf::from(val).join("MayflowerSync"));
+            let base = PathBuf::from(val);
+            push_if_dir("OneDrive", base.join("MoonstoneSync"));
+            push_if_dir("OneDrive", base.join("MayflowerSync"));
         }
     }
 
@@ -290,7 +295,9 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     if let Some(h) = home {
+        push_if_dir("Dropbox", h.join("Dropbox").join("MoonstoneSync"));
         push_if_dir("Dropbox", h.join("Dropbox").join("MayflowerSync"));
+        push_if_dir("OneDrive", h.join("OneDrive").join("MoonstoneSync"));
         push_if_dir("OneDrive", h.join("OneDrive").join("MayflowerSync"));
         let cloud_storage = h.join("Library").join("CloudStorage");
         if let Ok(entries) = fs::read_dir(&cloud_storage) {
@@ -298,8 +305,10 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
                 let name = entry.file_name().to_string_lossy().to_string();
                 let lower = name.to_ascii_lowercase();
                 if lower.starts_with("onedrive") {
+                    push_if_dir("OneDrive", entry.path().join("MoonstoneSync"));
                     push_if_dir("OneDrive", entry.path().join("MayflowerSync"));
                 } else if lower.starts_with("dropbox") {
+                    push_if_dir("Dropbox", entry.path().join("MoonstoneSync"));
                     push_if_dir("Dropbox", entry.path().join("MayflowerSync"));
                 }
             }
@@ -308,6 +317,7 @@ pub fn detect_cloud_sync_dirs() -> Vec<CloudSyncCandidate> {
             .join("Library")
             .join("Mobile Documents")
             .join("com~apple~CloudDocs");
+        push_if_dir("iCloud Drive", icloud.join("MoonstoneSync"));
         push_if_dir("iCloud Drive", icloud.join("MayflowerSync"));
     }
 
@@ -666,6 +676,13 @@ mod tests {
         assert!(assert_no_secrets_in_payload(r#"{"apiKey":"sk-abcdefghijklmnopqrst"}"#).is_err());
         assert!(
             assert_no_secrets_in_payload(
+                r#"{"schema":"moonstone.e2ee.v1","salt":"ab","iv":"cd","ciphertext":"ef"}"#
+            )
+            .is_ok()
+        );
+        // Legacy Mayflower E2EE envelopes remain accepted for smooth migration.
+        assert!(
+            assert_no_secrets_in_payload(
                 r#"{"schema":"mayflower.e2ee.v1","salt":"ab","iv":"cd","ciphertext":"ef"}"#
             )
             .is_ok()
@@ -674,7 +691,7 @@ mod tests {
 
     #[test]
     fn reads_incremental_ops_with_watermark_and_tolerates_incomplete_trailing_line() {
-        let dir = std::env::temp_dir().join(format!("mayflower_sync_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonstone_sync_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -727,17 +744,17 @@ mod tests {
 
     #[test]
     fn matches_local_repos_by_hint_case_insensitively() {
-        let dir = std::env::temp_dir().join(format!("mayflower_repo_match_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("moonstone_repo_match_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let repo_dir = dir.join("workspace").join("Mayflower");
+        let repo_dir = dir.join("workspace").join("Moonstone");
         fs::create_dir_all(&repo_dir).unwrap();
 
         let matched = sync_match_local_repos(
             vec![dir.to_string_lossy().into_owned()],
-            vec!["mayflower".into(), "other".into()],
+            vec!["moonstone".into(), "other".into()],
         );
         assert_eq!(
-            matched.get("mayflower").map(String::as_str),
+            matched.get("moonstone").map(String::as_str),
             Some(repo_dir.to_string_lossy().as_ref())
         );
         assert!(!matched.contains_key("other"));

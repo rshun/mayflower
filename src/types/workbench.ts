@@ -40,7 +40,7 @@ export interface LocalProjectPathBinding {
 }
 
 export interface SyncOpRecord {
-  schema: "mayflower.sync_op.v1";
+  schema: "moonstone.sync_op.v1" | "mayflower.sync_op.v1";
   opId: string;
   deviceId: string;
   createdAt: string;
@@ -60,7 +60,7 @@ export interface SyncOpRecord {
 }
 
 export interface SyncDeviceState {
-  schema: "mayflower.sync_state.v1";
+  schema: "moonstone.sync_state.v1" | "mayflower.sync_state.v1";
   deviceId: string;
   updatedAt: string;
   projects: ProjectItem[];
@@ -582,7 +582,7 @@ export interface ProjectExportTopicEntry {
 }
 
 export interface ProjectExportBundle {
-  schema: "mayflower.project_export.v1";
+  schema: "moonstone.project_export.v1" | "mayflower.project_export.v1";
   exportedAt: string;
   project: ProjectItem;
   topicCount: number;
@@ -595,7 +595,7 @@ export interface ProjectExportSettings {
 }
 
 export interface ProjectExportBundleV2 {
-  schema: "mayflower.project_export.v2";
+  schema: "moonstone.project_export.v2" | "mayflower.project_export.v2";
   exportedAt: string;
   project: ProjectItem;
   settings: ProjectExportSettings;
@@ -605,7 +605,7 @@ export interface ProjectExportBundleV2 {
 }
 
 export interface TopicExportBundle {
-  schema: "mayflower.topic_export.v1";
+  schema: "moonstone.topic_export.v1" | "mayflower.topic_export.v1";
   exportedAt: string;
   topic: RequirementItem;
   messageCount: number;

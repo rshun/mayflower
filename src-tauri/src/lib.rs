@@ -3,6 +3,7 @@ mod discovery;
 mod extensions;
 mod mcp_client;
 mod mcp_toml;
+mod migration;
 mod project_files;
 mod secrets;
 mod storage;
@@ -93,7 +94,7 @@ fn toggle_main_window(app: &AppHandle) {
 fn setup_system_tray(app: &AppHandle) {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "显示 Mayflower", true, None::<&str>)
+    let Ok(show_item) = MenuItem::with_id(app, "tray_show", "显示 Moonstone", true, None::<&str>)
     else {
         return;
     };
@@ -104,9 +105,9 @@ fn setup_system_tray(app: &AppHandle) {
     let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
         return;
     };
-    let mut tray_builder = TrayIconBuilder::with_id("mayflower-tray")
+    let mut tray_builder = TrayIconBuilder::with_id("moonstone-tray")
         .menu(&menu)
-        .tooltip("Mayflower")
+        .tooltip("Moonstone")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray_show" => show_main_window(app),
@@ -127,7 +128,7 @@ fn setup_system_tray(app: &AppHandle) {
         tray_builder = tray_builder.icon(icon);
     }
     if let Err(err) = tray_builder.build(app) {
-        eprintln!("mayflower tray init warning: {err}");
+        eprintln!("moonstone tray init warning: {err}");
     }
 }
 
@@ -676,7 +677,12 @@ pub fn run() {
                 .path()
                 .app_cache_dir()
                 .unwrap_or_else(|_| data_dir.join("cache"));
-            let db_path = data_dir.join("mayflower.db");
+            let home_dir = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from);
+            let _migration_report =
+                migration::migrate_from_legacy_mayflower_if_needed(&data_dir, home_dir.as_deref());
+            let db_path = data_dir.join("moonstone.db");
             let store = LocalStore::open(&db_path)?;
             app.manage(AppState {
                 store,
@@ -761,7 +767,7 @@ pub fn run() {
             sync::sync_delete_passphrase
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Mayflower desktop application");
+        .expect("error while running Moonstone desktop application");
 }
 
 #[cfg(test)]
@@ -770,29 +776,29 @@ mod tests {
 
     #[test]
     fn export_json_file_enforces_json_extension_and_writes_utf8() {
-        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let out_dir = std::env::temp_dir().join("moonstone_export_tests");
         let base_path = out_dir.join(format!("proj_export_{}", std::process::id()));
         let saved = export_json_file(
             base_path.to_string_lossy().to_string(),
-            r#"{"schema":"mayflower.project_export.v1"}"#.to_string(),
+            r#"{"schema":"moonstone.project_export.v2"}"#.to_string(),
         )
         .expect("export json");
         assert!(saved.ends_with(".json"));
         let read_back = std::fs::read_to_string(&saved).expect("read exported json");
-        assert_eq!(read_back, r#"{"schema":"mayflower.project_export.v1"}"#);
+        assert_eq!(read_back, r#"{"schema":"moonstone.project_export.v2"}"#);
     }
 
     #[test]
     fn read_json_file_strips_bom_and_rejects_non_json() {
-        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let out_dir = std::env::temp_dir().join("moonstone_export_tests");
         std::fs::create_dir_all(&out_dir).unwrap();
         let json_path = out_dir.join(format!("import_bom_{}.json", std::process::id()));
         let txt_path = out_dir.join(format!("import_bad_{}.txt", std::process::id()));
-        std::fs::write(&json_path, "\u{feff}{\"schema\":\"mayflower.topic_export.v1\"}").unwrap();
+        std::fs::write(&json_path, "\u{feff}{\"schema\":\"moonstone.topic_export.v1\"}").unwrap();
         std::fs::write(&txt_path, "{}").unwrap();
 
         let content = read_json_file(json_path.to_string_lossy().into_owned()).expect("read json");
-        assert_eq!(content, "{\"schema\":\"mayflower.topic_export.v1\"}");
+        assert_eq!(content, "{\"schema\":\"moonstone.topic_export.v1\"}");
 
         let err = read_json_file(txt_path.to_string_lossy().into_owned()).unwrap_err();
         assert!(err.contains(".json"));
@@ -803,7 +809,7 @@ mod tests {
 
     #[test]
     fn export_markdown_file_enforces_md_extension_and_writes_utf8() {
-        let out_dir = std::env::temp_dir().join("mayflower_export_tests");
+        let out_dir = std::env::temp_dir().join("moonstone_export_tests");
         let base_path = out_dir.join(format!("md_export_{}", std::process::id()));
         let saved = export_markdown_file(
             base_path.to_string_lossy().to_string(),

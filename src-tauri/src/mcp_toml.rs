@@ -673,9 +673,9 @@ base_url = \"https://example.com/v1\"
 command = 'C:\\Tools\\mcp\\fs-mcp.exe'
 args = [
   \"--root\",
-  'C:\\Dev\\mayflower',
+  'C:\\Dev\\moonstone',
 ]
-cwd = 'C:\\Dev\\mayflower'
+cwd = 'C:\\Dev\\moonstone'
 env = { LOG_LEVEL = \"info\", WIN_PATH = 'C:\\temp\\a' }
 
 [mcp_servers.filesystem.env]
@@ -695,8 +695,8 @@ Authorization = \"Bearer abc_456\"
         let fs = servers["filesystem"].as_object().unwrap();
         assert_eq!(fs["command"].as_str(), Some("C:\\Tools\\mcp\\fs-mcp.exe"));
         assert_eq!(fs["args"].as_array().unwrap().len(), 2);
-        assert_eq!(fs["args"][1].as_str(), Some("C:\\Dev\\mayflower"));
-        assert_eq!(fs["cwd"].as_str(), Some("C:\\Dev\\mayflower"));
+        assert_eq!(fs["args"][1].as_str(), Some("C:\\Dev\\moonstone"));
+        assert_eq!(fs["cwd"].as_str(), Some("C:\\Dev\\moonstone"));
         assert_eq!(fs["env"]["LOG_LEVEL"].as_str(), Some("info"));
         assert_eq!(fs["env"]["WIN_PATH"].as_str(), Some("C:\\temp\\a"));
         assert_eq!(fs["env"]["API_TOKEN"].as_str(), Some("tok_secret_123"));

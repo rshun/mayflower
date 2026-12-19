@@ -340,7 +340,7 @@ mod tests {
             seq_id: 1,
             sender_type: "bot".to_string(),
             sender_name: "Codex".to_string(),
-            text: "hello mayflower".to_string(),
+            text: "hello moonstone".to_string(),
             payload_json: r#"{"id":"m1"}"#.to_string(),
             created_at: "2026-12-12T00:00:00Z".to_string(),
         };
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(listed[0].id, "m1");
         assert_eq!(listed[1].id, "m2");
 
-        let hits = store.search_messages("mayflower", Some("dm:bot_codex"), 10).unwrap();
+        let hits = store.search_messages("moonstone", Some("dm:bot_codex"), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "m1");
 
@@ -428,11 +428,11 @@ mod tests {
     #[test]
     fn open_recovers_partially_migrated_v010_database() {
         let unique = format!(
-            "mayflower_migration_test_{}_{}.db",
+            "moonstone_migration_test_{}_{}.db",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
-        let db_path = std::env::temp_dir().join("mayflower_tests").join(unique);
+        let db_path = std::env::temp_dir().join("moonstone_tests").join(unique);
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }

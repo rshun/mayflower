@@ -172,9 +172,9 @@ export interface ThemePaletteMeta {
 export const THEME_PALETTES: ThemePaletteMeta[] = [
   {
     id: "ocean",
-    name: "五月花海蓝",
-    swatch: "#2573f0",
-    desc: "清爽航海蓝与柔和海蓝石板",
+    name: "月光石蓝",
+    swatch: "#2c5f96",
+    desc: "静谧月光石蓝与柔和石板",
   },
   {
     id: "emerald",

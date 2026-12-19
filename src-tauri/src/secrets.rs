@@ -55,7 +55,9 @@ pub fn load_local_bot_token(data_dir: &Path, secret_id: &str) -> Result<String, 
     load_secret(data_dir, secret_id)
 }
 
-const SYNC_PASSPHRASE_SECRET_ID: &str = "mayflower_sync_e2ee_v1";
+const SYNC_PASSPHRASE_SECRET_ID: &str = "moonstone_sync_e2ee_v1";
+#[allow(dead_code)]
+const LEGACY_SYNC_PASSPHRASE_SECRET_ID: &str = "mayflower_sync_e2ee_v1";
 
 pub fn validate_passphrase(passphrase: &str) -> Result<(), String> {
     if passphrase.len() < 8 || passphrase.len() > 256 {
@@ -84,6 +86,13 @@ pub fn has_sync_passphrase(data_dir: &Path) -> Result<bool, String> {
 
 pub fn delete_sync_passphrase(data_dir: &Path) -> Result<(), String> {
     platform::delete_secret(data_dir, SYNC_PASSPHRASE_SECRET_ID)
+}
+
+pub(crate) fn migrate_legacy_dpapi_secrets(
+    legacy_data_dir: &Path,
+    new_data_dir: &Path,
+) -> Result<usize, String> {
+    platform::migrate_legacy_dpapi_secrets(legacy_data_dir, new_data_dir)
 }
 
 #[cfg(windows)]
@@ -131,20 +140,28 @@ mod platform {
         data_dir.join("secrets").join(format!("{secret_id}.dpapi"))
     }
 
-    fn entropy_bytes(secret_id: &str) -> Vec<u8> {
-        format!("mayflower.api_secret.v1:{secret_id}").into_bytes()
+    fn entropy_bytes_with_prefix(prefix: &str, secret_id: &str) -> Vec<u8> {
+        format!("{prefix}:{secret_id}").into_bytes()
     }
 
-    fn dpapi_protect(plain: &[u8], secret_id: &str) -> Result<Vec<u8>, String> {
+    fn entropy_bytes(secret_id: &str) -> Vec<u8> {
+        entropy_bytes_with_prefix("moonstone.api_secret.v1", secret_id)
+    }
+
+    fn legacy_entropy_bytes(secret_id: &str) -> Vec<u8> {
+        entropy_bytes_with_prefix("mayflower.api_secret.v1", secret_id)
+    }
+
+    fn dpapi_protect_with_entropy(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
         let mut plain_buf = plain.to_vec();
-        let mut entropy = entropy_bytes(secret_id);
+        let mut entropy_buf = entropy.to_vec();
         let in_blob = CryptDataBlob {
             cb_data: u32::try_from(plain_buf.len()).map_err(|_| "密钥长度超出限制")?,
             pb_data: plain_buf.as_mut_ptr(),
         };
         let entropy_blob = CryptDataBlob {
-            cb_data: u32::try_from(entropy.len()).map_err(|_| "熵长度超出限制")?,
-            pb_data: entropy.as_mut_ptr(),
+            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| "熵长度超出限制")?,
+            pb_data: entropy_buf.as_mut_ptr(),
         };
         let mut out_blob = CryptDataBlob {
             cb_data: 0,
@@ -174,16 +191,21 @@ mod platform {
         Ok(cipher)
     }
 
-    fn dpapi_unprotect(cipher: &[u8], secret_id: &str) -> Result<Vec<u8>, String> {
+    fn dpapi_protect(plain: &[u8], secret_id: &str) -> Result<Vec<u8>, String> {
+        let entropy = entropy_bytes(secret_id);
+        dpapi_protect_with_entropy(plain, &entropy)
+    }
+
+    fn dpapi_unprotect_with_entropy(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
         let mut cipher_buf = cipher.to_vec();
-        let mut entropy = entropy_bytes(secret_id);
+        let mut entropy_buf = entropy.to_vec();
         let in_blob = CryptDataBlob {
             cb_data: u32::try_from(cipher_buf.len()).map_err(|_| "密文长度超出限制")?,
             pb_data: cipher_buf.as_mut_ptr(),
         };
         let entropy_blob = CryptDataBlob {
-            cb_data: u32::try_from(entropy.len()).map_err(|_| "熵长度超出限制")?,
-            pb_data: entropy.as_mut_ptr(),
+            cb_data: u32::try_from(entropy_buf.len()).map_err(|_| "熵长度超出限制")?,
+            pb_data: entropy_buf.as_mut_ptr(),
         };
         let mut out_blob = CryptDataBlob {
             cb_data: 0,
@@ -211,6 +233,81 @@ mod platform {
             vec
         };
         Ok(plain)
+    }
+
+    fn dpapi_unprotect(cipher: &[u8], secret_id: &str) -> Result<Vec<u8>, String> {
+        let entropy = entropy_bytes(secret_id);
+        dpapi_unprotect_with_entropy(cipher, &entropy)
+    }
+
+    pub fn migrate_legacy_dpapi_secrets(
+        legacy_data_dir: &Path,
+        new_data_dir: &Path,
+    ) -> Result<usize, String> {
+        let legacy_dir = legacy_data_dir.join("secrets");
+        if !legacy_dir.is_dir() {
+            return Ok(0);
+        }
+        let new_dir = new_data_dir.join("secrets");
+        let entries = std::fs::read_dir(&legacy_dir)
+            .map_err(|e| format!("无法读取旧密钥目录: {e}"))?;
+        let mut migrated = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("dpapi") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if super::validate_secret_id(stem).is_err()
+                && stem != super::LEGACY_SYNC_PASSPHRASE_SECRET_ID
+            {
+                continue;
+            }
+            let target_id = if stem == super::LEGACY_SYNC_PASSPHRASE_SECRET_ID {
+                super::SYNC_PASSPHRASE_SECRET_ID
+            } else {
+                stem
+            };
+            let target_path = secret_path(new_data_dir, target_id);
+            if target_path.exists() {
+                continue;
+            }
+            let cipher = std::fs::read(&path)
+                .map_err(|e| format!("无法读取旧加密密钥 {stem}: {e}"))?;
+            let old_entropy = legacy_entropy_bytes(stem);
+            let mut plain = dpapi_unprotect_with_entropy(&cipher, &old_entropy)
+                .map_err(|_| format!("无法解密旧加密密钥 {stem}"))?;
+            let new_cipher = dpapi_protect(&plain, target_id)?;
+            plain.fill(0);
+
+            std::fs::create_dir_all(&new_dir).map_err(|_| "无法创建本机密钥存储目录")?;
+            let tmp = new_dir.join(format!(".{target_id}.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, &new_cipher).map_err(|_| "无法写入迁移后的加密密钥文件")?;
+            if let Err(err) = std::fs::rename(&tmp, &target_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("保存迁移后的加密密钥失败: {err}"));
+            }
+            migrated += 1;
+        }
+        Ok(migrated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_legacy_dpapi_for_test(
+        data_dir: &Path,
+        secret_id: &str,
+        secret: &str,
+    ) -> Result<(), String> {
+        let dir = data_dir.join("secrets");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let entropy = legacy_entropy_bytes(secret_id);
+        let cipher = dpapi_protect_with_entropy(secret.as_bytes(), &entropy)?;
+        std::fs::write(secret_path(data_dir, secret_id), cipher).map_err(|e| e.to_string())
     }
 
     pub fn save_secret(data_dir: &Path, secret_id: &str, secret: &str) -> Result<(), String> {
@@ -258,8 +355,10 @@ mod platform {
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    const SERVICE: &str = "com.mayflower.workbench.api";
-    const HEX_PREFIX: &str = "mfhex:";
+    const SERVICE: &str = "com.moonstone.workbench.api";
+    const LEGACY_SERVICE: &str = "com.mayflower.workbench.api";
+    const HEX_PREFIX: &str = "mshex:";
+    const LEGACY_HEX_PREFIX: &str = "mfhex:";
 
     fn encode_hex(raw: &[u8]) -> String {
         let mut out = String::with_capacity(HEX_PREFIX.len() + raw.len() * 2);
@@ -272,7 +371,10 @@ mod platform {
 
     fn decode_value(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim();
-        let Some(hex) = trimmed.strip_prefix(HEX_PREFIX) else {
+        let hex_opt = trimmed
+            .strip_prefix(HEX_PREFIX)
+            .or_else(|| trimmed.strip_prefix(LEGACY_HEX_PREFIX));
+        let Some(hex) = hex_opt else {
             return Ok(trimmed.to_owned());
         };
         if hex.len() % 2 != 0 {
@@ -285,6 +387,46 @@ mod platform {
             bytes.push(b);
         }
         String::from_utf8(bytes).map_err(|_| "Keychain 密钥编码无效".into())
+    }
+
+    fn find_password(service: &str, secret_id: &str) -> Result<Option<String>, String> {
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-a",
+                secret_id,
+                "-s",
+                service,
+                "-w",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "无法读取 macOS Keychain")?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8(output.stdout).map_err(|_| "Keychain 密钥编码无效")?;
+        decode_value(&raw).map(Some)
+    }
+
+    fn exists_in_service(service: &str, secret_id: &str) -> Result<bool, String> {
+        let status = Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-a", secret_id, "-s", service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| "无法查询 macOS Keychain")?;
+        Ok(status.success())
+    }
+
+    pub fn migrate_legacy_dpapi_secrets(
+        _legacy_data_dir: &Path,
+        _new_data_dir: &Path,
+    ) -> Result<usize, String> {
+        // macOS lazily migrates Keychain items on read to avoid repeated system prompts.
+        Ok(0)
     }
 
     pub fn save_secret(_data_dir: &Path, secret_id: &str, secret: &str) -> Result<(), String> {
@@ -310,38 +452,33 @@ mod platform {
         Ok(())
     }
 
-    pub fn load_secret(_data_dir: &Path, secret_id: &str) -> Result<String, String> {
-        let output = Command::new("/usr/bin/security")
-            .args([
-                "find-generic-password",
-                "-a",
-                secret_id,
-                "-s",
-                SERVICE,
-                "-w",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| "无法读取 macOS Keychain")?;
-        if !output.status.success() {
-            return Err(
-                "未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥".into(),
-            );
+    pub fn load_secret(data_dir: &Path, secret_id: &str) -> Result<String, String> {
+        if let Some(val) = find_password(SERVICE, secret_id)? {
+            return Ok(val);
         }
-        let raw = String::from_utf8(output.stdout).map_err(|_| "Keychain 密钥编码无效")?;
-        decode_value(&raw)
+        // Lazy silent fallback to legacy Mayflower Keychain namespace (never deletes old item).
+        let legacy_id = if secret_id == super::SYNC_PASSPHRASE_SECRET_ID {
+            super::LEGACY_SYNC_PASSPHRASE_SECRET_ID
+        } else {
+            secret_id
+        };
+        if let Some(val) = find_password(LEGACY_SERVICE, legacy_id)? {
+            let _ = save_secret(data_dir, secret_id, &val);
+            return Ok(val);
+        }
+        Err("未在 macOS Keychain 找到已保存的 API 密钥，请在 Bot 设置中输入密钥".into())
     }
 
     pub fn has_secret(_data_dir: &Path, secret_id: &str) -> Result<bool, String> {
-        let status = Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-a", secret_id, "-s", SERVICE])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| "无法查询 macOS Keychain")?;
-        Ok(status.success())
+        if exists_in_service(SERVICE, secret_id)? {
+            return Ok(true);
+        }
+        let legacy_id = if secret_id == super::SYNC_PASSPHRASE_SECRET_ID {
+            super::LEGACY_SYNC_PASSPHRASE_SECRET_ID
+        } else {
+            secret_id
+        };
+        exists_in_service(LEGACY_SERVICE, legacy_id)
     }
 
     pub fn delete_secret(_data_dir: &Path, secret_id: &str) -> Result<(), String> {
@@ -360,6 +497,13 @@ mod platform {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use std::path::Path;
+
+    pub fn migrate_legacy_dpapi_secrets(
+        _legacy_data_dir: &Path,
+        _new_data_dir: &Path,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
 
     pub fn save_secret(_data_dir: &Path, _secret_id: &str, _secret: &str) -> Result<(), String> {
         Err("当前系统暂不支持内置加密保存密钥，请改用环境变量模式".into())
@@ -394,11 +538,18 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    pub(crate) fn migrate_legacy_dpapi_secrets(
+    legacy_data_dir: &Path,
+    new_data_dir: &Path,
+) -> Result<usize, String> {
+    platform::migrate_legacy_dpapi_secrets(legacy_data_dir, new_data_dir)
+}
+
+#[cfg(windows)]
     #[test]
     fn dpapi_round_trip_overwrite_tamper_and_delete() {
         let dir =
-            std::env::temp_dir().join(format!("mayflower_secrets_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("moonstone_secrets_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sid = "sec_test_roundtrip";
 
@@ -458,5 +609,50 @@ mod tests {
         assert!(!has_sync_passphrase(&dir).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_migrates_legacy_mayflower_secrets_without_deleting_originals() {
+        let root = std::env::temp_dir().join(format!(
+            "moonstone_secrets_migrate_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let legacy_dir = root.join("dev.mayflower.workbench");
+        let new_dir = root.join("dev.moonstone.workbench");
+        let _ = std::fs::remove_dir_all(&root);
+
+        platform::save_legacy_dpapi_for_test(&legacy_dir, "sec_legacy_api", "sk-legacy-123456")
+            .unwrap();
+        platform::save_legacy_dpapi_for_test(
+            &legacy_dir,
+            LEGACY_SYNC_PASSPHRASE_SECRET_ID,
+            "legacy passphrase words",
+        )
+        .unwrap();
+
+        let count = migrate_legacy_dpapi_secrets(&legacy_dir, &new_dir).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(load_secret(&new_dir, "sec_legacy_api").unwrap(), "sk-legacy-123456");
+        assert_eq!(load_sync_passphrase(&new_dir).unwrap(), "legacy passphrase words");
+
+        // Legacy originals remain intact.
+        assert!(legacy_dir
+            .join("secrets")
+            .join("sec_legacy_api.dpapi")
+            .is_file());
+        assert!(legacy_dir
+            .join("secrets")
+            .join(format!("{LEGACY_SYNC_PASSPHRASE_SECRET_ID}.dpapi"))
+            .is_file());
+
+        // Second run is idempotent and skips already-migrated files.
+        assert_eq!(migrate_legacy_dpapi_secrets(&legacy_dir, &new_dir).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

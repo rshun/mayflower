@@ -112,7 +112,7 @@ function handleBackdropClick(): void {
             </button>
           </div>
           <pre class="mf-update-notes-box">{{
-            info.release_notes?.trim() || `Mayflower v${info.latest_version}`
+            info.release_notes?.trim() || `Moonstone v${info.latest_version}`
           }}</pre>
         </div>
 

@@ -733,7 +733,7 @@ mod tests {
 
     fn make_temp_project(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "mayflower_proj_files_{tag}_{}_{:?}",
+            "moonstone_proj_files_{tag}_{}_{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

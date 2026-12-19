@@ -27,22 +27,30 @@ import AiOnboardingModal from "@/components/AiOnboardingModal.vue";
 const store = useWorkbenchStore();
 const { t } = useI18n();
 
-const SIDEBAR_WIDTH_STORAGE_KEY = "mayflower_sidebar_width";
-const SIDEBAR_COLLAPSED_STORAGE_KEY = "mayflower_sidebar_collapsed";
+const SIDEBAR_WIDTH_STORAGE_KEY = "moonstone_sidebar_width";
+const LEGACY_SIDEBAR_WIDTH_STORAGE_KEY = "mayflower_sidebar_width";
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "moonstone_sidebar_collapsed";
+const LEGACY_SIDEBAR_COLLAPSED_STORAGE_KEY = "mayflower_sidebar_collapsed";
 const SIDEBAR_DEFAULT_WIDTH = 272;
 const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 480;
 
 function readInitialSidebarWidth(): number {
   if (typeof window === "undefined") return SIDEBAR_DEFAULT_WIDTH;
-  const raw = Number(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
+  const stored =
+    window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) ??
+    window.localStorage.getItem(LEGACY_SIDEBAR_WIDTH_STORAGE_KEY);
+  const raw = Number(stored);
   if (!Number.isFinite(raw) || raw < SIDEBAR_MIN_WIDTH) return SIDEBAR_DEFAULT_WIDTH;
   return Math.min(SIDEBAR_MAX_WIDTH, Math.round(raw));
 }
 
 function readInitialSidebarCollapsed(): boolean {
   if (typeof window === "undefined") return false;
-  return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  const stored =
+    window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) ??
+    window.localStorage.getItem(LEGACY_SIDEBAR_COLLAPSED_STORAGE_KEY);
+  return stored === "1";
 }
 
 const sidebarWidth = ref(readInitialSidebarWidth());

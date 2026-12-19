@@ -11,7 +11,7 @@ import type {
 } from "@/types/workbench";
 
 export interface E2eeEnvelope {
-  schema: "mayflower.e2ee.v1";
+  schema: "moonstone.e2ee.v1" | "mayflower.e2ee.v1";
   kdf: "PBKDF2-SHA256";
   iterations: number;
   alg: "AES-256-GCM";
@@ -84,7 +84,7 @@ export function isEncryptedSyncEnvelope(raw: string): boolean {
   try {
     const parsed = JSON.parse(raw) as Partial<E2eeEnvelope>;
     return (
-      parsed?.schema === "mayflower.e2ee.v1" &&
+      (parsed?.schema === "moonstone.e2ee.v1" || parsed?.schema === "mayflower.e2ee.v1") &&
       typeof parsed.salt === "string" &&
       typeof parsed.iv === "string" &&
       typeof parsed.ciphertext === "string"
@@ -105,7 +105,7 @@ export async function encryptSyncEnvelope(plaintext: string, passphrase: string)
     new TextEncoder().encode(plaintext),
   );
   const envelope: E2eeEnvelope = {
-    schema: "mayflower.e2ee.v1",
+    schema: "moonstone.e2ee.v1",
     kdf: "PBKDF2-SHA256",
     iterations: E2EE_ITERATIONS,
     alg: "AES-256-GCM",
@@ -195,7 +195,7 @@ export function buildSyncStateSnapshot(input: {
   });
 
   return {
-    schema: "mayflower.sync_state.v1",
+    schema: "moonstone.sync_state.v1",
     deviceId: input.deviceId,
     updatedAt: input.updatedAt || new Date().toISOString(),
     projects: sanitizedProjects,
