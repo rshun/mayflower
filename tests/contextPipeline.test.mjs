@@ -537,8 +537,100 @@ test("BUG-08 & BUG-13: cutoffMessageId isolates post-regenerate chat and refuses
     cutoffMessageId: "u_round1",
   });
   assert.equal(regenPlan.cutoffMissing, false);
+  assert.equal(regenPlan.cutoffTargetMismatch, false);
+  assert.equal(regenPlan.targetUserMessageId, "u_round1");
   const regenCombined = regenPlan.turns.map((t) => t.content).join("\n");
   assert.ok(regenCombined.includes("ROUND1_ORIGINAL_QUESTION"));
   assert.equal(regenCombined.includes("ROUND1_OLD_BOT_A_REPLY"), false);
   assert.equal(regenCombined.includes("SUBSEQUENT_POST_LEAVE_SECRET_999"), false);
+});
+
+test("BUG-14 & BUG-17: excluding target cutoff prompt never falls back to previous question, and switch-bot regenerate preserves historical apiRecipients", () => {
+  const originalRecipients = ["bot_a"];
+  const history = [
+    {
+      id: "u_prev_q",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "PREVIOUS_QUESTION_SHOULD_NEVER_SUBSTITUTE",
+      apiRecipients: ["bot_a", "bot_b"],
+      createdAt: "2026-12-19T02:00:00Z",
+    },
+    {
+      id: "b_prev_a",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "PREVIOUS_REPLY_A",
+      triggerMessageId: "u_prev_q",
+      createdAt: "2026-12-19T02:00:10Z",
+    },
+    {
+      id: "u_target",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "TARGET_ORIGINAL_QUESTION",
+      apiRecipients: originalRecipients,
+      excludeFromContext: false,
+      createdAt: "2026-12-19T02:01:00Z",
+    },
+    {
+      id: "b_target_a",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "TARGET_REPLY_A",
+      triggerMessageId: "u_target",
+      createdAt: "2026-12-19T02:01:10Z",
+    },
+  ];
+
+  // BUG-14: Switch-bot regenerate to bot_b with shareGroupContext=false works WITHOUT mutating u_target.apiRecipients
+  const switchBotPlan = buildContextPlan(history, "bot_b", CHAT, {
+    shareGroupContext: false,
+    cutoffMessageId: "u_target",
+    allowCutoffTargetWithoutRecipient: true,
+  });
+  assert.equal(switchBotPlan.cutoffMissing, false);
+  assert.equal(switchBotPlan.cutoffTargetMismatch, false);
+  assert.equal(switchBotPlan.targetUserMessageId, "u_target");
+  assert.deepEqual(history[2].apiRecipients, ["bot_a"]);
+  const switchCombined = switchBotPlan.turns.map((t) => t.content).join("\n");
+  assert.ok(switchCombined.includes("TARGET_ORIGINAL_QUESTION"));
+
+  // Without allowCutoffTargetWithoutRecipient (normal send), non-recipient bot_b cannot hijack u_prev_q when cutoff is u_target
+  const unauthorizedCutoffPlan = buildContextPlan(history, "bot_b", CHAT, {
+    shareGroupContext: false,
+    cutoffMessageId: "u_target",
+  });
+  assert.equal(unauthorizedCutoffPlan.cutoffTargetMismatch, true);
+  assert.deepEqual(unauthorizedCutoffPlan.turns, []);
+
+  // BUG-17: When u_target is excluded from context, buildContextPlan must NOT substitute u_prev_q as target prompt
+  history[2].excludeFromContext = true;
+  for (const shareGroupContext of [true, false]) {
+    const excludedPlan = buildContextPlan(history, "bot_a", CHAT, {
+      shareGroupContext,
+      systemPrompt: "SYS",
+      projectBackground: "BG",
+      cutoffMessageId: "u_target",
+      allowCutoffTargetWithoutRecipient: true,
+    });
+    assert.equal(excludedPlan.cutoffMissing, false);
+    assert.equal(excludedPlan.cutoffTargetMismatch, true);
+    assert.equal(excludedPlan.targetUserMessageId, undefined);
+    assert.deepEqual(excludedPlan.turns, []);
+  }
+
+  // BUG-17: Specifying a non-user message ID as cutoffMessageId also fails target consistency check
+  const nonUserCutoffPlan = buildContextPlan(history, "bot_a", CHAT, {
+    shareGroupContext: true,
+    cutoffMessageId: "b_prev_a",
+  });
+  assert.equal(nonUserCutoffPlan.cutoffTargetMismatch, true);
+  assert.deepEqual(nonUserCutoffPlan.turns, []);
 });

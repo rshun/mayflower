@@ -453,6 +453,10 @@ export function materializeImportedMessages(params: {
         }
       : undefined;
 
+    const nextTriggerMessageId = raw.triggerMessageId
+      ? oldToNewId.get(raw.triggerMessageId) || raw.triggerMessageId
+      : undefined;
+
     return {
       ...rest,
       id: allocatedIds[index],
@@ -467,6 +471,7 @@ export function materializeImportedMessages(params: {
           }
         : {}),
       ...(remappedRecipients.length > 0 ? { apiRecipients: remappedRecipients } : {}),
+      ...(nextTriggerMessageId ? { triggerMessageId: nextTriggerMessageId } : {}),
       ...(nextReplyTo ? { replyTo: nextReplyTo } : {}),
       attachments: raw.attachments?.map((att) => ({
         ...att,

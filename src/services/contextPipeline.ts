@@ -69,6 +69,8 @@ export interface ContextPlanResult {
   breakdown: ContextBreakdown;
   anchorMessageId?: string;
   cutoffMissing?: boolean;
+  cutoffTargetMismatch?: boolean;
+  targetUserMessageId?: string;
 }
 
 export function estimateTextTokens(text: string): number {
@@ -250,13 +252,15 @@ export function buildContextPlan(
     budgetPreset?: ContextBudgetPreset;
     draftMessage?: DraftComposerContextInput;
     cutoffMessageId?: string;
+    allowCutoffTargetWithoutRecipient?: boolean;
   },
 ): ContextPlanResult {
   const scopedBase = history.filter((msg) => msg.chatId === chatId && !msg.deletedAt);
   let scoped = [...scopedBase];
+  const hasExplicitCutoff = opts?.cutoffMessageId !== undefined;
+  const cleanCutoffId = hasExplicitCutoff ? opts!.cutoffMessageId!.trim() : "";
   let cutoffMissing = false;
-  if (opts?.cutoffMessageId !== undefined) {
-    const cleanCutoffId = opts.cutoffMessageId.trim();
+  if (hasExplicitCutoff) {
     const cutoffIdx = cleanCutoffId
       ? scopedBase.findIndex((m) => m.id === cleanCutoffId)
       : -1;
@@ -316,7 +320,12 @@ export function buildContextPlan(
     if (shareGroup) {
       candidates.push(msg);
     } else if (
-      (msg.senderType === "user" && (msg.id === "__draft__" || msg.apiRecipients?.includes(botId))) ||
+      (msg.senderType === "user" &&
+        (msg.id === "__draft__" ||
+          msg.apiRecipients?.includes(botId) ||
+          (Boolean(opts?.allowCutoffTargetWithoutRecipient) &&
+            Boolean(cleanCutoffId) &&
+            msg.id === cleanCutoffId))) ||
       (msg.senderType === "bot" && msg.botId === botId)
     ) {
       candidates.push(msg);
@@ -332,6 +341,11 @@ export function buildContextPlan(
     }
   }
   const targetUserMsg = targetUserIdx >= 0 ? candidates[targetUserIdx] : undefined;
+  const cutoffTargetMismatch =
+    hasExplicitCutoff &&
+    !opts?.draftMessage &&
+    !cutoffMissing &&
+    (!targetUserMsg || targetUserMsg.id !== cleanCutoffId);
 
   const cleanSysPrompt = opts?.systemPrompt?.trim() || "";
   const cleanProjectBg = opts?.projectBackground?.trim() || "";
@@ -346,6 +360,37 @@ export function buildContextPlan(
   const projectBgTokens = cleanProjectBg
     ? estimateTextTokens(`当前项目背景说明：\n${cleanProjectBg}`)
     : 0;
+
+  if (cutoffMissing || cutoffTargetMismatch) {
+    const budgetTokens = presetSpec.maxTokens;
+    return {
+      turns: [],
+      anchorMessageId: anchorMessage?.id,
+      cutoffMissing,
+      cutoffTargetMismatch,
+      targetUserMessageId: undefined,
+      breakdown: {
+        systemTokens,
+        projectBgTokens,
+        anchorSummaryTokens: 0,
+        historyTokens: 0,
+        currentInputTokens: 0,
+        totalTokens: 0,
+        budgetTokens,
+        usageRatio: 0,
+        historyMessageCount: 0,
+        totalCandidateCount: 0,
+        trimmedCount: 0,
+        excludedCount,
+        compactedPeerCount: 0,
+        estimatedBytes: 0,
+        overHardLimit: false,
+        suggestReportForNewBot: false,
+        hasActiveAnchor: false,
+        quoteOnlyActive: false,
+      },
+    };
+  }
 
   const effectiveImages =
     opts?.draftMessage?.images && opts.draftMessage.images.length > 0
@@ -383,6 +428,8 @@ export function buildContextPlan(
       turns,
       anchorMessageId: anchorMessage?.id,
       cutoffMissing,
+      cutoffTargetMismatch,
+      targetUserMessageId: targetUserMsg?.id,
       breakdown: {
         systemTokens,
         projectBgTokens,
@@ -597,7 +644,16 @@ export function buildContextPlan(
         triggerPromptByBotMsgId,
       });
       const body = quote ? `${quote}\n\n${entry.rawMsg.text}` : entry.rawMsg.text;
-      if (shareGroup && !entry.rawMsg.apiRecipients?.includes(botId) && entry.rawMsg.id !== "__draft__") {
+      const isDirectCutoffTarget =
+        Boolean(opts?.allowCutoffTargetWithoutRecipient) &&
+        Boolean(cleanCutoffId) &&
+        entry.rawMsg.id === cleanCutoffId;
+      if (
+        shareGroup &&
+        !entry.rawMsg.apiRecipients?.includes(botId) &&
+        !isDirectCutoffTarget &&
+        entry.rawMsg.id !== "__draft__"
+      ) {
         finalContent = `[群聊记录 · 用户发言]：\n${body}`;
       } else {
         finalContent = body;
@@ -653,6 +709,8 @@ export function buildContextPlan(
     turns: mergedTurns,
     anchorMessageId: anchorMessage?.id,
     cutoffMissing,
+    cutoffTargetMismatch,
+    targetUserMessageId: targetUserMsg?.id,
     breakdown: {
       systemTokens,
       projectBgTokens,

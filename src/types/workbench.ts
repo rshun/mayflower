@@ -460,6 +460,7 @@ export interface ChatMessage {
   usage?: ApiChatUsage;
   durationMs?: number;
   modelName?: string;
+  triggerMessageId?: string;
   replyTo?: ReplyQuote;
   buttons?: InlineButton[][];
   attachments?: AttachmentMeta[];
