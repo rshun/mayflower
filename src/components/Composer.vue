@@ -1058,13 +1058,17 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
   }
 }
 
-const COMPOSER_HEIGHT_STORAGE_KEY = "mayflower_composer_height";
+const COMPOSER_HEIGHT_STORAGE_KEY = "moonstone_composer_height";
+const LEGACY_COMPOSER_HEIGHT_STORAGE_KEY = "mayflower_composer_height";
 const COMPOSER_MIN_HEIGHT = 48;
 const COMPOSER_MAX_HEIGHT = 540;
 
 function readInitialComposerHeight(): number | null {
   if (typeof window === "undefined") return null;
-  const raw = Number(window.localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY));
+  const stored =
+    window.localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY) ??
+    window.localStorage.getItem(LEGACY_COMPOSER_HEIGHT_STORAGE_KEY);
+  const raw = Number(stored);
   if (!Number.isFinite(raw) || raw < COMPOSER_MIN_HEIGHT) return null;
   return Math.min(COMPOSER_MAX_HEIGHT, Math.round(raw));
 }

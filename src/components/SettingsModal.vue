@@ -163,8 +163,8 @@ const configuredMcpSources = computed<McpSourceEntry[]>(() => {
   if (store.extensionsConfig.mcpConfigPath.trim()) {
     return [
       {
-        id: "mayflower",
-        label: "Mayflower 默认",
+        id: "moonstone",
+        label: "Moonstone 默认",
         path: store.extensionsConfig.mcpConfigPath,
         format: "auto",
         enabled: true,
@@ -1474,7 +1474,7 @@ onBeforeUnmount(() => {
               v-model="syncDirDraft"
               type="text"
               class="mf-input"
-              placeholder="C:\\Users\\...\\Dropbox\\MayflowerSync | /Users/.../OneDrive/MayflowerSync"
+              placeholder="C:\\Users\\...\\Dropbox\\MoonstoneSync | /Users/.../OneDrive/MoonstoneSync"
             />
             <button
               type="button"

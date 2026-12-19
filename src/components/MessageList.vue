@@ -773,25 +773,23 @@ onBeforeUnmount(() => {
       <div class="mf-empty-emblem">
         <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path
-            d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-          <path
-            d="M4.5 15.2h15l-2.1 3.6H6.8l-2.3-3.6Z"
+            d="M14.2 4.6a7.6 7.6 0 1 0 3.7 13.5 6.4 6.4 0 1 1-3.7-13.5Z"
             fill="currentColor"
             fill-opacity="0.28"
             stroke="currentColor"
-            stroke-width="1.7"
+            stroke-width="1.45"
             stroke-linejoin="round"
           />
+          <circle
+            cx="13.2"
+            cy="12.2"
+            r="3.2"
+            fill="currentColor"
+            fill-opacity="0.94"
+          />
           <path
-            d="M4 20.5c2 .8 4-.8 6 0s4-.8 6 0 2.7-.4 4-.2"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
+            d="M18.4 5.2l.55 1.45 1.45.55-1.45.55-.55 1.45-.55-1.45-1.45-.55 1.45-.55.55-1.45Z"
+            fill="currentColor"
           />
         </svg>
       </div>
@@ -825,25 +823,23 @@ onBeforeUnmount(() => {
       <div class="mf-empty-emblem">
         <svg width="30" height="30" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path
-            d="M12 3v11M12 4.2c3.8 1.4 6.2 4.3 6.6 8.3H12M12 6.2C9.2 7.4 7.3 9.5 6.8 12.5H12"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-          <path
-            d="M4.5 15.2h15l-2.1 3.6H6.8l-2.3-3.6Z"
+            d="M14.2 4.6a7.6 7.6 0 1 0 3.7 13.5 6.4 6.4 0 1 1-3.7-13.5Z"
             fill="currentColor"
             fill-opacity="0.28"
             stroke="currentColor"
-            stroke-width="1.7"
+            stroke-width="1.45"
             stroke-linejoin="round"
           />
+          <circle
+            cx="13.2"
+            cy="12.2"
+            r="3.2"
+            fill="currentColor"
+            fill-opacity="0.94"
+          />
           <path
-            d="M4 20.5c2 .8 4-.8 6 0s4-.8 6 0 2.7-.4 4-.2"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
+            d="M18.4 5.2l.55 1.45 1.45.55-1.45.55-.55 1.45-.55-1.45-1.45-.55 1.45-.55.55-1.45Z"
+            fill="currentColor"
           />
         </svg>
       </div>

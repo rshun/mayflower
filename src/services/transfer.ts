@@ -20,7 +20,7 @@ export interface BotHandleLookup {
 
 export interface ParsedTopicImport {
   kind: "topic";
-  schema: "mayflower.topic_export.v1";
+  schema: "moonstone.topic_export.v1" | "mayflower.topic_export.v1";
   exportedAt: string;
   topic: RequirementItem;
   messages: ChatMessage[];
@@ -28,7 +28,10 @@ export interface ParsedTopicImport {
 
 export interface ParsedProjectImport {
   kind: "project";
-  schema: "mayflower.project_export.v1" | "mayflower.project_export.v2";
+  schema:
+    | "moonstone.project_export.v2"
+    | "mayflower.project_export.v1"
+    | "mayflower.project_export.v2";
   exportedAt: string;
   project: ProjectItem;
   settings: ProjectExportSettings;
@@ -133,7 +136,7 @@ export function buildTopicExportV1(params: {
   const { topic, messages, handleByBotId, exportedAt } = params;
   const sanitized = messages.map((m) => sanitizeMessageForExport(m, handleByBotId));
   return {
-    schema: "mayflower.topic_export.v1",
+    schema: "moonstone.topic_export.v1",
     exportedAt: exportedAt || new Date().toISOString(),
     topic: {
       id: topic.id,
@@ -238,7 +241,7 @@ export function buildProjectExportV2(params: {
   const remappedProjectModels = remapOverridesForExport(projectModelOverrides, handleByBotId);
 
   return {
-    schema: "mayflower.project_export.v2",
+    schema: "moonstone.project_export.v2",
     exportedAt: exportedAt || new Date().toISOString(),
     project: sanitizedProject,
     settings: {
@@ -274,7 +277,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
   const obj = raw as Record<string, unknown>;
   const schema = typeof obj.schema === "string" ? obj.schema.trim() : "";
 
-  if (schema === "mayflower.topic_export.v1") {
+  if (schema === "moonstone.topic_export.v1" || schema === "mayflower.topic_export.v1") {
     const topicRaw = obj.topic as Partial<RequirementItem> | undefined;
     if (!topicRaw || typeof topicRaw !== "object" || typeof topicRaw.title !== "string") {
       throw new Error("话题导出包缺少有效的 topic 元信息");
@@ -285,7 +288,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
     const now = new Date().toISOString();
     return {
       kind: "topic",
-      schema: "mayflower.topic_export.v1",
+      schema,
       exportedAt: typeof obj.exportedAt === "string" ? obj.exportedAt : now,
       topic: {
         id: typeof topicRaw.id === "string" ? topicRaw.id : "",
@@ -306,7 +309,11 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
     };
   }
 
-  if (schema === "mayflower.project_export.v2" || schema === "mayflower.project_export.v1") {
+  if (
+    schema === "moonstone.project_export.v2" ||
+    schema === "mayflower.project_export.v2" ||
+    schema === "mayflower.project_export.v1"
+  ) {
     const projRaw = obj.project as Partial<ProjectItem> | undefined;
     if (!projRaw || typeof projRaw !== "object" || typeof projRaw.name !== "string") {
       throw new Error("项目导出包缺少有效的 project 元信息");
@@ -377,7 +384,7 @@ export function parseTransferBundle(rawJson: string): ParsedTransferImport {
     };
   }
 
-  throw new Error(schema ? `不支持的导出包版本：${schema}` : "缺少 Mayflower 导出包 schema 标识");
+  throw new Error(schema ? `不支持的导出包版本：${schema}` : "缺少 Moonstone 导出包 schema 标识");
 }
 
 function dedupeLabel(base: string, existing: string[], fallback: string): string {
@@ -524,7 +531,7 @@ export function buildMarkdownMinutes(params: {
   } = params;
 
   const lines: string[] = [];
-  lines.push(`# ${title.trim() || "Mayflower 对话研发纪要"}`);
+  lines.push(`# ${title.trim() || "Moonstone 对话研发纪要"}`);
   lines.push("");
   if (projectName?.trim()) {
     lines.push(`- **所属项目**：${projectName.trim()}`);

@@ -57,20 +57,20 @@ fn default_skills_dirs() -> Vec<String> {
     vec![
         "~/.gemini/config/skills".to_owned(),
         "~/.agents/skills".to_owned(),
-        "~/.mayflower/skills".to_owned(),
+        "~/.moonstone/skills".to_owned(),
     ]
 }
 
 fn default_mcp_config_path_str() -> String {
-    "~/.mayflower/mcp_config.json".to_owned()
+    "~/.moonstone/mcp_config.json".to_owned()
 }
 
 fn known_mcp_presets() -> [(&'static str, &'static str, &'static str, &'static str); 5] {
     [
         (
-            "mayflower",
-            "Mayflower 默认",
-            "~/.mayflower/mcp_config.json",
+            "moonstone",
+            "Moonstone 默认",
+            "~/.moonstone/mcp_config.json",
             "json",
         ),
         (
@@ -234,7 +234,7 @@ pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
 
 fn default_extensions_config_path() -> Result<PathBuf, String> {
     let home = user_home_dir().ok_or("找不到本机用户目录")?;
-    Ok(home.join(".mayflower").join("extensions.json"))
+    Ok(home.join(".moonstone").join("extensions.json"))
 }
 
 fn sanitize_source_id(raw: &str) -> String {
@@ -454,7 +454,7 @@ pub fn detect_common_extension_paths() -> Result<DetectedExtensionPaths, String>
     let skill_candidates = [
         ("Gemini 全局 Skills", "~/.gemini/config/skills"),
         ("通用 Agent Skills", "~/.agents/skills"),
-        ("Mayflower Skills", "~/.mayflower/skills"),
+        ("Moonstone Skills", "~/.moonstone/skills"),
     ];
     let mut items: Vec<DetectedExtensionPathItem> = skill_candidates
         .into_iter()
@@ -1225,14 +1225,14 @@ pub fn open_extension_path(
                 .any(|d| d.trim().eq_ignore_ascii_case(req_raw))
                 || matches!(
                     req_raw,
-                    "~/.mayflower/skills" | "~/.gemini/config/skills" | "~/.agents/skills"
+                    "~/.moonstone/skills" | "~/.mayflower/skills" | "~/.gemini/config/skills" | "~/.agents/skills"
                 );
             if !allowed {
                 return Err("仅允许打开已配置或标准通用 Skills 目录".into());
             }
             let p = expand_tilde(req_raw);
-            let mayflower_skills = expand_tilde("~/.mayflower/skills");
-            if !p.exists() && p == mayflower_skills {
+            let moonstone_skills = expand_tilde("~/.moonstone/skills");
+            if !p.exists() && p == moonstone_skills {
                 fs::create_dir_all(&p).map_err(|e| format!("创建 Skills 目录失败: {e}"))?;
             }
             if !fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
@@ -1256,7 +1256,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "mayflower_ext_test_{tag}_{}_{}",
+            "moonstone_ext_test_{tag}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

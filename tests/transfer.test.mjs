@@ -127,7 +127,7 @@ test("buildTopicExportV1 exports isolated topic messages with LF newlines and ze
   ];
 
   const bundle = buildTopicExportV1({ topic, messages, handleByBotId });
-  assert.equal(bundle.schema, "mayflower.topic_export.v1");
+  assert.equal(bundle.schema, "moonstone.topic_export.v1");
   assert.equal(bundle.messageCount, 3);
 
   const json = serializeTransferBundle(bundle);
@@ -137,10 +137,20 @@ test("buildTopicExportV1 exports isolated topic messages with LF newlines and ze
 
   const parsed = parseTransferBundle(json);
   assert.equal(parsed.kind, "topic");
+  assert.equal(parsed.schema, "moonstone.topic_export.v1");
   assert.equal(parsed.messages[0].apiRecipientHandles?.[0], "codex");
   assert.equal(parsed.messages[1].botHandle, "codex");
   assert.equal(parsed.messages[1].excludeFromContext, true);
   assert.equal(parsed.messages[2].useAsContextAnchor, true);
+
+  // Verify legacy mayflower.topic_export.v1 remains importable.
+  const legacyTopicJson = json.replace(
+    '"moonstone.topic_export.v1"',
+    '"mayflower.topic_export.v1"',
+  );
+  const parsedLegacyTopic = parseTransferBundle(legacyTopicJson);
+  assert.equal(parsedLegacyTopic.kind, "topic");
+  assert.equal(parsedLegacyTopic.schema, "mayflower.topic_export.v1");
 });
 
 test("buildProjectExportV2 preserves settings, strips OS paths, and supports v1 backward import", () => {
@@ -207,7 +217,14 @@ test("buildProjectExportV2 preserves settings, strips OS paths, and supports v1 
   assert.equal(serialized.includes("C:\\\\Dev\\\\mayflower"), false);
   const parsed = parseTransferBundle(serialized);
   assert.equal(parsed.kind, "project");
-  assert.equal(parsed.schema, "mayflower.project_export.v2");
+  assert.equal(parsed.schema, "moonstone.project_export.v2");
+
+  // Verify legacy mayflower.project_export.v2 remains importable.
+  const legacyV2 = parseTransferBundle(
+    serialized.replace('"moonstone.project_export.v2"', '"mayflower.project_export.v2"'),
+  );
+  assert.equal(legacyV2.kind, "project");
+  assert.equal(legacyV2.schema, "mayflower.project_export.v2");
   assert.equal(parsed.project.workDir, "");
   assert.deepEqual(parsed.project.writeDirs, []);
   assert.equal(parsed.project.repoHint, "mayflower");

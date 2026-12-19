@@ -401,7 +401,7 @@ fn resolve_base_and_key(
                 _ => return Err("服务商与环境变量不匹配".into()),
             };
             let key = std::env::var(name)
-                .map_err(|_| format!("未找到 {name}，请设置后重新启动 Mayflower"))?;
+                .map_err(|_| format!("未找到 {name}，请设置后重新启动 Moonstone"))?;
             secrets::validate_secret_value(&key)?;
             (base, key)
         }
@@ -1851,7 +1851,7 @@ mod tests {
     #[test]
     fn stored_secret_profile_resolves_with_explicit_base_url() {
         let dir =
-            std::env::temp_dir().join(format!("mayflower_api_stored_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("moonstone_api_stored_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         secrets::save_secret(&dir, "sec_compat_1", "sk-stored-demo").unwrap();
         let profile = ApiProfile {
@@ -1891,7 +1891,7 @@ mod tests {
 
     #[test]
     fn exchange_streaming_with_stderr_captures_bounded_stderr() {
-        const MARK: &str = "MAYFLOWER_STDERR_TEST";
+        const MARK: &str = "MOONSTONE_STDERR_TEST";
         if std::env::var_os(MARK).is_some() {
             println!("out-line");
             eprintln!("permission required: rag-mcp__get_index_stats");
@@ -2074,10 +2074,10 @@ mod tests {
         });
 
         let raw_srv = extensions::RawMcpServer {
-            key: "mayflower::calc".into(),
-            source_id: "mayflower".into(),
-            source_label: "Mayflower 默认".into(),
-            source_path: "~/.mayflower/mcp_config.json".into(),
+            key: "moonstone::calc".into(),
+            source_id: "moonstone".into(),
+            source_label: "Moonstone 默认".into(),
+            source_path: "~/.moonstone/mcp_config.json".into(),
             name: "calc".into(),
             transport: extensions::RawMcpTransport::Http {
                 url: mcp_url,
@@ -2105,7 +2105,7 @@ mod tests {
             reasoning_effort: None,
         };
         let ledger_dir = std::env::temp_dir().join(format!(
-            "mayflower_api_mcp_ledger_test_{}",
+            "moonstone_api_mcp_ledger_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&ledger_dir);
@@ -2213,7 +2213,7 @@ mod tests {
         });
 
         let ledger_dir = std::env::temp_dir().join(format!(
-            "mayflower_stream_opts_retry_test_{}",
+            "moonstone_stream_opts_retry_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&ledger_dir);
@@ -2373,7 +2373,7 @@ mod tests {
         });
 
         let ledger_dir = std::env::temp_dir().join(format!(
-            "mayflower_anthropic_test_{}",
+            "moonstone_anthropic_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&ledger_dir);

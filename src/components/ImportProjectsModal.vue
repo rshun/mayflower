@@ -151,14 +151,14 @@ function clearSelection(): void {
 async function pickBundleFile(): Promise<void> {
   bundleError.value = "";
   try {
-    const picked = await pickAndReadJsonDocument("选择 Mayflower 项目导出包 (.json)");
+    const picked = await pickAndReadJsonDocument("选择 Moonstone 项目导出包 (.json)");
     if (!picked) return;
     bundleFilePath.value = picked.path;
     const parsed = parseTransferBundle(picked.content);
     if (parsed.kind !== "project") {
       parsedBundle.value = null;
       bundleError.value =
-        "所选文件是单个「话题导出包 (mayflower.topic_export.v1)」，请在侧边栏目标项目菜单（⋯ → 📥 导入话题）中导入。";
+        "所选文件是单个「话题导出包 (topic_export.v1)」，请在侧边栏目标项目菜单（⋯ → 📥 导入话题）中导入。";
       return;
     }
     parsedBundle.value = parsed;
@@ -407,7 +407,7 @@ watch(
               <span>{{ parsedBundle.project.icon || "📁" }}</span>
               <strong>{{ parsedBundle.project.name }}</strong>
               <span class="mf-ext-scope-badge">
-                {{ parsedBundle.schema === "mayflower.project_export.v2" ? t("importModal.bundleV2") : t("importModal.bundleV1") }}
+                {{ parsedBundle.schema === "moonstone.project_export.v2" || parsedBundle.schema === "mayflower.project_export.v2" ? t("importModal.bundleV2") : t("importModal.bundleV1") }}
               </span>
               <span v-if="parsedBundle.project.repoHint" class="mf-ext-scope-badge project">
                 {{ t("importModal.bundleRepoHint", { hint: parsedBundle.project.repoHint }) }}

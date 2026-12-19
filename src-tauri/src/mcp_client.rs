@@ -288,7 +288,7 @@ impl StdioMcpSession {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": {
-                    "name": "mayflower",
+                    "name": "moonstone",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -476,7 +476,7 @@ impl HttpMcpSession {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": {
-                    "name": "mayflower",
+                    "name": "moonstone",
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn stdio_mcp_initialize_list_and_call() {
-        const MARK: &str = "MAYFLOWER_MOCK_STDIO_MCP";
+        const MARK: &str = "MOONSTONE_MOCK_STDIO_MCP";
         if env::var_os(MARK).is_some() {
             let stdin = std::io::stdin();
             let mut stdout = std::io::stdout();

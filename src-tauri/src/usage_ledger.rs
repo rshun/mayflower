@@ -771,7 +771,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "mayflower_ledger_{tag}_{}_{nanos}",
+            "moonstone_ledger_{tag}_{}_{nanos}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

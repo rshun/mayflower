@@ -841,7 +841,7 @@ mod tests {
     use super::*;
 
     fn make_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("mayflower_discovery_tests").join(format!(
+        let dir = std::env::temp_dir().join("moonstone_discovery_tests").join(format!(
             "{}_{}_{}",
             tag,
             std::process::id(),

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mayflower",
-  "version": "0.9.7",
-  "identifier": "dev.mayflower.workbench",
+  "productName": "Moonstone",
+  "version": "0.9.8",
+  "identifier": "dev.moonstone.workbench",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Mayflower — 多 Bot 桌面工作台",
+        "title": "Moonstone — 多 Bot 桌面工作台",
         "width": 1280,
         "height": 840,
         "minWidth": 960,

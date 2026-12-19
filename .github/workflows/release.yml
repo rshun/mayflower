@@ -45,7 +45,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: "Mayflower ${{ github.ref_name }}"
+          releaseName: "Moonstone ${{ github.ref_name }}"
           releaseBody: "Cross-platform multi-bot desktop workbench for agent-bot (Windows & macOS)."
           releaseDraft: false
           prerelease: false

@@ -51,20 +51,21 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>, isCur
   return invoke<T>(cmd, args);
 }
 
-const LS_STATE_KEY = "mayflower:workbench_v1";
+const LS_STATE_KEY = "moonstone:workbench_v1";
+const LEGACY_LS_STATE_KEY = "mayflower:workbench_v1";
 
 export async function checkApiProfile(profile: ApiProfile): Promise<void> {
-  if (!isTauriRuntime()) throw new Error("直连和 API Bot 需要 Mayflower 桌面版");
+  if (!isTauriRuntime()) throw new Error("直连和 API Bot 需要 Moonstone 桌面版");
   return tauriInvoke("check_api_profile", { profile });
 }
 
 export async function listApiModels(profile: ApiProfile): Promise<string[]> {
-  if (!isTauriRuntime()) throw new Error("拉取模型列表需要 Mayflower 桌面版");
+  if (!isTauriRuntime()) throw new Error("拉取模型列表需要 Moonstone 桌面版");
   return tauriInvoke<string[]>("list_api_models", { profile });
 }
 
 export async function saveApiSecret(secretId: string, secret: string): Promise<void> {
-  if (!isTauriRuntime()) throw new Error("加密保存密钥需要 Mayflower 桌面版");
+  if (!isTauriRuntime()) throw new Error("加密保存密钥需要 Moonstone 桌面版");
   return tauriInvoke("save_api_secret", { secretId, secret });
 }
 
@@ -125,13 +126,13 @@ export async function requestApiChat(
 
 export function defaultExtensionsConfig(): ExtensionsConfig {
   return {
-    skillsDirs: ["~/.gemini/config/skills", "~/.agents/skills", "~/.mayflower/skills"],
-    mcpConfigPath: "~/.mayflower/mcp_config.json",
+    skillsDirs: ["~/.gemini/config/skills", "~/.agents/skills", "~/.moonstone/skills"],
+    mcpConfigPath: "~/.moonstone/mcp_config.json",
     mcpSources: [
       {
-        id: "mayflower",
-        label: "Mayflower 默认",
-        path: "~/.mayflower/mcp_config.json",
+        id: "moonstone",
+        label: "Moonstone 默认",
+        path: "~/.moonstone/mcp_config.json",
         format: "json",
         enabled: true,
       },
@@ -158,7 +159,7 @@ export async function saveExtensionsConfigNative(
 
 export async function detectCommonExtensionPathsNative(): Promise<DetectedExtensionPaths> {
   if (!isTauriRuntime()) {
-    return { configPath: "~/.mayflower/extensions.json", configExists: false, items: [] };
+    return { configPath: "~/.moonstone/extensions.json", configExists: false, items: [] };
   }
   return tauriInvoke<DetectedExtensionPaths>("detect_common_extension_paths");
 }
@@ -170,7 +171,7 @@ export async function listSkillsNative(workDir?: string): Promise<SkillSummary[]
 
 export async function readSkillNative(name: string, workDir?: string): Promise<SkillContent> {
   if (!isTauriRuntime()) {
-    throw new Error("读取 Skill 需要 Mayflower 桌面版");
+    throw new Error("读取 Skill 需要 Moonstone 桌面版");
   }
   return tauriInvoke<SkillContent>("read_skill", {
     name,
@@ -185,7 +186,7 @@ export async function listMcpServersNative(): Promise<McpServerSummary[]> {
 
 export async function probeMcpServerNative(serverName: string): Promise<McpProbeResult> {
   if (!isTauriRuntime()) {
-    throw new Error("探测 MCP 服务需要 Mayflower 桌面版");
+    throw new Error("探测 MCP 服务需要 Moonstone 桌面版");
   }
   return tauriInvoke<McpProbeResult>("probe_mcp_server", { serverName });
 }
@@ -237,7 +238,7 @@ export async function readProjectFileNative(
   relPath: string,
 ): Promise<ProjectFileContent> {
   if (!isTauriRuntime()) {
-    throw new Error("读取项目本地文件需要 Mayflower 桌面版");
+    throw new Error("读取项目本地文件需要 Moonstone 桌面版");
   }
   return tauriInvoke<ProjectFileContent>("read_project_file", { workDir, relPath });
 }
@@ -260,7 +261,7 @@ export async function getGitContextNative(
   logLimit = 10,
 ): Promise<GitContextSnapshot> {
   if (!isTauriRuntime()) {
-    throw new Error("读取 Git 上下文需要 Mayflower 桌面版");
+    throw new Error("读取 Git 上下文需要 Moonstone 桌面版");
   }
   return tauriInvoke<GitContextSnapshot>("get_git_context", {
     workDir,
@@ -344,8 +345,10 @@ export async function listenWindowMetricsChanged(onChange: () => void): Promise<
     onChange();
   });
 }
-const LS_MSGS_PREFIX = "mayflower:msgs:";
-const LS_CURSOR_PREFIX = "mayflower:cursor:";
+const LS_MSGS_PREFIX = "moonstone:msgs:";
+const LEGACY_LS_MSGS_PREFIX = "mayflower:msgs:";
+const LS_CURSOR_PREFIX = "moonstone:cursor:";
+const LEGACY_LS_CURSOR_PREFIX = "mayflower:cursor:";
 interface BrowserLockEntry {
   lock: ProjectWriteLock;
   leases: Set<string>;
@@ -358,7 +361,11 @@ export async function loadWorkbenchState(): Promise<PersistedWorkbenchState | nu
     const raw = await tauriInvoke<string | null>("load_workbench_state");
     return raw ? (JSON.parse(raw) as PersistedWorkbenchState) : null;
   }
-  const raw = localStorage.getItem(LS_STATE_KEY);
+  let raw = localStorage.getItem(LS_STATE_KEY);
+  if (!raw) {
+    raw = localStorage.getItem(LEGACY_LS_STATE_KEY);
+    if (raw) localStorage.setItem(LS_STATE_KEY, raw);
+  }
   return raw ? (JSON.parse(raw) as PersistedWorkbenchState) : null;
 }
 
@@ -422,7 +429,12 @@ export async function loadMessagesForChat(chatId: string, limit = 500): Promise<
     });
   }
   const key = LS_MSGS_PREFIX + chatId;
-  return JSON.parse(localStorage.getItem(key) || "[]") as ChatMessage[];
+  let raw = localStorage.getItem(key);
+  if (!raw) {
+    raw = localStorage.getItem(LEGACY_LS_MSGS_PREFIX + chatId);
+    if (raw) localStorage.setItem(key, raw);
+  }
+  return JSON.parse(raw || "[]") as ChatMessage[];
 }
 
 export async function searchPersistedMessages(
@@ -466,7 +478,8 @@ export async function getBotCursor(botId: string): Promise<number> {
   if (isTauriRuntime()) {
     return tauriInvoke<number>("get_bot_cursor", { botId });
   }
-  return Number(localStorage.getItem(LS_CURSOR_PREFIX + botId) || "0") || 0;
+  const raw = localStorage.getItem(LS_CURSOR_PREFIX + botId) ?? localStorage.getItem(LEGACY_LS_CURSOR_PREFIX + botId);
+  return Number(raw || "0") || 0;
 }
 
 export async function setBotCursor(botId: string, lastSeqId: number): Promise<void> {
@@ -636,7 +649,7 @@ export async function exportMarkdownDocument(
 }
 
 export async function pickAndReadJsonDocument(
-  title = "选择 Mayflower JSON 导入包",
+  title = "选择 Moonstone JSON 导入包",
 ): Promise<{ path: string; content: string } | null> {
   if (isTauriRuntime()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -644,7 +657,7 @@ export async function pickAndReadJsonDocument(
       directory: false,
       multiple: false,
       title,
-      filters: [{ name: "Mayflower JSON 包", extensions: ["json"] }],
+      filters: [{ name: "Moonstone JSON 包", extensions: ["json"] }],
     });
     if (!selected || typeof selected !== "string") {
       return null;
@@ -809,7 +822,7 @@ function compareSemverBrowserFallback(current: string, latest: string): boolean 
   return false;
 }
 
-export async function getAppVersionNative(fallback = "0.9.7"): Promise<string> {
+export async function getAppVersionNative(fallback = "0.9.8"): Promise<string> {
   if (isTauriRuntime()) {
     try {
       const ver = await tauriInvoke<string>("get_app_version");
@@ -821,11 +834,11 @@ export async function getAppVersionNative(fallback = "0.9.7"): Promise<string> {
   return fallback;
 }
 
-export async function checkAppUpdateNative(currentFallback = "0.9.7"): Promise<AppUpdateCheckInfo> {
+export async function checkAppUpdateNative(currentFallback = "0.9.8"): Promise<AppUpdateCheckInfo> {
   if (isTauriRuntime()) {
     return tauriInvoke<AppUpdateCheckInfo>("check_app_update");
   }
-  const resp = await fetch("https://api.github.com/repos/rshun/mayflower/releases/latest", {
+  const resp = await fetch("https://api.github.com/repos/rshun/moonstone/releases/latest", {
     headers: { Accept: "application/vnd.github+json" },
   });
   if (!resp.ok) {
@@ -847,9 +860,9 @@ export async function checkAppUpdateNative(currentFallback = "0.9.7"): Promise<A
     current_version: currentFallback,
     latest_version: latest,
     tag_name: data.tag_name || `v${latest}`,
-    release_name: data.name || `Mayflower v${latest}`,
+    release_name: data.name || `Moonstone v${latest}`,
     release_notes: data.body || "",
-    release_url: data.html_url || "https://github.com/rshun/mayflower/releases/latest",
+    release_url: data.html_url || "https://github.com/rshun/moonstone/releases/latest",
     published_at: data.published_at || "",
     update_available: hasUpdate,
     asset_name: null,

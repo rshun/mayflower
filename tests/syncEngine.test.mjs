@@ -15,10 +15,22 @@ test("E2EE Web Crypto envelope round-trips and fails cleanly with wrong passphra
   const secretPayload = JSON.stringify({ projects: [{ id: "p1", name: "Alpha" }] });
   const encrypted = await encryptSyncEnvelope(secretPayload, "passphrase-with spaces-99");
   assert.equal(isEncryptedSyncEnvelope(encrypted), true);
+  assert.equal(JSON.parse(encrypted).schema, "moonstone.e2ee.v1");
   assert.ok(!encrypted.includes("Alpha"));
 
   const decrypted = await decryptSyncEnvelope(encrypted, "passphrase-with spaces-99");
   assert.equal(decrypted, secretPayload);
+
+  // Legacy Mayflower E2EE envelopes remain recognized and decryptable.
+  const legacyEncrypted = JSON.stringify({
+    ...JSON.parse(encrypted),
+    schema: "mayflower.e2ee.v1",
+  });
+  assert.equal(isEncryptedSyncEnvelope(legacyEncrypted), true);
+  assert.equal(
+    await decryptSyncEnvelope(legacyEncrypted, "passphrase-with spaces-99"),
+    secretPayload,
+  );
 
   await assert.rejects(() => decryptSyncEnvelope(encrypted, "wrong-passphrase-123"));
 });
@@ -150,7 +162,7 @@ test("mergeSyncMessages handles botHandle alignment, seqId zeroing, patch, and d
     bots,
     remoteOps: [
       {
-        schema: "mayflower.sync_op.v1",
+        schema: "moonstone.sync_op.v1",
         opId: "op1",
         deviceId: "win-1",
         createdAt: "2026-12-17T01:00:01Z",
@@ -159,7 +171,7 @@ test("mergeSyncMessages handles botHandle alignment, seqId zeroing, patch, and d
         message: sanitized,
       },
       {
-        schema: "mayflower.sync_op.v1",
+        schema: "moonstone.sync_op.v1",
         opId: "op2",
         deviceId: "win-1",
         createdAt: "2026-12-17T01:01:00Z",
@@ -257,7 +269,7 @@ test("newly created local topics survive mergeSyncStates when no deletion tombst
     peerReplyPolicyByChat: {},
     remoteStates: [
       {
-        schema: "mayflower.sync_state.v1",
+        schema: "moonstone.sync_state.v1",
         deviceId: "mac-peer01",
         updatedAt: "2026-12-19T01:09:00Z",
         projects: [{ ...localProj, workDir: "", writeDirs: [] }],
@@ -310,7 +322,7 @@ test("BUG-26: sync sanitization and merge strip device-local regenerateRecipient
     bots: [{ id: "bot_b", name: "BotB", api: { provider: "openai", handle: "botb" } }],
     remoteOps: [
       {
-        schema: "mayflower.sync_op.v1",
+        schema: "moonstone.sync_op.v1",
         opId: "op_regen",
         deviceId: "peer-1",
         createdAt: "2026-12-19T03:00:01Z",
