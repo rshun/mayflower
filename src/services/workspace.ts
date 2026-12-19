@@ -263,14 +263,60 @@ export function pruneGroupBotIds(
   }));
 }
 
+export function computeRemovedGroupBotIds(
+  previousBotIds: ReadonlyArray<string>,
+  nextBotIds: ReadonlyArray<string>,
+): string[] {
+  const nextSet = new Set(nextBotIds);
+  const seen = new Set<string>();
+  const removed: string[] = [];
+  for (const id of previousBotIds) {
+    if (!nextSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      removed.push(id);
+    }
+  }
+  return removed;
+}
+
+export function isChatTargetStillAlive(params: {
+  chatId: string;
+  requirements: ReadonlyArray<Pick<RequirementItem, "chatId">>;
+  bots: ReadonlyArray<Pick<BotConfig, "id">>;
+}): boolean {
+  const { chatId, requirements, bots } = params;
+  if (!chatId) return false;
+  if (chatId.startsWith("grp:") || chatId.includes(":req:")) {
+    return requirements.some((r) => r.chatId === chatId);
+  }
+  if (chatId.startsWith("dm:")) {
+    const botId = chatId.slice("dm:".length);
+    return bots.some((b) => b.id === botId);
+  }
+  return false;
+}
+
 export function resolveLiveDispatchableBot(params: {
   botId: string;
   isPrivate: boolean;
   targetGroupId?: string | null;
+  chatId?: string;
+  requirements?: ReadonlyArray<Pick<RequirementItem, "chatId">>;
   bots: ReadonlyArray<BotConfig>;
   groups: ReadonlyArray<DefaultGroupConfig>;
   isOnline: (botId: string) => boolean;
 }): BotConfig | null {
+  if (
+    params.chatId &&
+    params.requirements &&
+    !isChatTargetStillAlive({
+      chatId: params.chatId,
+      requirements: params.requirements,
+      bots: params.bots,
+    })
+  ) {
+    return null;
+  }
   const liveBot = params.bots.find((b) => b.id === params.botId);
   if (!liveBot || liveBot.enabled === false) return null;
   if (!params.isOnline(liveBot.id)) return null;
