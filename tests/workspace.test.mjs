@@ -1,12 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BUILT_IN_QUICK_SNIPPETS,
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
+  evaluateTargetContextSync,
+  migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
+  pruneGroupBotIds,
   reorderById,
+  resolveChatGroupId,
+  resolveLiveDispatchableBot,
+  selectContextSyncBots,
 } from "../src/services/workspace.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 test("normalizeGroupsState migrates legacy single group and preserves custom groups", () => {
   const legacyGroup = {
@@ -150,4 +161,218 @@ test("buildPinnedSummaryMarkdown and reorderById behave deterministically", () =
     reorderById(list, "a", "up").map((x) => x.id),
     ["a", "b", "c"],
   );
+});
+
+test("BUG-01 & BUG-03: selectContextSyncBots isolates non-members and evaluateTargetContextSync blocks failed targets", () => {
+  const bots = [
+    { id: "b_member", name: "MemberBot", avatar: "🤖", color: "#111", host: "127.0.0.1", port: 18791, token: "t1", enabled: true },
+    { id: "b_outsider", name: "OutsiderBot", avatar: "👾", color: "#222", host: "127.0.0.1", port: 18792, token: "t2", enabled: true },
+    {
+      id: "b_api",
+      name: "ApiBot",
+      avatar: "⚡",
+      color: "#333",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      api: { provider: "codex", keyEnv: "", model: "", handle: "codex" },
+    },
+  ];
+  const groups = [
+    { id: "grp_a", name: "Group A", botIds: ["b_member", "b_api"], mode: "mention", maxTurns: 4 },
+    { id: "grp_b", name: "Group B", botIds: ["b_outsider"], mode: "mention", maxTurns: 4 },
+  ];
+
+  // BUG-01: Opening a topic in grp_a never includes b_outsider or API bots
+  const grpASync = selectContextSyncBots({
+    bots,
+    groups,
+    projectGroupId: "grp_a",
+  });
+  assert.equal(grpASync.targetGroup?.id, "grp_a");
+  assert.deepEqual(
+    grpASync.eligibleBots.map((b) => b.id),
+    ["b_member"],
+  );
+
+  // Even if onStatusChange passes onlyBotIds: ["b_outsider"], outsider is rejected for grp_a
+  const outsiderReconnect = selectContextSyncBots({
+    bots,
+    groups,
+    projectGroupId: "grp_a",
+    onlyBotIds: ["b_outsider"],
+  });
+  assert.deepEqual(outsiderReconnect.eligibleBots, []);
+
+  // Private DM chat only selects the DM owner
+  const dmSync = selectContextSyncBots({
+    bots,
+    groups,
+    projectGroupId: "dm:b_outsider",
+  });
+  assert.deepEqual(
+    dmSync.eligibleBots.map((b) => b.id),
+    ["b_outsider"],
+  );
+
+  // BUG-03: Target bot sync failure or offline status must return ok: false with bot names
+  const allOk = evaluateTargetContextSync({
+    requiredBotIds: ["b_member"],
+    syncedOnlineBotIds: ["b_member"],
+    failedBotIds: [],
+    bots,
+  });
+  assert.equal(allOk.ok, true);
+  assert.deepEqual(allOk.failedBotNames, []);
+
+  const targetRejected = evaluateTargetContextSync({
+    requiredBotIds: ["b_member"],
+    syncedOnlineBotIds: ["b_member"],
+    failedBotIds: ["b_member"],
+    bots,
+  });
+  assert.equal(targetRejected.ok, false);
+  assert.deepEqual(targetRejected.failedBotNames, ["MemberBot"]);
+
+  const targetSkippedOffline = evaluateTargetContextSync({
+    requiredBotIds: ["b_member", "b_outsider"],
+    syncedOnlineBotIds: ["b_member"],
+    failedBotIds: [],
+    bots,
+  });
+  assert.equal(targetSkippedOffline.ok, false);
+  assert.deepEqual(targetSkippedOffline.failedBotNames, ["OutsiderBot"]);
+});
+
+test("BUG-02: resolveChatGroupId pins chat to its owning group regardless of active UI group switch", () => {
+  const groups = [{ id: "grp_a" }, { id: "grp_b" }];
+  const requirements = [
+    { chatId: "grp:grp_a:p1:r1", groupId: "grp_a" },
+    { chatId: "grp:grp_b:p2:r2", groupId: "grp_b" },
+  ];
+
+  // Even when fallbackGroupId (active group in UI) switches to grp_b, r1 stays pinned to grp_a
+  assert.equal(resolveChatGroupId("grp:grp_a:p1:r1", requirements, groups, "grp_b"), "grp_a");
+  assert.equal(resolveChatGroupId("grp:grp_b:p2:r2", requirements, groups, "grp_a"), "grp_b");
+  assert.equal(resolveChatGroupId("dm:bot_1", requirements, groups, "grp_a"), null);
+  // Chat ID prefix fallback if requirement list hasn't indexed yet
+  assert.equal(resolveChatGroupId("grp:grp_a:p9:r9", [], groups, "grp_b"), "grp_a");
+});
+
+test("BUG-04, BUG-05, BUG-06: group delete target migration, multi-group bot pruning, and queued bot liveness check", () => {
+  // BUG-04: Active requirement target in deleted group migrates to fallbackGroupId
+  const activeInDeleted = {
+    kind: "requirement",
+    groupId: "grp_del",
+    projectId: "p1",
+    requirementId: "r1",
+    chatId: "grp:grp_del:p1:r1",
+  };
+  const migratedTarget = migrateActiveTargetOnGroupDelete(activeInDeleted, "grp_del", "default");
+  assert.equal(migratedTarget?.kind, "requirement");
+  if (migratedTarget?.kind === "requirement") {
+    assert.equal(migratedTarget.groupId, "default");
+    assert.equal(migratedTarget.requirementId, "r1");
+  }
+  const untouchedDm = { kind: "dm", botId: "b1", chatId: "dm:b1" };
+  assert.deepEqual(migrateActiveTargetOnGroupDelete(untouchedDm, "grp_del", "default"), untouchedDm);
+
+  // BUG-05: Deleting a bot prunes its ID across all groups (plus cleans any stale orphan IDs)
+  const groups = [
+    { id: "g1", name: "G1", botIds: ["b1", "b2", "ghost"], mode: "mention", maxTurns: 4 },
+    { id: "g2", name: "G2", botIds: ["b2", "b3"], mode: "mention", maxTurns: 4 },
+    { id: "g3", name: "G3", botIds: ["b2"], mode: "mention", maxTurns: 4 },
+  ];
+  const validAfterDelete = new Set(["b1", "b3"]);
+  const pruned = pruneGroupBotIds(groups, validAfterDelete, "b2");
+  assert.deepEqual(pruned.map((g) => g.botIds), [["b1"], ["b3"], []]);
+
+  // BUG-06: Queued bot must exist, remain enabled, stay online, and still belong to target group
+  const liveBots = [
+    { id: "b1", name: "Bot1", avatar: "🤖", color: "#111", host: "127.0.0.1", port: 18791, token: "", enabled: true },
+    { id: "b_disabled", name: "Disabled", avatar: "🤖", color: "#111", host: "127.0.0.1", port: 18792, token: "", enabled: false },
+  ];
+  const liveGroups = [{ id: "g1", name: "G1", botIds: ["b1"], mode: "mention", maxTurns: 4 }];
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b1",
+      isPrivate: false,
+      targetGroupId: "g1",
+      bots: liveBots,
+      groups: liveGroups,
+      isOnline: () => true,
+    })?.id,
+    "b1",
+  );
+  // Deleted bot -> null
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b_deleted",
+      isPrivate: false,
+      targetGroupId: "g1",
+      bots: liveBots,
+      groups: liveGroups,
+      isOnline: () => true,
+    }),
+    null,
+  );
+  // Disabled while queued -> null
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b_disabled",
+      isPrivate: true,
+      bots: liveBots,
+      groups: liveGroups,
+      isOnline: () => true,
+    }),
+    null,
+  );
+  // Removed from group g1 while queued -> null
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b1",
+      isPrivate: false,
+      targetGroupId: "g1",
+      bots: liveBots,
+      groups: [{ id: "g1", name: "G1", botIds: [], mode: "mention", maxTurns: 4 }],
+      isOnline: () => true,
+    }),
+    null,
+  );
+});
+
+test("BUG-07 & Agy ReadFile source guards remain wired in BotModal.vue, workbench.ts, and direct.rs", () => {
+  const botModalSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/BotModal.vue"),
+    "utf8",
+  );
+  assert.match(
+    botModalSrc,
+    /function applyLocalProbeSelection[\s\S]*?mode\.value = svc\.provider;\s*providerChoice\.value = svc\.provider;/,
+    "applyLocalProbeSelection must synchronize providerChoice.value with svc.provider",
+  );
+  assert.match(
+    botModalSrc,
+    /function applyCompatibleVendorPreset[\s\S]*?providerChoice\.value = preset\.id as UiProviderChoice;/,
+    "applyCompatibleVendorPreset must synchronize providerChoice.value with preset.id",
+  );
+
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  assert.ok(!workbenchSrc.includes("group.value.botIds = group.value.botIds.filter"));
+  assert.ok(workbenchSrc.includes("migrateActiveTargetOnGroupDelete("));
+  assert.ok(workbenchSrc.includes("pruneGroupBotIds("));
+  assert.ok(workbenchSrc.includes("resolveLiveDispatchableBot("));
+
+  const directRustSrc = fs.readFileSync(
+    path.join(__dirname, "../src-tauri/src/direct.rs"),
+    "utf8",
+  );
+  assert.ok(directRustSrc.includes("strip_windows_verbatim_prefix"));
+  assert.ok(directRustSrc.includes('cmd.arg("--add-dir").arg(dir)'));
+  assert.ok(directRustSrc.includes("print_timeout"));
+  assert.ok(directRustSrc.includes("is_file_read_tool_blocked"));
 });

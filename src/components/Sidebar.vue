@@ -87,6 +87,11 @@ function groupForRequirement(req: RequirementItem): DefaultGroupConfig {
   return store.groups.find((g) => g.id === req.groupId) ?? store.group;
 }
 
+function validGroupBotCount(grp: DefaultGroupConfig): number {
+  const existing = new Set(store.bots.map((b) => b.id));
+  return grp.botIds.filter((id) => existing.has(id)).length;
+}
+
 async function handleContextDeleteGroup(grp: DefaultGroupConfig): Promise<void> {
   if (confirmingDeleteGroupId.value !== grp.id) {
     confirmingDeleteGroupId.value = grp.id;
@@ -1125,7 +1130,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             "
           >
             <span>{{ t("sidebar.menu.groupManageBots") }}</span>
-            <span class="mf-context-menu-state">{{ groupForRequirement(contextMenu.req).botIds.length }}</span>
+            <span class="mf-context-menu-state">{{ validGroupBotCount(groupForRequirement(contextMenu.req)) }}</span>
           </button>
         </template>
 
@@ -1242,7 +1247,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
             "
           >
             <span>{{ t("sidebar.menu.groupEditSettings") }}</span>
-            <span class="mf-context-menu-state">{{ contextMenu.group.botIds.length }}</span>
+            <span class="mf-context-menu-state">{{ validGroupBotCount(contextMenu.group) }}</span>
           </button>
           <button
             v-if="store.groups.length > 1"
