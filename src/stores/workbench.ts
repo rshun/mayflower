@@ -5660,7 +5660,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         id: createId("msg"),
         chatId: params.chatId,
         botId: judgeBot.id,
-        botHandle: judgeBot.api.handle,
+        botHandle: judgeApi.handle,
         seqId: 0,
         senderType: "bot",
         senderName: `${judgeBot.name} ⚖️`,
