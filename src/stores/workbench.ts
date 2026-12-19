@@ -18,6 +18,7 @@ import {
   resolveEffectiveBotModel,
   resolveEffectiveReasoningEffort,
   resolveOrderedTargetBots,
+  stripAttachmentTextBlocks,
   type ResolvedBotModel,
 } from "@/services/apiChat";
 import {
@@ -56,6 +57,8 @@ import {
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
   evaluateTargetContextSync,
+  findRegenerateTriggerUserMessage,
+  isBotBusyInChat,
   isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
@@ -64,6 +67,8 @@ import {
   resolveChatGroupId,
   resolveLiveDispatchableBot,
   selectContextSyncBots,
+  validateChatDispatchTarget,
+  validateOpenCodeBuildContext,
 } from "@/services/workspace";
 import {
   isLocalInstanceAlreadyAdded,
@@ -1316,6 +1321,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (highlightedMessageId.value && idSet.has(highlightedMessageId.value)) {
       highlightedMessageId.value = null;
     }
+    cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
 
     const persistedRemoved = await deletePersistedMessagesByIds(chatId, cleanIds);
     const deletedAt = new Date().toISOString();
@@ -1359,6 +1365,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       replyDraft.value = null;
     }
     highlightedMessageId.value = null;
+    cancelQueuedBotsIfTriggerDeleted(cid, null);
     await deletePersistedMessagesForChat(cid);
     exitMessageSelectMode();
     showToast("🧹 已清空当前会话的全部本地消息");
@@ -1791,6 +1798,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function maybeReleaseProjectLock(chatId: string): Promise<void> {
     const req = requirements.value.find((r) => r.chatId === chatId);
     if (!req) return;
+    const lockKey = `${req.projectId}:${req.id}`;
+    if ((openCodeLockRefs.get(lockKey) ?? 0) > 0) return;
     const stillRunning = Object.values(progressByKey).some((p) => p.chatId === chatId);
     if (!stillRunning) {
       await releaseProjectWriteLock(req.projectId, req.id);
@@ -1811,7 +1820,30 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   const apiPending = new Map<string, string>();
-  const sequentialQueues = new Map<string, { cancelled: boolean; botIds: Set<string> }>();
+  const sequentialQueues = new Map<
+    string,
+    { cancelled: boolean; botIds: Set<string>; triggerMessageId?: string }
+  >();
+
+  function cancelQueuedBotsIfTriggerDeleted(
+    chatId: string,
+    deletedIds: ReadonlySet<string> | null,
+  ): void {
+    const queue = sequentialQueues.get(chatId);
+    if (!queue) return;
+    if (deletedIds !== null && (!queue.triggerMessageId || !deletedIds.has(queue.triggerMessageId))) {
+      return;
+    }
+    queue.cancelled = true;
+    for (const queuedBotId of queue.botIds) {
+      const qKey = `${queuedBotId}:${chatId}`;
+      if (!apiPending.has(qKey)) {
+        delete progressByKey[qKey];
+      }
+    }
+    queue.botIds.clear();
+    sequentialQueues.delete(chatId);
+  }
 
   async function readFileAsDataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
     return new Promise((resolve, reject) => {
@@ -1983,6 +2015,97 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
+  async function releaseManagedWriteLock(
+    lockTarget: { projectId: string; requirementId: string; chatId?: string } | null,
+  ): Promise<void> {
+    if (!lockTarget) return;
+    const lockKey = `${lockTarget.projectId}:${lockTarget.requirementId}`;
+    const next = (openCodeLockRefs.get(lockKey) ?? 1) - 1;
+    if (next > 0) {
+      openCodeLockRefs.set(lockKey, next);
+      return;
+    }
+    openCodeLockRefs.delete(lockKey);
+    const reqChatId =
+      lockTarget.chatId ??
+      requirements.value.find((r) => r.id === lockTarget.requirementId)?.chatId;
+    if (reqChatId && Object.values(progressByKey).some((p) => p.chatId === reqChatId)) {
+      return;
+    }
+    if (projectLocks[lockTarget.projectId]?.requirement_id === lockTarget.requirementId) {
+      delete projectLocks[lockTarget.projectId];
+    }
+    try {
+      await releaseProjectWriteLock(lockTarget.projectId, lockTarget.requirementId);
+    } catch {
+      // Ignore release errors when app closes or lock already moved
+    }
+  }
+
+  async function acquireManagedWriteLock(
+    proj: ProjectItem,
+    req: RequirementItem,
+    force = false,
+    showComposerTakeoverBar = false,
+  ): Promise<
+    | {
+        ok: true;
+        release: () => Promise<void>;
+        handoverToEventStream: () => void;
+      }
+    | { ok: false }
+  > {
+    const res = await acquireProjectWriteLock(proj.id, req.id, req.title, force);
+    if (!res.acquired) {
+      if (res.holder) {
+        projectLocks[proj.id] = res.holder;
+        if (showComposerTakeoverBar) {
+          lockConflictNotice.value = { projectId: proj.id, holder: res.holder };
+          showToast(
+            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待或手动强制接管。`,
+            4500,
+          );
+        } else {
+          showToast(
+            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待当前写入完成后再试。`,
+            4500,
+          );
+        }
+      } else {
+        showToast(`项目「${proj.name}」当前无法取得写锁，请稍后重试。`, 4500);
+      }
+      return { ok: false };
+    }
+    if (res.holder) {
+      projectLocks[proj.id] = res.holder;
+    }
+    if (lockConflictNotice.value?.projectId === proj.id) {
+      lockConflictNotice.value = null;
+    }
+    const lockKey = `${proj.id}:${req.id}`;
+    openCodeLockRefs.set(lockKey, (openCodeLockRefs.get(lockKey) ?? 0) + 1);
+    const targetInfo = { projectId: proj.id, requirementId: req.id, chatId: req.chatId };
+    let settled = false;
+    return {
+      ok: true,
+      release: async () => {
+        if (settled) return;
+        settled = true;
+        await releaseManagedWriteLock(targetInfo);
+      },
+      handoverToEventStream: () => {
+        if (settled) return;
+        settled = true;
+        const next = (openCodeLockRefs.get(lockKey) ?? 1) - 1;
+        if (next > 0) {
+          openCodeLockRefs.set(lockKey, next);
+        } else {
+          openCodeLockRefs.delete(lockKey);
+        }
+      },
+    };
+  }
+
   async function runApiTurn(
     bot: BotConfig,
     chatId: string,
@@ -1994,7 +2117,54 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     },
   ): Promise<void> {
     if (!bot.api) return;
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: bot.id,
+      chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) return;
+
     const key = `${bot.id}:${chatId}`;
+    if (apiPending.has(key)) return;
+
+    const buildCheck = validateOpenCodeBuildContext({
+      bot,
+      chatId,
+      requirements: requirements.value,
+      projects: projects.value,
+    });
+    if (!buildCheck.ok) {
+      showToast(
+        "OpenCode 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回 plan 模式",
+        4500,
+      );
+      return;
+    }
+    let releaseTurnWriteLock: (() => Promise<void>) | null = null;
+    if (buildCheck.needsLock) {
+      const lockGuard = await acquireManagedWriteLock(
+        buildCheck.project,
+        buildCheck.requirement,
+        false,
+      );
+      if (!lockGuard.ok) {
+        return;
+      }
+      releaseTurnWriteLock = lockGuard.release;
+      if (
+        apiPending.has(key) ||
+        !isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
+      ) {
+        await releaseTurnWriteLock();
+        return;
+      }
+    }
+
     const requestId = createId("api");
     apiPending.set(key, requestId);
     progressByKey[key] = {
@@ -2052,6 +2222,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         budgetPreset: contextBudgetPreset.value,
         cutoffMessageId: opts?.cutoffMessageId,
       });
+      if (plan.cutoffMissing || !plan.turns.some((turn) => turn.role === "user")) {
+        return;
+      }
       const turns = plan.turns;
       let pendingDelta = "";
       let pendingReasoning = "";
@@ -2168,6 +2341,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         delete progressByKey[key];
         cancelPhaseByChat[chatId] = "idle";
       }
+      if (releaseTurnWriteLock) {
+        await releaseTurnWriteLock();
+      }
     }
   }
 
@@ -2236,7 +2412,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast(rt.lastError || `请先启用并配置 ${b.name}`);
         return false;
       }
-      if (apiPending.has(`${b.id}:${target.chatId}`) || activeQueue?.botIds.has(b.id)) {
+      if (
+        isBotBusyInChat({
+          botId: b.id,
+          chatId: target.chatId,
+          apiPendingKeys: apiPending,
+          queuedBotIds: activeQueue?.botIds,
+        })
+      ) {
         showToast(`${b.name} 仍在回复或排队中，请稍候或先停止请求`);
         return false;
       }
@@ -2249,8 +2432,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const openCodeBuildBots = apiBots.filter(
       (b) => b.api?.provider === "opencode" && b.api.directMode === "build",
     );
-    if (openCodeBuildBots.length > 0) {
-      if (target.kind !== "requirement" || !activeProject.value?.workDir?.trim()) {
+    for (const b of openCodeBuildBots) {
+      const buildCheck = validateOpenCodeBuildContext({
+        bot: b,
+        chatId: target.chatId,
+        requirements: requirements.value,
+        projects: projects.value,
+      });
+      if (!buildCheck.ok) {
         showToast(
           "OpenCode 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回 plan 模式",
           4500,
@@ -2478,7 +2667,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     // Project-level write lock check for concurrent requirements in the same project
-    let openCodeLockTarget: { projectId: string; requirementId: string } | null = null;
+    let sendLockGuard: {
+      release: () => Promise<void>;
+      handoverToEventStream: () => void;
+    } | null = null;
+    let localNeedsLock = false;
     if (target.kind === "requirement") {
       const proj = activeProject.value;
       const req = activeRequirement.value;
@@ -2501,74 +2694,27 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           return false;
         }
       }
-      const localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
+      localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
       const openCodeNeedsLock = openCodeBuildBots.length > 0;
       if (localNeedsLock || openCodeNeedsLock) {
-        const res = await acquireProjectWriteLock(proj.id, req.id, req.title, forceLockOverride);
-        if (!res.acquired && res.holder) {
-          projectLocks[proj.id] = res.holder;
-          lockConflictNotice.value = { projectId: proj.id, holder: res.holder };
-          showToast(`项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待或手动强制接管。`, 4500);
+        const acquiredGuard = await acquireManagedWriteLock(proj, req, forceLockOverride, true);
+        if (!acquiredGuard.ok) {
           return false;
         }
-        if (res.holder) {
-          projectLocks[proj.id] = res.holder;
-        }
-        lockConflictNotice.value = null;
-        if (openCodeNeedsLock && !localNeedsLock) {
-          const lockKey = `${proj.id}:${req.id}`;
-          openCodeLockRefs.set(lockKey, (openCodeLockRefs.get(lockKey) ?? 0) + 1);
-          openCodeLockTarget = { projectId: proj.id, requirementId: req.id };
-        }
+        sendLockGuard = {
+          release: acquiredGuard.release,
+          handoverToEventStream: acquiredGuard.handoverToEventStream,
+        };
       }
     }
-
-    const releaseOpenCodeBuildLock = async (lockTarget: { projectId: string; requirementId: string } | null) => {
-      if (!lockTarget) return;
-      const lockKey = `${lockTarget.projectId}:${lockTarget.requirementId}`;
-      const next = (openCodeLockRefs.get(lockKey) ?? 1) - 1;
-      if (next > 0) {
-        openCodeLockRefs.set(lockKey, next);
-        return;
-      }
-      openCodeLockRefs.delete(lockKey);
-      if (projectLocks[lockTarget.projectId]?.requirement_id === lockTarget.requirementId) {
-        delete projectLocks[lockTarget.projectId];
-      }
-      try {
-        await releaseProjectWriteLock(lockTarget.projectId, lockTarget.requirementId);
-      } catch {
-        // Ignore release errors when app closes or lock already moved
-      }
-    };
 
     const messageId = createId("umsg");
     if (activeChatId.value === target.chatId) replyDraft.value = null;
 
-    // Upload staged files per local agent-bot & retain preview metadata
+    // Upload staged files per local agent-bot & persist user message; roll back acquired write lock on failure
     const attachmentsByBot = new Map<string, string[]>();
     let displayAttachments: AttachmentMeta[] | undefined =
       apiImageCards.length > 0 ? [...apiImageCards] : undefined;
-
-    if (stagedFiles.length > 0 && localBots.length > 0) {
-      for (const bot of localBots) {
-        const conn = connections.get(bot.id);
-        if (!conn) continue;
-        const ids: string[] = [];
-        const metas: AttachmentMeta[] = [];
-        for (const f of stagedFiles) {
-          const meta = await conn.uploadAttachment(f);
-          ids.push(meta.attachment_id);
-          metas.push(meta);
-        }
-        attachmentsByBot.set(bot.id, ids);
-        if (!displayAttachments) {
-          displayAttachments = metas;
-        }
-      }
-    }
-
-    const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
     const effectiveMentions = explicitSet
       ? Array.from(
           new Set([
@@ -2577,19 +2723,50 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           ]),
         )
       : mentions;
+    let localMsg: ChatMessage;
 
-    const localMsg: ChatMessage = {
-      id: messageId,
-      apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
-      chatId: target.chatId,
-      senderType: "user",
-      senderName: "你",
-      text: combinedText,
-      replyTo: replyQuote,
-      attachments: displayAttachments,
-      createdAt: new Date().toISOString(),
-    };
-    await appendAndPersistMessage(localMsg);
+    try {
+      if (stagedFiles.length > 0 && localBots.length > 0) {
+        for (const bot of localBots) {
+          const conn = connections.get(bot.id);
+          if (!conn) continue;
+          const ids: string[] = [];
+          const metas: AttachmentMeta[] = [];
+          for (const f of stagedFiles) {
+            const meta = await conn.uploadAttachment(f);
+            ids.push(meta.attachment_id);
+            metas.push(meta);
+          }
+          attachmentsByBot.set(bot.id, ids);
+          if (!displayAttachments) {
+            displayAttachments = metas;
+          }
+        }
+      }
+
+      const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
+      localMsg = {
+        id: messageId,
+        apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
+        chatId: target.chatId,
+        senderType: "user",
+        senderName: "你",
+        text: combinedText,
+        replyTo: replyQuote,
+        attachments: displayAttachments,
+        createdAt: new Date().toISOString(),
+      };
+      await appendAndPersistMessage(localMsg);
+    } catch (err) {
+      if (sendLockGuard) {
+        await sendLockGuard.release();
+      }
+      showToast(
+        err instanceof Error ? err.message : "附件上传或消息保存失败，消息未发送。",
+        4500,
+      );
+      return false;
+    }
 
     const effectiveDispatchMode: MultiBotDispatchMode =
       !privateChat && onlineBots.length > 1
@@ -2600,6 +2777,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       const queueState = {
         cancelled: false,
         botIds: new Set(onlineBots.map((b) => b.id)),
+        triggerMessageId: localMsg.id,
       };
       sequentialQueues.set(target.chatId, queueState);
       const totalCount = onlineBots.length;
@@ -2621,6 +2799,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         };
       }
 
+      let anyLocalBotDispatched = false;
       const dispatchBot = async (bot: BotConfig) => {
         if (bot.api) {
           await runApiTurn(bot, target.chatId, {
@@ -2644,6 +2823,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           mentions: effectiveMentions,
           attachment_ids: attachmentsByBot.get(bot.id),
         });
+        anyLocalBotDispatched = true;
       };
 
       const fixedTargetGroupId = privateChat
@@ -2655,12 +2835,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         try {
           for (const bot of onlineBots) {
             if (queueState.cancelled) break;
+            const triggerStillPresent = (messagesByChat[target.chatId] || []).some(
+              (m) => m.id === localMsg.id && !m.deletedAt,
+            );
+            if (!triggerStillPresent) {
+              queueState.cancelled = true;
+              break;
+            }
             const bKey = `${bot.id}:${target.chatId}`;
             const wasStillQueued = queueState.botIds.delete(bot.id);
             if (!apiPending.has(bKey)) {
               delete progressByKey[bKey];
             }
-            if (!wasStillQueued) {
+            if (!wasStillQueued || apiPending.has(bKey)) {
               continue;
             }
             const liveBot = resolveLiveDispatchableBot({
@@ -2697,13 +2884,20 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           if (sequentialQueues.get(target.chatId) === queueState) {
             sequentialQueues.delete(target.chatId);
           }
-          await releaseOpenCodeBuildLock(openCodeLockTarget);
+          if (sendLockGuard) {
+            if (localNeedsLock && anyLocalBotDispatched) {
+              sendLockGuard.handoverToEventStream();
+            } else {
+              await sendLockGuard.release();
+            }
+          }
         }
       })();
       return true;
     }
 
-    const trackedBuildPromises: Array<Promise<void>> = [];
+    const trackedApiPromises: Array<Promise<void>> = [];
+    let anyLocalBotDispatched = false;
     const results = await Promise.allSettled(
       onlineBots.map(async (bot) => {
         if (bot.api) {
@@ -2713,13 +2907,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             overridePeerPolicy: opts?.overridePeerPolicy,
             cutoffMessageId: localMsg.id,
           });
-          if (
-            openCodeLockTarget &&
-            bot.api.provider === "opencode" &&
-            bot.api.directMode === "build"
-          ) {
-            trackedBuildPromises.push(runPromise);
-          }
+          trackedApiPromises.push(runPromise);
           return;
         }
         const conn = connections.get(bot.id);
@@ -2735,14 +2923,26 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           mentions: effectiveMentions,
           attachment_ids: attachmentsByBot.get(bot.id),
         });
+        anyLocalBotDispatched = true;
       }),
     );
 
-    if (openCodeLockTarget) {
-      const targetLock = openCodeLockTarget;
-      void Promise.allSettled(trackedBuildPromises).finally(() => {
-        void releaseOpenCodeBuildLock(targetLock);
-      });
+    if (sendLockGuard) {
+      const guard = sendLockGuard;
+      const shouldHandoverToLocalEvents = localNeedsLock && anyLocalBotDispatched;
+      if (trackedApiPromises.length > 0) {
+        void Promise.allSettled(trackedApiPromises).finally(() => {
+          if (shouldHandoverToLocalEvents) {
+            guard.handoverToEventStream();
+          } else {
+            void guard.release();
+          }
+        });
+      } else if (shouldHandoverToLocalEvents) {
+        guard.handoverToEventStream();
+      } else {
+        await guard.release();
+      }
     }
 
     const failed = results.filter((r) => r.status === "rejected");
@@ -2758,16 +2958,71 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const guardKey = `${msg.id}:${btn.command}`;
     if (pendingButtonKeys[guardKey]) return;
 
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: msg.botId,
+      chatId: msg.chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => Boolean(connections.get(id)) && ensureRuntime(id).status === "online",
+      requireLocalBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "not_member") {
+        showToast("该 Bot 已不在当前群组中，无法执行历史按钮操作。");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("关联的项目或话题已失效，无法执行该按钮操作。");
+      } else if (dispatchCheck.reason === "offline") {
+        showToast("该按钮对应的 Bot 当前离线，无法执行。");
+      } else {
+        showToast("该按钮对应的 Bot 当前不可用，无法执行。");
+      }
+      return;
+    }
+
     const conn = connections.get(msg.botId);
-    if (!conn || ensureRuntime(msg.botId).status !== "online") {
+    if (!conn) {
       showToast("该按钮对应的 Bot 当前离线，无法执行。");
       return;
     }
 
     pendingButtonKeys[guardKey] = true;
-    const idemKey = createIdempotencyKey("btn");
-    const isGroup = msg.chatId.startsWith("grp:");
     try {
+      if (dispatchCheck.requirement && dispatchCheck.project) {
+        const proj = dispatchCheck.project;
+        const req = dispatchCheck.requirement;
+        if (proj.writeDirs.length > 0) {
+          const activeLocks = await getProjectWriteLocks();
+          for (const l of activeLocks) {
+            projectLocks[l.project_id] = l;
+          }
+          const holder = projectLocks[proj.id];
+          if (holder && holder.requirement_id !== req.id) {
+            showToast(
+              `项目「${proj.name}」正被「${holder.requirement_title}」占用写锁，请等待完成后再执行该按钮操作。`,
+              4500,
+            );
+            return;
+          }
+        }
+        const syncRes = await syncRequirementContextDetailed(req.id, [msg.botId]);
+        if (!syncRes.ok) {
+          const failedHint =
+            syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+          showToast(
+            `项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。按钮操作未执行。`,
+            4500,
+          );
+          return;
+        }
+      }
+
+      const idemKey = createIdempotencyKey("btn");
+      const isGroup = !dispatchCheck.isPrivate;
       await conn.sendMessage({
         chat_id: msg.chatId,
         message_id: createId("cb"),
@@ -4008,51 +4263,94 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const cid = activeChatId.value;
     if (!cid) return;
     const list = messagesByChat[cid] || [];
-    const idx = list.findIndex((m) => m.id === msgId);
+    const idx = list.findIndex((m) => m.id === msgId && !m.deletedAt);
     if (idx < 0) return;
     const targetMsg = list[idx];
+    if (targetMsg.senderType !== "bot") return;
     const botId = overrideBotId || targetMsg.botId;
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot?.api) {
-      showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
+    if (!botId) return;
+
+    const dispatchCheck = validateChatDispatchTarget({
+      botId,
+      chatId: cid,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "wrong_bot_kind") {
+        showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
+      } else if (dispatchCheck.reason === "not_member") {
+        showToast("该 Bot 已不在当前群组中，无法重答");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("当前话题或关联项目已失效，无法重答");
+      } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
+        const rt = ensureRuntime(dispatchCheck.bot.id);
+        showToast(rt.lastError || `请先启用并配置 ${dispatchCheck.bot.name}`);
+      } else {
+        showToast("目标 Bot 不可用或已停用，无法重答");
+      }
       return;
     }
-    const rt = ensureRuntime(bot.id);
-    if (rt.status !== "online") {
-      showToast(rt.lastError || `请先启用并配置 ${bot.name}`);
+
+    const bot = dispatchCheck.bot;
+    if (!bot.api) return;
+
+    const activeQueue = sequentialQueues.get(cid);
+    if (
+      isBotBusyInChat({
+        botId: bot.id,
+        chatId: cid,
+        apiPendingKeys: apiPending,
+        queuedBotIds: activeQueue?.botIds,
+      })
+    ) {
+      showToast(`${bot.name} 仍在回复或排队中，请稍候或先停止请求`);
       return;
     }
-    if (apiPending.has(`${bot.id}:${cid}`)) {
-      showToast(`${bot.name} 仍在回复，请稍候`);
+
+    const triggerUserMsg = findRegenerateTriggerUserMessage(list, msgId);
+    if (!triggerUserMsg) {
+      showToast("未找到对应的原始提问消息，无法重答");
       return;
     }
+
+    const buildCheck = validateOpenCodeBuildContext({
+      bot,
+      chatId: cid,
+      requirements: requirements.value,
+      projects: projects.value,
+    });
+    if (!buildCheck.ok) {
+      showToast(
+        "OpenCode 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回 plan 模式",
+        4500,
+      );
+      return;
+    }
+
     if (!externalSendAckBotIds.value.includes(bot.id)) {
-      let userText = "";
-      for (let i = idx - 1; i >= 0; i -= 1) {
-        if (list[i].kind === "context_divider") break;
-        if (list[i].senderType === "user") {
-          userText = list[i].text;
-          break;
-        }
+      const cleanUserText = stripAttachmentTextBlocks(triggerUserMsg.text) || triggerUserMsg.text;
+      if (cleanUserText) {
+        prefillComposer(
+          dispatchCheck.isPrivate ? cleanUserText : `@${bot.api.handle} ${cleanUserText}`,
+        );
+        showToast("该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送", 4000);
       }
-      if (userText) {
-        prefillComposer(isPrivate.value ? userText : `@${bot.api.handle} ${userText}`);
-        showToast(`该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送`, 4000);
-        return;
-      }
+      return;
     }
-    for (let i = idx - 1; i >= 0; i -= 1) {
-      const m = list[i];
-      if (m.kind === "context_divider") break;
-      if (m.senderType === "user") {
-        if (!m.apiRecipients?.includes(bot.id)) {
-          m.apiRecipients = [...(m.apiRecipients || []), bot.id];
-          await persistMessage(m);
-        }
-        break;
-      }
+
+    if (!triggerUserMsg.apiRecipients?.includes(bot.id)) {
+      triggerUserMsg.apiRecipients = [...(triggerUserMsg.apiRecipients || []), bot.id];
+      await persistMessage(triggerUserMsg);
     }
-    void runApiTurn(bot, cid);
+    void runApiTurn(bot, cid, { cutoffMessageId: triggerUserMsg.id });
   }
 
   function resolveBotModelForChat(
@@ -5332,6 +5630,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete peerReplyPolicyByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
+    openCodeLockRefs.delete(`${req.projectId}:${req.id}`);
     if (projectLocks[req.projectId]?.requirement_id === req.id) {
       await releaseProjectWriteLock(req.projectId, req.id);
       delete projectLocks[req.projectId];
@@ -5366,6 +5665,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     projects.value = projects.value.filter((p) => p.id !== projectId);
     requirements.value = requirements.value.filter((r) => r.projectId !== projectId);
 
+    for (const req of projReqs) {
+      openCodeLockRefs.delete(`${projectId}:${req.id}`);
+    }
     if (projectLocks[projectId]) {
       await releaseProjectWriteLock(projectId, "*");
       delete projectLocks[projectId];

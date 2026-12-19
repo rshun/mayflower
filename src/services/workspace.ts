@@ -326,3 +326,156 @@ export function resolveLiveDispatchableBot(params: {
   }
   return liveBot;
 }
+
+export function findRegenerateTriggerUserMessage(
+  messages: ReadonlyArray<ChatMessage>,
+  botMessageId: string,
+): ChatMessage | null {
+  if (!botMessageId) return null;
+  const idx = messages.findIndex(
+    (m) => m.id === botMessageId && !m.deletedAt && m.senderType === "bot",
+  );
+  if (idx < 0) return null;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.deletedAt) continue;
+    if (m.kind === "context_divider") return null;
+    if (m.senderType === "user") {
+      return m;
+    }
+  }
+  return null;
+}
+
+export function isBotBusyInChat(params: {
+  botId: string;
+  chatId: string;
+  apiPendingKeys: { has(key: string): boolean };
+  queuedBotIds?: { has(botId: string): boolean } | null;
+}): boolean {
+  if (!params.botId || !params.chatId) return false;
+  if (params.apiPendingKeys.has(`${params.botId}:${params.chatId}`)) return true;
+  if (params.queuedBotIds?.has(params.botId)) return true;
+  return false;
+}
+
+export type OpenCodeBuildValidationResult =
+  | { needsLock: false; ok: true }
+  | { needsLock: true; ok: false; reason: "missing_workdir" }
+  | { needsLock: true; ok: true; project: ProjectItem; requirement: RequirementItem };
+
+export function validateOpenCodeBuildContext(params: {
+  bot: Pick<BotConfig, "id" | "api">;
+  chatId: string;
+  requirements: ReadonlyArray<RequirementItem>;
+  projects: ReadonlyArray<ProjectItem>;
+}): OpenCodeBuildValidationResult {
+  if (params.bot.api?.provider !== "opencode" || params.bot.api.directMode !== "build") {
+    return { needsLock: false, ok: true };
+  }
+  const req = params.requirements.find((r) => r.chatId === params.chatId);
+  const proj = req ? params.projects.find((p) => p.id === req.projectId) : undefined;
+  if (!req || !proj || proj.groupId !== req.groupId || !proj.workDir?.trim()) {
+    return { needsLock: true, ok: false, reason: "missing_workdir" };
+  }
+  return { needsLock: true, ok: true, project: proj, requirement: req };
+}
+
+export type ChatDispatchValidationFailureReason =
+  | "chat_dead"
+  | "bot_unavailable"
+  | "wrong_bot_kind"
+  | "not_member"
+  | "invalid_topic_context"
+  | "offline";
+
+export type ChatDispatchValidationResult =
+  | {
+      ok: true;
+      bot: BotConfig;
+      isPrivate: boolean;
+      groupId: string | null;
+      requirement?: RequirementItem;
+      project?: ProjectItem;
+    }
+  | {
+      ok: false;
+      reason: ChatDispatchValidationFailureReason;
+      bot?: BotConfig;
+    };
+
+export function validateChatDispatchTarget(params: {
+  botId: string;
+  chatId: string;
+  bots: ReadonlyArray<BotConfig>;
+  groups: ReadonlyArray<DefaultGroupConfig>;
+  requirements: ReadonlyArray<RequirementItem>;
+  projects: ReadonlyArray<ProjectItem>;
+  isOnline: (botId: string) => boolean;
+  requireApiBot?: boolean;
+  requireLocalBot?: boolean;
+}): ChatDispatchValidationResult {
+  const { chatId, botId, bots, groups, requirements, projects } = params;
+  if (!isChatTargetStillAlive({ chatId, requirements, bots })) {
+    return { ok: false, reason: "chat_dead" };
+  }
+  const bot = bots.find((b) => b.id === botId);
+  if (!bot || bot.enabled === false) {
+    return { ok: false, reason: "bot_unavailable" };
+  }
+  if (params.requireApiBot && !bot.api) {
+    return { ok: false, reason: "wrong_bot_kind", bot };
+  }
+  if (params.requireLocalBot && Boolean(bot.api)) {
+    return { ok: false, reason: "wrong_bot_kind", bot };
+  }
+
+  const isPrivate = chatId.startsWith("dm:");
+  const isTopicChat = chatId.startsWith("grp:") || chatId.includes(":req:");
+  let groupId: string | null = null;
+  let req: RequirementItem | undefined;
+  let proj: ProjectItem | undefined;
+
+  if (isTopicChat) {
+    req = requirements.find((r) => r.chatId === chatId);
+    proj = req ? projects.find((p) => p.id === req.projectId) : undefined;
+    if (!req || !proj || req.projectId !== proj.id || proj.groupId !== req.groupId) {
+      return { ok: false, reason: "invalid_topic_context", bot };
+    }
+    if (isPrivate) {
+      const dmRest = chatId.slice("dm:".length);
+      const ownerBotId = dmRest.split(":proj:")[0] || dmRest;
+      if (ownerBotId !== bot.id || req.groupId !== `dm:${bot.id}`) {
+        return { ok: false, reason: "not_member", bot };
+      }
+    } else {
+      if (req.groupId.startsWith("dm:")) {
+        return { ok: false, reason: "invalid_topic_context", bot };
+      }
+      groupId = req.groupId;
+      const grp = groups.find((g) => g.id === groupId);
+      if (!grp || !grp.botIds.includes(bot.id)) {
+        return { ok: false, reason: "not_member", bot };
+      }
+    }
+  } else if (isPrivate) {
+    if (chatId !== `dm:${bot.id}`) {
+      return { ok: false, reason: "not_member", bot };
+    }
+  } else {
+    return { ok: false, reason: "chat_dead", bot };
+  }
+
+  if (!params.isOnline(bot.id)) {
+    return { ok: false, reason: "offline", bot };
+  }
+
+  return {
+    ok: true,
+    bot,
+    isPrivate,
+    groupId,
+    requirement: req,
+    project: proj,
+  };
+}

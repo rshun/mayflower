@@ -68,6 +68,7 @@ export interface ContextPlanResult {
   turns: ApiTurnPayload[];
   breakdown: ContextBreakdown;
   anchorMessageId?: string;
+  cutoffMissing?: boolean;
 }
 
 export function estimateTextTokens(text: string): number {
@@ -253,10 +254,17 @@ export function buildContextPlan(
 ): ContextPlanResult {
   const scopedBase = history.filter((msg) => msg.chatId === chatId && !msg.deletedAt);
   let scoped = [...scopedBase];
-  if (opts?.cutoffMessageId) {
-    const cutoffIdx = scopedBase.findIndex((m) => m.id === opts.cutoffMessageId);
+  let cutoffMissing = false;
+  if (opts?.cutoffMessageId !== undefined) {
+    const cleanCutoffId = opts.cutoffMessageId.trim();
+    const cutoffIdx = cleanCutoffId
+      ? scopedBase.findIndex((m) => m.id === cleanCutoffId)
+      : -1;
     if (cutoffIdx >= 0) {
       scoped = scopedBase.slice(0, cutoffIdx + 1);
+    } else {
+      cutoffMissing = true;
+      scoped = [];
     }
   }
 
@@ -374,6 +382,7 @@ export function buildContextPlan(
     return {
       turns,
       anchorMessageId: anchorMessage?.id,
+      cutoffMissing,
       breakdown: {
         systemTokens,
         projectBgTokens,
@@ -643,6 +652,7 @@ export function buildContextPlan(
   return {
     turns: mergedTurns,
     anchorMessageId: anchorMessage?.id,
+    cutoffMissing,
     breakdown: {
       systemTokens,
       projectBgTokens,

@@ -433,12 +433,23 @@ function isButtonPending(msg: ChatMessage, command: string): boolean {
   return Boolean(store.pendingButtonKeys[`${msg.id}:${command}`]);
 }
 
-function isApiBotMessage(msg: ChatMessage): boolean {
-  return msg.senderType === "bot" && Boolean(msg.botId && store.bots.some((b) => b.id === msg.botId && b.api));
+function canRegenerateSameBot(msg: ChatMessage): boolean {
+  return (
+    msg.senderType === "bot" &&
+    Boolean(
+      msg.botId && store.chatBots.some((b) => b.id === msg.botId && b.api && b.enabled !== false),
+    )
+  );
+}
+
+function canSwitchBotRegenerate(msg: ChatMessage): boolean {
+  if (msg.senderType !== "bot") return false;
+  if (canRegenerateSameBot(msg)) return true;
+  return Boolean(msg.botId && store.bots.some((b) => b.id === msg.botId && b.api));
 }
 
 function otherApiBotsForMsg(msg: ChatMessage): BotConfig[] {
-  return store.chatBots.filter((b) => b.api && b.id !== msg.botId);
+  return store.chatBots.filter((b) => b.api && b.enabled !== false && b.id !== msg.botId);
 }
 
 function handleSwitchBotRegenerate(msgId: string, ev: Event): void {
@@ -1126,7 +1137,7 @@ onBeforeUnmount(() => {
                 {{ t("msg.resendBtn") }}
               </button>
               <button
-                v-if="isApiBotMessage(msg)"
+                v-if="canRegenerateSameBot(msg)"
                 type="button"
                 class="mf-msg-action-btn"
                 :title="t('msg.regenTitle')"
@@ -1135,7 +1146,7 @@ onBeforeUnmount(() => {
                 {{ t("msg.regenBtn") }}
               </button>
               <select
-                v-if="isApiBotMessage(msg) && otherApiBotsForMsg(msg).length > 0"
+                v-if="canSwitchBotRegenerate(msg) && otherApiBotsForMsg(msg).length > 0"
                 class="mf-msg-action-select"
                 :title="t('msg.switchBotTitle')"
                 @click.stop

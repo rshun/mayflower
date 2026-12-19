@@ -9,6 +9,8 @@ import {
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
   evaluateTargetContextSync,
+  findRegenerateTriggerUserMessage,
+  isBotBusyInChat,
   isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
@@ -17,7 +19,14 @@ import {
   resolveChatGroupId,
   resolveLiveDispatchableBot,
   selectContextSyncBots,
+  validateChatDispatchTarget,
+  validateOpenCodeBuildContext,
 } from "../src/services/workspace.ts";
+import {
+  acquireProjectWriteLock,
+  getProjectWriteLocks,
+  releaseProjectWriteLock,
+} from "../src/utils/nativeBridge.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -461,4 +470,348 @@ test("v0.9.6 residual edge cases: deleted topic liveness, group delete different
     "editingBot quick pill click must synchronize providerChoice without overwriting custom bot identity",
   );
   assert.ok(botModalSrc.includes("syncCompatibleProviderChoiceByUrl("));
+});
+
+test("BUG-08 & BUG-10: validateChatDispatchTarget and findRegenerateTriggerUserMessage block removed group bots and missing triggers", () => {
+  const bots = [
+    {
+      id: "api_in",
+      name: "ApiInGroup",
+      avatar: "🤖",
+      color: "#111",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      api: { provider: "deepseek", model: "deepseek-chat", keyEnv: "DEEPSEEK_API_KEY", handle: "api_in" },
+    },
+    {
+      id: "api_removed",
+      name: "ApiRemovedFromGroup",
+      avatar: "🤖",
+      color: "#222",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      api: { provider: "deepseek", model: "deepseek-chat", keyEnv: "DEEPSEEK_API_KEY", handle: "api_out" },
+    },
+    {
+      id: "local_in",
+      name: "LocalInGroup",
+      avatar: "🛠️",
+      color: "#333",
+      host: "127.0.0.1",
+      port: 18791,
+      token: "",
+      enabled: true,
+    },
+    {
+      id: "local_removed",
+      name: "LocalRemovedFromGroup",
+      avatar: "🛠️",
+      color: "#444",
+      host: "127.0.0.1",
+      port: 18792,
+      token: "",
+      enabled: true,
+    },
+  ];
+  const groups = [{ id: "g1", name: "核心群", botIds: ["api_in", "local_in"], mode: "mention", maxTurns: 4 }];
+  const projects = [
+    {
+      id: "p1",
+      groupId: "g1",
+      name: "Mayflower",
+      icon: "🌸",
+      workDir: "/repo/mayflower",
+      background: "",
+      writeDirs: ["/repo/mayflower"],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "p_priv",
+      groupId: "dm:api_in",
+      name: "PrivateProj",
+      icon: "🔒",
+      workDir: "/repo/priv",
+      background: "",
+      writeDirs: [],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+  const requirements = [
+    {
+      id: "r1",
+      groupId: "g1",
+      projectId: "p1",
+      title: "Topic 1",
+      chatId: "grp:g1:proj:p1:req:r1",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "r_priv",
+      groupId: "dm:api_in",
+      projectId: "p_priv",
+      title: "Private Topic",
+      chatId: "dm:api_in:proj:p_priv:req:r_priv",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+
+  // BUG-08: Removed group API bot cannot regenerate even though globally enabled & online
+  const removedRegen = validateChatDispatchTarget({
+    botId: "api_removed",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(removedRegen.ok, false);
+  if (!removedRegen.ok) assert.equal(removedRegen.reason, "not_member");
+
+  // Active group API bot succeeds
+  const validRegen = validateChatDispatchTarget({
+    botId: "api_in",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(validRegen.ok, true);
+
+  // Private topic rejects other bots
+  const wrongDmOwner = validateChatDispatchTarget({
+    botId: "api_removed",
+    chatId: "dm:api_in:proj:p_priv:req:r_priv",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(wrongDmOwner.ok, false);
+  if (!wrongDmOwner.ok) assert.equal(wrongDmOwner.reason, "not_member");
+
+  // BUG-10: Removed group local bot cannot execute historical inline button callback
+  const removedBtn = validateChatDispatchTarget({
+    botId: "local_removed",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireLocalBot: true,
+  });
+  assert.equal(removedBtn.ok, false);
+  if (!removedBtn.ok) assert.equal(removedBtn.reason, "not_member");
+
+  // BUG-10: Broken/deleted project or mismatched project-topic groupId blocks inline button callback
+  const brokenProjBtn = validateChatDispatchTarget({
+    botId: "local_in",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects: [],
+    isOnline: () => true,
+    requireLocalBot: true,
+  });
+  assert.equal(brokenProjBtn.ok, false);
+  if (!brokenProjBtn.ok) assert.equal(brokenProjBtn.reason, "invalid_topic_context");
+
+  // Trigger user message lookup stops at context_divider and ignores deleted user prompts
+  const msgs = [
+    { id: "u1", chatId: "c1", senderType: "user", senderName: "你", text: "第一问", createdAt: "t1" },
+    { id: "b1", chatId: "c1", botId: "api_in", senderType: "bot", senderName: "AI", text: "第一答", createdAt: "t2" },
+    { id: "div1", chatId: "c1", kind: "context_divider", senderType: "system", senderName: "系统", text: "分隔", createdAt: "t3" },
+    { id: "u2_del", chatId: "c1", senderType: "user", senderName: "你", text: "已删提问", deletedAt: "t4_del", createdAt: "t4" },
+    { id: "b2", chatId: "c1", botId: "api_in", senderType: "bot", senderName: "AI", text: "孤儿回复", createdAt: "t5" },
+  ];
+  assert.equal(findRegenerateTriggerUserMessage(msgs, "b1")?.id, "u1");
+  assert.equal(findRegenerateTriggerUserMessage(msgs, "b2"), null);
+});
+
+test("BUG-09, BUG-11, BUG-12: OpenCode build lock mutex, attachment upload failure lock rollback, and queued bot busy guard", async () => {
+  const openCodeBuildBot = {
+    id: "oc_build",
+    api: { provider: "opencode", model: "", handle: "opencode", directMode: "build" },
+  };
+  const openCodePlanBot = {
+    id: "oc_plan",
+    api: { provider: "opencode", model: "", handle: "opencode_plan", directMode: "plan" },
+  };
+  const projects = [
+    {
+      id: "proj_lock",
+      groupId: "g1",
+      name: "LockedRepo",
+      icon: "🦀",
+      workDir: "/workspace/locked-repo",
+      background: "",
+      writeDirs: ["/workspace/locked-repo"],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "proj_noworkdir",
+      groupId: "g1",
+      name: "NoDirRepo",
+      icon: "📁",
+      workDir: "   ",
+      background: "",
+      writeDirs: [],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+  const requirements = [
+    {
+      id: "req_a",
+      groupId: "g1",
+      projectId: "proj_lock",
+      title: "话题 A",
+      chatId: "grp:g1:proj:proj_lock:req:req_a",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "req_b",
+      groupId: "g1",
+      projectId: "proj_lock",
+      title: "话题 B",
+      chatId: "grp:g1:proj:proj_lock:req:req_b",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "req_nodir",
+      groupId: "g1",
+      projectId: "proj_noworkdir",
+      title: "无目录话题",
+      chatId: "grp:g1:proj:proj_noworkdir:req:req_nodir",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+
+  // BUG-09: OpenCode build requires bound workDir topic; plan mode does not require write lock
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodePlanBot,
+      chatId: "dm:oc_plan",
+      requirements,
+      projects,
+    }),
+    { needsLock: false, ok: true },
+  );
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodeBuildBot,
+      chatId: "dm:oc_build",
+      requirements,
+      projects,
+    }),
+    { needsLock: true, ok: false, reason: "missing_workdir" },
+  );
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodeBuildBot,
+      chatId: "grp:g1:proj:proj_noworkdir:req:req_nodir",
+      requirements,
+      projects,
+    }),
+    { needsLock: true, ok: false, reason: "missing_workdir" },
+  );
+  const validBuildCtx = validateOpenCodeBuildContext({
+    bot: openCodeBuildBot,
+    chatId: "grp:g1:proj:proj_lock:req:req_b",
+    requirements,
+    projects,
+  });
+  assert.equal(validBuildCtx.ok, true);
+  assert.equal(validBuildCtx.needsLock, true);
+
+  // BUG-09 & BUG-11: Cross-topic write lock blocks Topic B regenerate while Topic A holds lock; rollback releases cleanly
+  await releaseProjectWriteLock("proj_lock", "*");
+  const lockA = await acquireProjectWriteLock("proj_lock", "req_a", "话题 A", false);
+  assert.equal(lockA.acquired, true);
+
+  // Same topic re-entrant lock acquisition (e.g. sendChatMessage -> runApiTurn) succeeds
+  const reentrantA = await acquireProjectWriteLock("proj_lock", "req_a", "话题 A", false);
+  assert.equal(reentrantA.acquired, true);
+
+  // Topic B attempting regenerate while Topic A holds lock is rejected
+  const blockedB = await acquireProjectWriteLock("proj_lock", "req_b", "话题 B", false);
+  assert.equal(blockedB.acquired, false);
+  assert.equal(blockedB.holder?.requirement_id, "req_a");
+
+  // Simulate BUG-11 attachment upload failure cleanup releasing Topic A's lock
+  await releaseProjectWriteLock("proj_lock", "req_a");
+  assert.equal((await getProjectWriteLocks()).some((l) => l.project_id === "proj_lock"), false);
+
+  // After rollback release, Topic B immediately acquires the project write lock without residue
+  const unblockedB = await acquireProjectWriteLock("proj_lock", "req_b", "话题 B", false);
+  assert.equal(unblockedB.acquired, true);
+  await releaseProjectWriteLock("proj_lock", "req_b");
+
+  // BUG-12: Queued bot (not yet in apiPending) is detected as busy and blocked from duplicate regenerate
+  const apiPending = new Map([["bot_a:chat_1", "req_1"]]);
+  const queuedBotIds = new Set(["bot_b"]);
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_a", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    true,
+  );
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_b", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    true,
+  );
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_c", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    false,
+  );
+
+  // Source wiring guards across MessageList.vue and workbench.ts for BUG-08..BUG-13
+  const msgListSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/MessageList.vue"),
+    "utf8",
+  );
+  assert.ok(
+    msgListSrc.includes("function canRegenerateSameBot") &&
+      msgListSrc.includes("store.chatBots.some((b) => b.id === msg.botId && b.api"),
+    "MessageList.vue must gate same-bot regenerate button on store.chatBots membership",
+  );
+
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function runApiTurn[\s\S]*?validateChatDispatchTarget\([\s\S]*?validateOpenCodeBuildContext\([\s\S]*?acquireManagedWriteLock\([\s\S]*?if \(plan\.cutoffMissing \|\| !plan\.turns\.some\(\(turn\) => turn\.role === "user"\)\)/,
+    "runApiTurn must enforce membership, OpenCode build lock, and missing-cutoff abort",
+  );
+  assert.match(
+    workbenchSrc,
+    /try\s*\{[\s\S]*?conn\.uploadAttachment\(f\)[\s\S]*?await appendAndPersistMessage\(localMsg\);[\s\S]*?\}\s*catch\s*\(err\)\s*\{[\s\S]*?await sendLockGuard\.release\(\);/,
+    "sendChatMessage must roll back acquired write lock when attachment upload or message persistence throws",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function clickInlineButton[\s\S]*?validateChatDispatchTarget\([\s\S]*?requireLocalBot:\s*true[\s\S]*?syncRequirementContextDetailed\(req\.id,\s*\[msg\.botId\]\)/,
+    "clickInlineButton must validate group membership, topic/project integrity, and context sync before sending callback",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function regenerateBotMessage[\s\S]*?validateChatDispatchTarget\([\s\S]*?isBotBusyInChat\([\s\S]*?findRegenerateTriggerUserMessage\([\s\S]*?runApiTurn\(bot,\s*cid,\s*\{\s*cutoffMessageId:\s*triggerUserMsg\.id\s*\}\)/,
+    "regenerateBotMessage must enforce membership, queue/running busy check, and original prompt cutoffMessageId",
+  );
 });

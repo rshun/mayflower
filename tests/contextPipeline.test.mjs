@@ -458,10 +458,87 @@ test("2A cutoffMessageId keeps prior turns while isolating same-turn peer replie
       peerPolicy,
       cutoffMessageId: "u_curr",
     });
+    assert.equal(planForB.cutoffMissing, false);
     const combined = planForB.turns.map((t) => t.content).join("\n");
     assert.ok(combined.includes("PRIOR_ROUND_QUESTION"));
     assert.ok(combined.includes("PRIOR_ROUND_ANSWER_A"));
     assert.ok(combined.includes("CURRENT_COMPARE_PROMPT"));
     assert.equal(combined.includes("SAME_TURN_REPLY_FROM_A_SHOULD_BE_HIDDEN"), false);
   }
+});
+
+test("BUG-08 & BUG-13: cutoffMessageId isolates post-regenerate chat and refuses fallback when cutoff message was deleted", () => {
+  const history = [
+    {
+      id: "div_anchor",
+      chatId: CHAT,
+      kind: "context_divider",
+      senderType: "system",
+      senderName: "系统",
+      text: "新上下文",
+      summary: "ANCHOR_SUMMARY_SHOULD_NOT_LEAK_ON_MISSING_CUTOFF",
+      useAsContextAnchor: true,
+      createdAt: "2026-12-19T01:00:00Z",
+    },
+    {
+      id: "u_round1",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "ROUND1_ORIGINAL_QUESTION",
+      apiRecipients: ["bot_a"],
+      createdAt: "2026-12-19T01:01:00Z",
+    },
+    {
+      id: "b_round1_a",
+      chatId: CHAT,
+      botId: "bot_a",
+      senderType: "bot",
+      senderName: "BotA",
+      text: "ROUND1_OLD_BOT_A_REPLY",
+      createdAt: "2026-12-19T01:01:10Z",
+    },
+    {
+      id: "u_deleted_trigger",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "DELETED_ROUND2_TRIGGER",
+      apiRecipients: ["bot_a", "bot_b"],
+      deletedAt: "2026-12-19T01:02:30Z",
+      createdAt: "2026-12-19T01:02:00Z",
+    },
+    {
+      id: "u_round3_later",
+      chatId: CHAT,
+      senderType: "user",
+      senderName: "我",
+      text: "SUBSEQUENT_POST_LEAVE_SECRET_999",
+      apiRecipients: ["bot_b"],
+      createdAt: "2026-12-19T01:03:00Z",
+    },
+  ];
+
+  // BUG-13: Explicitly specifying a deleted/missing cutoffMessageId must NOT fall back to full history
+  for (const missingId of ["u_deleted_trigger", "u_physically_removed", ""]) {
+    const missingPlan = buildContextPlan(history, "bot_b", CHAT, {
+      shareGroupContext: true,
+      systemPrompt: "SYS_PROMPT",
+      projectBackground: "PROJ_BG",
+      cutoffMessageId: missingId,
+    });
+    assert.equal(missingPlan.cutoffMissing, true);
+    assert.deepEqual(missingPlan.turns, []);
+  }
+
+  // BUG-08: Regenerating historical reply b_round1_a with cutoffMessageId = "u_round1" excludes all later messages
+  const regenPlan = buildContextPlan(history, "bot_a", CHAT, {
+    shareGroupContext: true,
+    cutoffMessageId: "u_round1",
+  });
+  assert.equal(regenPlan.cutoffMissing, false);
+  const regenCombined = regenPlan.turns.map((t) => t.content).join("\n");
+  assert.ok(regenCombined.includes("ROUND1_ORIGINAL_QUESTION"));
+  assert.equal(regenCombined.includes("ROUND1_OLD_BOT_A_REPLY"), false);
+  assert.equal(regenCombined.includes("SUBSEQUENT_POST_LEAVE_SECRET_999"), false);
 });
