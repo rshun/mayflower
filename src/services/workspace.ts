@@ -1,7 +1,10 @@
 import type {
+  ActiveChatTarget,
+  BotConfig,
   ChatMessage,
   DefaultGroupConfig,
   ProjectItem,
+  RequirementItem,
 } from "../types/workbench.ts";
 
 export interface BuiltInQuickSnippet {
@@ -165,4 +168,115 @@ export function reorderById<T extends { id: string }>(
   const [moved] = next.splice(idx, 1);
   next.splice(target, 0, moved);
   return next;
+}
+
+export function resolveChatGroupId(
+  chatId: string,
+  requirements: ReadonlyArray<Pick<RequirementItem, "chatId" | "groupId">>,
+  groups: ReadonlyArray<Pick<DefaultGroupConfig, "id">>,
+  fallbackGroupId?: string,
+): string | null {
+  if (!chatId || chatId.startsWith("dm:")) return null;
+  const req = requirements.find((r) => r.chatId === chatId);
+  if (req?.groupId && !req.groupId.startsWith("dm:")) {
+    return req.groupId;
+  }
+  if (chatId.startsWith("grp:")) {
+    const parts = chatId.split(":");
+    if (parts.length >= 4 && groups.some((g) => g.id === parts[1])) {
+      return parts[1];
+    }
+  }
+  return fallbackGroupId ?? groups[0]?.id ?? null;
+}
+
+export function selectContextSyncBots(params: {
+  bots: ReadonlyArray<BotConfig>;
+  groups: ReadonlyArray<DefaultGroupConfig>;
+  projectGroupId: string;
+  onlyBotIds?: ReadonlyArray<string>;
+}): { targetGroup: DefaultGroupConfig | null; eligibleBots: BotConfig[] } {
+  const isPrivate = params.projectGroupId.startsWith("dm:");
+  const targetGroup = isPrivate
+    ? null
+    : (params.groups.find((g) => g.id === params.projectGroupId) ?? null);
+  const memberSet = new Set(targetGroup?.botIds ?? []);
+  const onlySet = params.onlyBotIds ? new Set(params.onlyBotIds) : null;
+  const eligibleBots = params.bots.filter(
+    (b) =>
+      !b.api &&
+      (!onlySet || onlySet.has(b.id)) &&
+      (isPrivate ? `dm:${b.id}` === params.projectGroupId : memberSet.has(b.id)),
+  );
+  return { targetGroup, eligibleBots };
+}
+
+export function evaluateTargetContextSync(params: {
+  requiredBotIds: ReadonlyArray<string>;
+  syncedOnlineBotIds: ReadonlyArray<string>;
+  failedBotIds: ReadonlyArray<string>;
+  bots: ReadonlyArray<Pick<BotConfig, "id" | "name">>;
+}): { ok: boolean; failedBotNames: string[] } {
+  if (params.requiredBotIds.length === 0) {
+    return { ok: true, failedBotNames: [] };
+  }
+  const onlineSet = new Set(params.syncedOnlineBotIds);
+  const failedSet = new Set(params.failedBotIds);
+  const nameById = new Map(params.bots.map((b) => [b.id, b.name]));
+  const failedBotNames: string[] = [];
+  for (const id of params.requiredBotIds) {
+    if (!onlineSet.has(id) || failedSet.has(id)) {
+      failedBotNames.push(nameById.get(id) || id);
+    }
+  }
+  return {
+    ok: failedBotNames.length === 0,
+    failedBotNames,
+  };
+}
+
+export function migrateActiveTargetOnGroupDelete(
+  activeTarget: ActiveChatTarget | null,
+  deletedGroupId: string,
+  fallbackGroupId: string,
+): ActiveChatTarget | null {
+  if (!activeTarget || activeTarget.kind !== "requirement") {
+    return activeTarget;
+  }
+  if (activeTarget.groupId !== deletedGroupId) {
+    return activeTarget;
+  }
+  return {
+    ...activeTarget,
+    groupId: fallbackGroupId,
+  };
+}
+
+export function pruneGroupBotIds(
+  groups: ReadonlyArray<DefaultGroupConfig>,
+  validBotIds: ReadonlySet<string>,
+  removedBotId?: string,
+): DefaultGroupConfig[] {
+  return groups.map((g) => ({
+    ...g,
+    botIds: g.botIds.filter((id) => id !== removedBotId && validBotIds.has(id)),
+  }));
+}
+
+export function resolveLiveDispatchableBot(params: {
+  botId: string;
+  isPrivate: boolean;
+  targetGroupId?: string | null;
+  bots: ReadonlyArray<BotConfig>;
+  groups: ReadonlyArray<DefaultGroupConfig>;
+  isOnline: (botId: string) => boolean;
+}): BotConfig | null {
+  const liveBot = params.bots.find((b) => b.id === params.botId);
+  if (!liveBot || liveBot.enabled === false) return null;
+  if (!params.isOnline(liveBot.id)) return null;
+  if (!params.isPrivate) {
+    const grp = params.groups.find((g) => g.id === params.targetGroupId);
+    if (!grp || !grp.botIds.includes(liveBot.id)) return null;
+  }
+  return liveBot;
 }

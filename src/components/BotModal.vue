@@ -154,6 +154,7 @@ async function handleProbeLocalServices(): Promise<void> {
 
 function applyLocalProbeSelection(svc: LocalModelServiceInfo, selectedModel?: string): void {
   mode.value = svc.provider;
+  providerChoice.value = svc.provider;
   authMode.value = "none";
   baseUrl.value = svc.baseUrl;
   name.value = svc.provider === "ollama" ? "Ollama" : "LM Studio";
@@ -166,6 +167,7 @@ function applyLocalProbeSelection(svc: LocalModelServiceInfo, selectedModel?: st
 
 function applyCompatibleVendorPreset(preset: OnboardingCloudPreset): void {
   mode.value = "compatible";
+  providerChoice.value = preset.id as UiProviderChoice;
   name.value = preset.name;
   avatar.value = preset.avatar;
   color.value = preset.color;

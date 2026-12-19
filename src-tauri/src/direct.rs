@@ -242,6 +242,22 @@ struct DirectRunOptions<'a> {
     strict_readonly_fallback: bool,
     direct_mode: &'a str,
     reasoning_effort: Option<&'a str>,
+    bound_work_dir: Option<&'a Path>,
+}
+
+fn is_file_read_tool_blocked(blocked_retry_tools: Option<&[String]>) -> bool {
+    let Some(tools) = blocked_retry_tools else {
+        return false;
+    };
+    tools.iter().any(|t| {
+        let lower = t.to_ascii_lowercase();
+        lower.contains("readfile")
+            || lower.contains("read_file")
+            || lower.contains("view_file")
+            || lower.contains("list_dir")
+            || lower.contains("grep")
+            || lower.contains("find_by_name")
+    })
 }
 
 fn build_direct_prompt(
@@ -262,28 +278,38 @@ fn build_direct_prompt(
         .collect::<Vec<_>>());
     let is_writable_build =
         provider == "opencode" && direct_mode == "build" && bound_work_dir.is_some();
-    let dir_notice = bound_work_dir
-        .map(|dir| {
-            if is_writable_build {
-                format!(
-                    "当前已绑定项目可写工作目录：{}。你处于 OpenCode build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
-                    dir.to_string_lossy()
-                )
-            } else {
-                format!(
-                    "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但禁止修改工作区文件或执行破坏性命令。\n",
-                    dir.to_string_lossy()
-                )
-            }
-        })
-        .unwrap_or_default();
+    let read_blocked = is_file_read_tool_blocked(blocked_retry_tools);
+    let dir_notice = if read_blocked {
+        String::new()
+    } else if let Some(dir) = bound_work_dir {
+        if is_writable_build {
+            format!(
+                "当前已绑定项目可写工作目录：{}。你处于 OpenCode build（可写）模式，可以直接读取、创建和修改该目录内的工作区文件，但仍禁止修改工作区外路径或执行破坏性系统命令。\n",
+                dir.to_string_lossy()
+            )
+        } else {
+            format!(
+                "当前已绑定项目只读工作目录：{}。你可以在只读/Plan 边界内直接读取该目录下的文件回答问题，但请勿读取该工作目录以外的路径（例如用户主目录 ~/.gemini 下的 SKILL.md 或全局规则文件），同时禁止修改工作区文件或执行破坏性命令。\n",
+                dir.to_string_lossy()
+            )
+        }
+    } else {
+        "当前话题尚未绑定本机项目工作目录，请勿调用本地文件读取或目录检索工具访问磁盘（包括不要读取任何 SKILL.md 或全局规则文件），直接基于下方对话上下文作答。\n".to_owned()
+    };
     let retry_notice = blocked_retry_tools
         .filter(|tools| !tools.is_empty())
         .map(|tools| {
-            format!(
-                "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具，直接基于已有对话材料与可读文件完成分析并给出独立结论。\n",
-                tools.join("、")
-            )
+            if read_blocked {
+                format!(
+                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。本轮重试严禁调用任何本地文件读取、目录检索、终端命令或外部技能/MCP 工具（包括不要读取任何 SKILL.md 或全局规则文件），请仅依据下方已提供的对话记录直接完成分析并给出最终结论。\n",
+                    tools.join("、")
+                )
+            } else {
+                format!(
+                    "注意：无交互模式已拦截以下需要弹窗审批的工具（{}）。请勿再次调用这些工具（也不要读取工作区外的 SKILL.md 或全局规则文件），直接基于已有对话材料与可读文件完成分析并给出独立结论。\n",
+                    tools.join("、")
+                )
+            }
         })
         .unwrap_or_default();
     let base_guard = if is_writable_build {
@@ -510,6 +536,11 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             cmd.arg("-");
         }
         "antigravity" => {
+            let print_timeout = if opts.strict_readonly_fallback {
+                "240s"
+            } else {
+                "390s"
+            };
             cmd.args([
                 "--input-format",
                 "stream-json",
@@ -518,11 +549,14 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
                 "--mode",
                 "plan",
                 "--sandbox",
+                "--disable-slash-commands",
                 "--print-timeout",
-                "175s",
+                print_timeout,
             ]);
-            if opts.strict_readonly_fallback {
-                cmd.arg("--disable-slash-commands");
+            if !opts.strict_readonly_fallback {
+                if let Some(dir) = opts.bound_work_dir {
+                    cmd.arg("--add-dir").arg(dir);
+                }
             }
             if agy_supports_explicit_effort(opts.model) {
                 if let Some(eff) = opts.reasoning_effort {
@@ -948,6 +982,7 @@ fn parse_direct_outcome(
     } else {
         let mut denied_actions: Vec<String> = Vec::new();
         let mut seen_denied: HashSet<String> = HashSet::new();
+        let mut agy_timed_out = false;
 
         for line in raw.lines() {
             let Ok(event) = serde_json::from_str::<Value>(line) else {
@@ -979,6 +1014,12 @@ fn parse_direct_outcome(
                         .get("result")
                         .filter(|r| r.is_object())
                         .unwrap_or(&event);
+                    if data["finished_reason"]
+                        .as_str()
+                        .is_some_and(|r| r.eq_ignore_ascii_case("print_timeout"))
+                    {
+                        agy_timed_out = true;
+                    }
                     if data["status"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("success"))
@@ -1048,6 +1089,21 @@ fn parse_direct_outcome(
                     ledger_usage =
                         usage_ledger::merge_normalized_usage(ledger_usage, parse_usage_obj(&event));
                 }
+            }
+        }
+
+        if provider == "antigravity"
+            && (agy_timed_out || stderr_text.to_ascii_lowercase().contains("print timeout"))
+        {
+            if !result.trim().is_empty() {
+                result.push_str(
+                    "\n\n> ⚠️ 提示：Antigravity 单轮执行达到时限，以上为已生成的阶段性结论。",
+                );
+            } else {
+                return Err(
+                    "Antigravity 单轮执行超时（扫描文件较多，已超过单轮时限），请缩小审查范围或分步提问"
+                        .into(),
+                );
             }
         }
 
@@ -1282,6 +1338,19 @@ pub(super) fn list_models(provider: &str) -> Result<Vec<String>, String> {
     })
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_tail}"));
+    }
+    if let Some(drive_tail) = raw.strip_prefix(r"\\?\") {
+        if drive_tail.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(drive_tail);
+        }
+    }
+    path
+}
+
 fn resolve_exec_work_dir(raw: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -1289,7 +1358,7 @@ fn resolve_exec_work_dir(raw: Option<&str>) -> Option<PathBuf> {
     }
     let canon = PathBuf::from(trimmed).canonicalize().ok()?;
     if canon.is_dir() {
-        Some(canon)
+        Some(strip_windows_verbatim_prefix(canon))
     } else {
         None
     }
@@ -1396,6 +1465,7 @@ pub(super) fn run(
         strict_readonly_fallback: false,
         direct_mode,
         reasoning_effort: effective_effort,
+        bound_work_dir: bound_work_dir.as_deref(),
     };
     let outcome = match execute_direct_attempt(
         &bin,
@@ -1419,6 +1489,7 @@ pub(super) fn run(
                 strict_readonly_fallback: false,
                 direct_mode,
                 reasoning_effort: None,
+                bound_work_dir: bound_work_dir.as_deref(),
             };
             execute_direct_attempt(
                 &bin,
@@ -1454,6 +1525,7 @@ pub(super) fn run(
                 strict_readonly_fallback: true,
                 direct_mode: "plan",
                 reasoning_effort: effective_effort,
+                bound_work_dir: bound_work_dir.as_deref(),
             };
             match execute_direct_attempt(
                 &bin,
@@ -1483,10 +1555,17 @@ pub(super) fn run(
                 }
                 DirectParseOutcome::HeadlessBlocked {
                     blocked_tools: retry_blocked,
-                } => Err(format!(
-                    "无交互只读模式拦截了工具审批（{}），无法继续生成。请检查本机 CLI 只读权限或仅基于上下文提问。",
-                    retry_blocked.join("、")
-                )),
+                } => {
+                    let dir_hint = if bound_work_dir.is_none() {
+                        "当前项目尚未绑定本机工作目录，请先在项目设置中绑定目录后再读取源码，或仅基于对话上下文提问。"
+                    } else {
+                        "请检查本机 CLI 只读权限（如 settings.json 中 toolPermission 是否设为 strict，或模型是否持续读取工作区外文件）或仅基于上下文提问。"
+                    };
+                    Err(format!(
+                        "无交互只读模式拦截了工具审批（{}），无法继续生成。{dir_hint}",
+                        retry_blocked.join("、")
+                    ))
+                }
             }
         }
     }
@@ -1509,6 +1588,7 @@ mod tests {
                     strict_readonly_fallback: fallback,
                     direct_mode: "plan",
                     reasoning_effort: None,
+                    bound_work_dir: Some(Path::new("/tmp/mayflower-demo")),
                 };
                 configure(&mut cmd, name, &opts).unwrap();
                 let args = cmd
@@ -1527,7 +1607,10 @@ mod tests {
                     assert!(args.contains(&"--ephemeral"));
                 }
                 if name == "antigravity" {
-                    assert_eq!(args.contains(&"--disable-slash-commands"), fallback);
+                    assert!(args.contains(&"--disable-slash-commands"));
+                    assert_eq!(args.contains(&"--add-dir"), !fallback);
+                    let expected_timeout = if fallback { "240s" } else { "390s" };
+                    assert!(args.windows(2).any(|w| w == ["--print-timeout", expected_timeout]));
                 }
                 if name == "grok" {
                     assert!(args.contains(&"streaming-json"));
@@ -1548,6 +1631,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
                 reasoning_effort: None,
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1568,6 +1652,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
                 reasoning_effort: None,
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1602,6 +1687,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "build",
                 reasoning_effort: None,
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1623,6 +1709,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
                 reasoning_effort: Some("none"),
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1645,6 +1732,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
                 reasoning_effort: Some("xhigh"),
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1673,6 +1761,7 @@ mod tests {
                     strict_readonly_fallback: false,
                     direct_mode: "plan",
                     reasoning_effort: Some("medium"),
+                    bound_work_dir: None,
                 },
             )
             .unwrap();
@@ -1699,6 +1788,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "plan",
                 reasoning_effort: Some("low"),
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1731,6 +1821,7 @@ mod tests {
                 strict_readonly_fallback: false,
                 direct_mode: "build",
                 reasoning_effort: Some("high"),
+                bound_work_dir: None,
             },
         )
         .unwrap();
@@ -1804,6 +1895,27 @@ mod tests {
         assert!(prompt_with_dir.contains("当前已绑定项目只读工作目录："));
         assert!(prompt_with_dir.contains("demo"));
         assert!(prompt_with_dir.contains("rag-mcp__search_knowledge"));
+
+        // When ReadFile is blocked on retry, dir_notice is suppressed to avoid contradictory instructions
+        let blocked_read = vec!["ReadFile".to_owned()];
+        let retry_no_read_prompt = build_direct_prompt(
+            &turns,
+            Some(&bound_dir),
+            Some(&blocked_read),
+            "antigravity",
+            "plan",
+        );
+        assert!(!retry_no_read_prompt.contains("当前已绑定项目只读工作目录："));
+        assert!(retry_no_read_prompt.contains("严禁调用任何本地文件读取"));
+
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Dev\mayflower")),
+            PathBuf::from(r"C:\Dev\mayflower")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\repo")),
+            PathBuf::from(r"\\srv\share\repo")
+        );
 
         let writable_prompt =
             build_direct_prompt(&turns, Some(&bound_dir), None, "opencode", "build");
@@ -2024,6 +2136,28 @@ mod tests {
         match parse_direct_outcome("antigravity", agy_stream_fallback, b"", 25).unwrap() {
             DirectParseOutcome::Completed(comp) => assert_eq!(comp.result.content, "最终结论"),
             DirectParseOutcome::HeadlessBlocked { .. } => panic!("expected Completed"),
+        }
+
+        // 2b) agy print_timeout with empty response + soft-denied ReadFile must NOT misclassify as HeadlessBlocked
+        let agy_timeout_with_denied = br#"{"event":"init","init":{"cwd":"C:\\Dev\\demo"}}
+{"event":"result","result":{"status":"SUCCESS","response":"","finished_reason":"print_timeout","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}"#;
+        let timeout_err =
+            parse_direct_outcome("antigravity", agy_timeout_with_denied, b"", 390_000)
+                .expect_err("print_timeout with empty response must return timeout Err");
+        assert!(timeout_err.contains("执行超时"));
+
+        // 2c) agy print_timeout with partial streamed response keeps the partial text + timeout note
+        let agy_timeout_partial = r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"已完成前两项审查"}}
+{"event":"result","result":{"status":"SUCCESS","response":"","finished_reason":"print_timeout","denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}"#
+            .as_bytes();
+        match parse_direct_outcome("antigravity", agy_timeout_partial, b"", 390_000).unwrap() {
+            DirectParseOutcome::Completed(comp) => {
+                assert!(comp.result.content.contains("已完成前两项审查"));
+                assert!(comp.result.content.contains("达到时限"));
+            }
+            DirectParseOutcome::HeadlessBlocked { .. } => {
+                panic!("partial response on print_timeout should complete")
+            }
         }
 
         // 3) grok streaming-json normal completion with thought + text + usage

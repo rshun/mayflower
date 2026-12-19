@@ -23,12 +23,13 @@ watch(
   ([isOpen]) => {
     if (!isOpen) return;
     confirmingDelete.value = false;
+    const validIds = new Set(store.bots.map((b) => b.id));
     if (props.editingGroup) {
       groupName.value = props.editingGroup.name;
-      selectedBotIds.value = [...props.editingGroup.botIds];
+      selectedBotIds.value = props.editingGroup.botIds.filter((id) => validIds.has(id));
     } else {
       groupName.value = "";
-      selectedBotIds.value = [...store.group.botIds];
+      selectedBotIds.value = store.group.botIds.filter((id) => validIds.has(id));
     }
   },
   { immediate: true },

@@ -54,8 +54,14 @@ import {
 import {
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
+  evaluateTargetContextSync,
+  migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
+  pruneGroupBotIds,
   reorderById,
+  resolveChatGroupId,
+  resolveLiveDispatchableBot,
+  selectContextSyncBots,
 } from "@/services/workspace";
 import {
   isLocalInstanceAlreadyAdded,
@@ -393,7 +399,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.4");
+  const appVersion = ref<string>("0.9.5");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1041,7 +1047,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       name: !loaded.group.name || loaded.group.name === "默认群组" ? "群聊" : loaded.group.name,
       mode: "mention" as const,
     };
-    groups.value = normalizeGroupsState(legacyGroup, loaded.groups, normProjects);
+    groups.value = pruneGroupBotIds(
+      normalizeGroupsState(legacyGroup, loaded.groups, normProjects),
+      new Set(bots.value.map((b) => b.id)),
+    );
     for (const key of Object.keys(groupFoldedById)) {
       delete groupFoldedById[key];
     }
@@ -1146,7 +1155,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.4").then((ver) => {
+    void getAppVersionNative("0.9.5").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1816,13 +1825,31 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
+  function resolveGroupIdForChat(chatId?: string): string | null {
+    if (!chatId) return null;
+    return resolveChatGroupId(chatId, requirements.value, groups.value, group.value.id);
+  }
+
+  function evictBotFromSequentialQueues(botId: string, onlyGroupId?: string): void {
+    for (const [cid, queue] of sequentialQueues.entries()) {
+      if (onlyGroupId && resolveGroupIdForChat(cid) !== onlyGroupId) {
+        continue;
+      }
+      if (queue.botIds.delete(botId)) {
+        const qKey = `${botId}:${cid}`;
+        if (!apiPending.has(qKey)) {
+          delete progressByKey[qKey];
+        }
+      }
+    }
+  }
+
   function getEffectivePeerReplyPolicy(chatId?: string): PeerReplyContextPolicy {
     if (chatId && peerReplyPolicyByChat[chatId]) {
       return peerReplyPolicyByChat[chatId];
     }
-    const req = chatId ? requirements.value.find((r) => r.chatId === chatId) : undefined;
-    const gid = req?.groupId || group.value.id;
-    if (chatId && !chatId.startsWith("dm:") && peerReplyPolicyByChat[gid]) {
+    const gid = resolveGroupIdForChat(chatId);
+    if (gid && peerReplyPolicyByChat[gid]) {
       return peerReplyPolicyByChat[gid];
     }
     return peerReplyContextPolicy.value;
@@ -1879,9 +1906,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         : undefined) || pool[0];
     if (!pickedBot?.api) return null;
 
+    const chatGid = resolveGroupIdForChat(cid);
     const chatPrompt =
       chatSystemPrompts[cid]?.trim() ||
-      (!cid.startsWith("dm:") ? chatSystemPrompts[group.value.id]?.trim() : "") ||
+      (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
       pickedBot.api.systemPrompt?.trim() ||
       "";
     const req = requirements.value.find((r) => r.chatId === cid);
@@ -1935,9 +1963,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
     let flushTimer: number | null = null;
     try {
+      const chatGid = resolveGroupIdForChat(chatId);
       const chatPrompt =
         chatSystemPrompts[chatId]?.trim() ||
-        (!chatId.startsWith("dm:") ? chatSystemPrompts[group.value.id]?.trim() : "") ||
+        (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
         bot.api.systemPrompt?.trim() ||
         "";
       const req = requirements.value.find((r) => r.chatId === chatId);
@@ -2406,9 +2435,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         showToast("话题与项目不匹配，请重新选择话题");
         return false;
       }
-      if (localBots.length && !(await syncRequirementContext(target.requirementId))) {
-        showToast("项目上下文同步失败，请检查 Bot 连接与目录设置。消息未发送。");
-        return false;
+      if (localBots.length) {
+        const syncRes = await syncRequirementContextDetailed(
+          target.requirementId,
+          localBots.map((b) => b.id),
+        );
+        if (!syncRes.ok) {
+          const failedHint =
+            syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+          showToast(`项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。消息未发送。`, 4500);
+          return false;
+        }
       }
       const localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
       const openCodeNeedsLock = openCodeBuildBots.length > 0;
@@ -2555,20 +2592,39 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         });
       };
 
+      const fixedTargetGroupId = privateChat
+        ? null
+        : (resolveGroupIdForChat(target.chatId) ??
+          (target.kind === "requirement" ? target.groupId : null));
+
       void (async () => {
         try {
           for (const bot of onlineBots) {
             if (queueState.cancelled) break;
             const bKey = `${bot.id}:${target.chatId}`;
-            queueState.botIds.delete(bot.id);
+            const wasStillQueued = queueState.botIds.delete(bot.id);
             if (!apiPending.has(bKey)) {
               delete progressByKey[bKey];
             }
+            if (!wasStillQueued) {
+              continue;
+            }
+            const liveBot = resolveLiveDispatchableBot({
+              botId: bot.id,
+              isPrivate: privateChat,
+              targetGroupId: fixedTargetGroupId,
+              bots: bots.value,
+              groups: groups.value,
+              isOnline: (id) => ensureRuntime(id).status === "online",
+            });
+            if (!liveBot) {
+              continue;
+            }
             try {
-              await dispatchBot(bot);
+              await dispatchBot(liveBot);
             } catch (err) {
               showToast(
-                `${bot.name} 发送失败：${err instanceof Error ? err.message : "请检查连接状态"}`,
+                `${liveBot.name} 发送失败：${err instanceof Error ? err.message : "请检查连接状态"}`,
                 4500,
               );
             }
@@ -2706,39 +2762,77 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     );
   }
 
-  async function syncRequirementContext(requirementId: string, onlyBotIds?: string[]): Promise<boolean> {
+  async function syncRequirementContextDetailed(
+    requirementId: string,
+    onlyBotIds?: string[],
+  ): Promise<{ ok: boolean; failedBotNames: string[] }> {
     const req = requirements.value.find((r) => r.id === requirementId);
-    if (!req) return false;
+    if (!req) return { ok: false, failedBotNames: [] };
     const proj = projects.value.find((p) => p.id === req.projectId);
-    if (!proj || proj.groupId !== req.groupId) return false;
+    if (!proj || proj.groupId !== req.groupId) return { ok: false, failedBotNames: [] };
 
     const privateChat = proj.groupId.startsWith("dm:");
-    const memberSet = new Set(group.value.botIds);
-    const list = bots.value.filter((b) =>
-      !b.api && (!onlyBotIds || onlyBotIds.includes(b.id)) &&
-      (!privateChat || dmChatId(b.id) === proj.groupId),
+    const { targetGroup, eligibleBots } = selectContextSyncBots({
+      bots: bots.value,
+      groups: groups.value,
+      projectGroupId: proj.groupId,
+      onlyBotIds,
+    });
+    if (!privateChat && !targetGroup) {
+      return { ok: false, failedBotNames: [] };
+    }
+
+    const onlineBots = eligibleBots.filter((b) => ensureRuntime(b.id).status === "online");
+    const results = await Promise.allSettled(
+      onlineBots.map((b) => {
+        const conn = connections.get(b.id);
+        if (!conn) return Promise.reject(new Error("Bot 已断开连接"));
+        return conn.syncContext(req.chatId, {
+          project_id: proj.id,
+          project_name: proj.name,
+          work_dir: proj.workDir,
+          background: proj.background,
+          write_dirs: proj.writeDirs,
+          is_group: !privateChat,
+          group_member: privateChat ? undefined : true,
+          group_enabled: privateChat ? undefined : true,
+          group_mode: privateChat ? undefined : (targetGroup?.mode ?? "mention"),
+        });
+      }),
     );
 
-    const results = await Promise.allSettled(
-      list
-        .filter((b) => ensureRuntime(b.id).status === "online")
-        .map((b) => {
-          const conn = connections.get(b.id);
-          if (!conn) return Promise.reject(new Error("Bot 已断开连接"));
-          return conn.syncContext(req.chatId, {
-            project_id: proj.id,
-            project_name: proj.name,
-            work_dir: proj.workDir,
-            background: proj.background,
-            write_dirs: proj.writeDirs,
-            is_group: !privateChat,
-            group_member: privateChat ? undefined : memberSet.has(b.id),
-            group_enabled: privateChat ? undefined : true,
-            group_mode: privateChat ? undefined : group.value.mode,
-          });
-        }),
-    );
-    return !privateChat || (results.length === 1 && results[0].status === "fulfilled");
+    const failedIds: string[] = [];
+    results.forEach((res, idx) => {
+      if (res.status === "rejected") {
+        failedIds.push(onlineBots[idx].id);
+      }
+    });
+
+    if (onlyBotIds && onlyBotIds.length > 0) {
+      return evaluateTargetContextSync({
+        requiredBotIds: onlyBotIds,
+        syncedOnlineBotIds: onlineBots.map((b) => b.id),
+        failedBotIds: failedIds,
+        bots: bots.value,
+      });
+    }
+
+    const failedNames = failedIds.map((id) => bots.value.find((b) => b.id === id)?.name || id);
+    if (privateChat) {
+      return {
+        ok: onlineBots.length === 1 && failedIds.length === 0,
+        failedBotNames: failedNames,
+      };
+    }
+    return {
+      ok: failedIds.length === 0,
+      failedBotNames: failedNames,
+    };
+  }
+
+  async function syncRequirementContext(requirementId: string, onlyBotIds?: string[]): Promise<boolean> {
+    const res = await syncRequirementContextDetailed(requirementId, onlyBotIds);
+    return res.ok;
   }
 
   // --- Bot CRUD & Local Auto-Discovery / Lifecycle Management ---
@@ -3071,6 +3165,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       savedBot = bots.value[bots.value.length - 1];
       ensureBotConnection(savedBot);
+    }
+    if (!savedBot.enabled) {
+      evictBotFromSequentialQueues(savedBot.id);
+      for (const [pKey, p] of Object.entries(progressByKey)) {
+        if (p.botId === savedBot.id) {
+          stopApiTurn(savedBot.id, p.chatId, true);
+          delete progressByKey[pKey];
+        }
+      }
     }
     await saveState();
     return savedBot;
@@ -3615,7 +3718,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (typeof includeProjectBgByChat[chatId] === "boolean") {
       return includeProjectBgByChat[chatId];
     }
-    return !chatId.startsWith("dm:") && Boolean(includeProjectBgByChat[group.value.id]);
+    const gid = resolveGroupIdForChat(chatId);
+    return Boolean(gid && includeProjectBgByChat[gid]);
   }
 
   async function toggleChatProjectBackground(chatId: string): Promise<void> {
@@ -3631,9 +3735,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (typeof shareGroupContextByChat[chatId] === "boolean") {
       return shareGroupContextByChat[chatId];
     }
-    const req = requirements.value.find((r) => r.chatId === chatId);
-    const gid = req?.groupId || group.value.id;
-    return shareGroupContextByChat[gid] === true;
+    const gid = resolveGroupIdForChat(chatId);
+    return Boolean(gid && shareGroupContextByChat[gid] === true);
   }
 
   async function toggleChatGroupContext(chatId: string): Promise<void> {
@@ -4077,8 +4180,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function deleteBot(botId: string): Promise<void> {
     const targetBot = bots.value.find((b) => b.id === botId);
-    for (const p of Object.values(progressByKey)) {
-      if (p.botId === botId) stopApiTurn(botId, p.chatId, true);
+    evictBotFromSequentialQueues(botId);
+    for (const [pKey, p] of Object.entries(progressByKey)) {
+      if (p.botId === botId) {
+        stopApiTurn(botId, p.chatId, true);
+        delete progressByKey[pKey];
+      }
     }
     if (targetBot?.api?.secretId) {
       void deleteApiSecret(targetBot.api.secretId).catch(() => {});
@@ -4094,6 +4201,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const map of Object.values(topicModelOverrides)) {
       delete map[botId];
     }
+    for (const map of Object.values(topicReasoningOverrides)) {
+      delete map[botId];
+    }
     const conn = connections.get(botId);
     if (conn) {
       conn.disconnect(true);
@@ -4101,7 +4211,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     delete botRuntime[botId];
     bots.value = bots.value.filter((b) => b.id !== botId);
-    group.value.botIds = group.value.botIds.filter((id) => id !== botId);
+    const remainingIds = new Set(bots.value.map((b) => b.id));
+    groups.value = pruneGroupBotIds(groups.value, remainingIds, botId);
     if (projectScope.value === dmChatId(botId)) {
       activeTarget.value = null;
     }
@@ -4135,13 +4246,52 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const idx = groups.value.findIndex((g) => g.id === gid);
     if (idx < 0) return;
     const current = groups.value[idx];
+    const validIds = new Set(bots.value.map((b) => b.id));
+    const nextBotIds = patch.botIds.filter((id) => validIds.has(id));
+    const removedBotIds = current.botIds.filter((id) => !nextBotIds.includes(id));
     const cleanName = patch.name?.trim();
     groups.value[idx] = {
       ...current,
       ...(cleanName ? { name: cleanName } : {}),
-      botIds: [...patch.botIds],
+      botIds: nextBotIds,
     };
+    for (const removedId of removedBotIds) {
+      evictBotFromSequentialQueues(removedId, gid);
+    }
     await saveState();
+
+    // Notify removed online local agent-bots with a minimal sanitized revocation payload (no project data)
+    if (removedBotIds.length > 0) {
+      const groupReqs = requirements.value.filter((r) => r.groupId === gid);
+      const revokeTasks: Array<Promise<unknown>> = [];
+      for (const removedId of removedBotIds) {
+        const removedBot = bots.value.find((b) => b.id === removedId);
+        if (!removedBot || removedBot.api || ensureRuntime(removedId).status !== "online") {
+          continue;
+        }
+        const conn = connections.get(removedId);
+        if (!conn) continue;
+        for (const r of groupReqs) {
+          revokeTasks.push(
+            conn.syncContext(r.chatId, {
+              project_id: "",
+              project_name: "",
+              work_dir: "",
+              background: "",
+              write_dirs: [],
+              is_group: true,
+              group_member: false,
+              group_enabled: true,
+              group_mode: current.mode,
+            }),
+          );
+        }
+      }
+      if (revokeTasks.length > 0) {
+        await Promise.allSettled(revokeTasks);
+      }
+    }
+
     if (activeRequirement.value && activeRequirement.value.groupId === gid) {
       await syncRequirementContext(activeRequirement.value.id);
     }
@@ -4163,6 +4313,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     requirements.value = requirements.value.map((r) =>
       r.groupId === groupId ? { ...r, groupId: fallbackGroupId } : r,
     );
+    activeTarget.value = migrateActiveTargetOnGroupDelete(
+      activeTarget.value,
+      groupId,
+      fallbackGroupId,
+    );
     groups.value = remaining;
     delete groupFoldedById[groupId];
     delete chatSystemPrompts[groupId];
@@ -4173,6 +4328,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeGroupScope.value = fallbackGroupId;
     }
     await saveState();
+    if (activeTarget.value?.kind === "requirement" && activeTarget.value.groupId === fallbackGroupId) {
+      void syncRequirementContext(activeTarget.value.requirementId);
+    }
     showToast(`🗑 已删除群组「${target.name}」（原有项目已保留至「${fallbackGroupName}」）`);
     return true;
   }
@@ -4611,8 +4769,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       updatedAt: now,
     };
     requirements.value.push(req);
-    if (proj.groupId === group.value.id) {
-      const gid = group.value.id;
+    if (!proj.groupId.startsWith("dm:") && groups.value.some((g) => g.id === proj.groupId)) {
+      const gid = proj.groupId;
       if (chatSystemPrompts[gid]?.trim()) {
         chatSystemPrompts[req.chatId] = chatSystemPrompts[gid].trim();
       }
