@@ -57,6 +57,10 @@ import {
   normalizeGroupsState,
   reorderById,
 } from "@/services/workspace";
+import {
+  isLocalInstanceAlreadyAdded,
+  shouldAutoOpenOnboarding,
+} from "@/services/onboarding";
 import { currentLocale, setLocale, t } from "@/i18n";
 import {
   cancelApiChat,
@@ -389,7 +393,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.2");
+  const appVersion = ref<string>("0.9.3");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -437,6 +441,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const closeToTray = ref<boolean>(false);
   const globalShortcut = ref<string>("");
   const globalShortcutError = ref<string>("");
+  const onboardingCompleted = ref<boolean>(false);
+  const onboardingModalOpen = ref<boolean>(false);
   const customPromptPresets = ref<CustomPromptPreset[]>([]);
   const quickSnippets = ref<QuickSnippet[]>([]);
   const messageFontSize = ref<number>(14);
@@ -783,6 +789,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       messageFontSize: messageFontSize.value,
       closeToTray: closeToTray.value,
       globalShortcut: globalShortcut.value || undefined,
+      onboardingCompleted: onboardingCompleted.value,
       customPromptPresets: JSON.parse(JSON.stringify(customPromptPresets.value)),
       quickSnippets: JSON.parse(JSON.stringify(quickSnippets.value)),
       projectModelOverrides: JSON.parse(JSON.stringify(projectModelOverrides)),
@@ -993,6 +1000,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     bots.value = loaded.bots;
+    onboardingCompleted.value =
+      loaded.onboardingCompleted === true || bots.value.length > 0;
+    if (
+      shouldAutoOpenOnboarding({
+        botsCount: bots.value.length,
+        onboardingCompleted: onboardingCompleted.value,
+      })
+    ) {
+      onboardingModalOpen.value = true;
+    }
     if (isTauriRuntime()) {
       let migratedPlainToken = false;
       for (const bot of bots.value) {
@@ -1129,7 +1146,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.2").then((ver) => {
+    void getAppVersionNative("0.9.3").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2980,12 +2997,75 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return readLocalBotLog(bot.logPath, tailBytes);
   }
 
-  async function saveBot(input: Omit<BotConfig, "id"> & { id?: string }): Promise<void> {
+  function openOnboardingWizard(): void {
+    onboardingModalOpen.value = true;
+  }
+
+  async function dismissOnboardingWizard(): Promise<void> {
+    onboardingModalOpen.value = false;
+    if (!onboardingCompleted.value) {
+      onboardingCompleted.value = true;
+      await saveState();
+    }
+  }
+
+  async function importSelectedLocalBots(
+    items: DiscoveredLocalBot[],
+    addToDefaultGroup = true,
+  ): Promise<BotConfig[]> {
+    const createdBots: BotConfig[] = [];
+    const defaultGrp = groups.value[0];
+    for (const item of items) {
+      if (isLocalInstanceAlreadyAdded(item, bots.value)) continue;
+      const appearance = defaultAppearanceForEngine(item.engine, bots.value.length);
+      const candidateId = `bot_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+      const id = bots.value.some((b) => b.id === candidateId) ? createId("bot") : candidateId;
+      const created: BotConfig = {
+        id,
+        name: item.display_name || item.id,
+        avatar: appearance.avatar,
+        color: appearance.color,
+        host: "127.0.0.1",
+        port: item.port,
+        token: item.token,
+        enabled: true,
+        managedId: item.id,
+        engine: item.engine,
+        dir: item.dir,
+        exePath: item.exe_path,
+        logPath: item.log_path,
+        autoStart: item.auto_start,
+      };
+      bots.value.push(created);
+      if (addToDefaultGroup && defaultGrp && !defaultGrp.botIds.includes(created.id)) {
+        defaultGrp.botIds.push(created.id);
+      }
+      const rt = ensureRuntime(created.id);
+      rt.lastSeqId = await getBotCursor(created.id);
+      ensureBotConnection(created);
+      createdBots.push(created);
+    }
+    if (createdBots.length > 0) {
+      await saveState();
+    }
+    return createdBots;
+  }
+
+  async function saveBot(
+    input: Omit<BotConfig, "id"> & { id?: string },
+    options?: { addToDefaultGroup?: boolean },
+  ): Promise<BotConfig> {
+    let savedBot: BotConfig;
     if (input.id) {
       const idx = bots.value.findIndex((b) => b.id === input.id);
       if (idx >= 0) {
         bots.value[idx] = { ...bots.value[idx], ...input, id: input.id, host: "127.0.0.1" };
         ensureBotConnection(bots.value[idx]);
+        savedBot = bots.value[idx];
+      } else {
+        savedBot = { ...input, id: input.id, host: "127.0.0.1" };
+        bots.value.push(savedBot);
+        ensureBotConnection(savedBot);
       }
     } else {
       const created: BotConfig = {
@@ -2994,12 +3074,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         host: "127.0.0.1",
       };
       bots.value.push(created);
-      if (!group.value.botIds.includes(created.id)) {
-        group.value.botIds.push(created.id);
+      const shouldAddGroup = options?.addToDefaultGroup !== false;
+      const targetGrp = groups.value[0] || group.value;
+      if (shouldAddGroup && !targetGrp.botIds.includes(created.id)) {
+        targetGrp.botIds.push(created.id);
       }
-      ensureBotConnection(bots.value[bots.value.length - 1]);
+      savedBot = bots.value[bots.value.length - 1];
+      ensureBotConnection(savedBot);
     }
     await saveState();
+    return savedBot;
   }
 
   async function confirmPendingExternalSend(rememberBots: boolean): Promise<void> {
@@ -5673,6 +5757,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     deleteQuickSnippet,
     setCloseToTray,
     setGlobalShortcut,
+    onboardingCompleted,
+    onboardingModalOpen,
+    openOnboardingWizard,
+    dismissOnboardingWizard,
+    importSelectedLocalBots,
     saveProject,
     updateProjectIcon,
     toggleProjectArchive,

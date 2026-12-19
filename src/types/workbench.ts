@@ -538,6 +538,7 @@ export interface PersistedWorkbenchState {
   messageFontSize?: number;
   closeToTray?: boolean;
   globalShortcut?: string;
+  onboardingCompleted?: boolean;
   customPromptPresets?: CustomPromptPreset[];
   quickSnippets?: QuickSnippet[];
   projectModelOverrides?: Record<string, Record<string, string>>;
