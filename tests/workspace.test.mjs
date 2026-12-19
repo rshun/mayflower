@@ -7,7 +7,9 @@ import {
   BUILT_IN_QUICK_SNIPPETS,
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
+  computeRemovedGroupBotIds,
   evaluateTargetContextSync,
+  isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
   pruneGroupBotIds,
@@ -375,4 +377,88 @@ test("BUG-07 & Agy ReadFile source guards remain wired in BotModal.vue, workbenc
   assert.ok(directRustSrc.includes('cmd.arg("--add-dir").arg(dir)'));
   assert.ok(directRustSrc.includes("print_timeout"));
   assert.ok(directRustSrc.includes("is_file_read_tool_blocked"));
+});
+
+test("v0.9.6 residual edge cases: deleted topic liveness, group delete differential bot revocation, and edit-mode quick pill sync", () => {
+  const bots = [
+    { id: "b1", name: "Bot1", avatar: "🤖", color: "#111", host: "127.0.0.1", port: 18791, token: "", enabled: true },
+    { id: "b2", name: "Bot2", avatar: "🤖", color: "#222", host: "127.0.0.1", port: 18792, token: "", enabled: true },
+  ];
+  const groups = [{ id: "g1", name: "G1", botIds: ["b1", "b2"], mode: "mention", maxTurns: 4 }];
+  const aliveReqs = [
+    { chatId: "grp:g1:proj:p1:req:r1" },
+    { chatId: "dm:b1:proj:p_priv:req:r_priv" },
+  ];
+
+  // Residual ①: group topic, private-project topic, and root DM liveness
+  assert.equal(isChatTargetStillAlive({ chatId: "grp:g1:proj:p1:req:r1", requirements: aliveReqs, bots }), true);
+  assert.equal(isChatTargetStillAlive({ chatId: "grp:g1:proj:p1:req:r_deleted", requirements: aliveReqs, bots }), false);
+  assert.equal(isChatTargetStillAlive({ chatId: "dm:b1:proj:p_priv:req:r_priv", requirements: aliveReqs, bots }), true);
+  assert.equal(isChatTargetStillAlive({ chatId: "dm:b1:proj:p_priv:req:r_priv_del", requirements: aliveReqs, bots }), false);
+  assert.equal(isChatTargetStillAlive({ chatId: "dm:b1", requirements: aliveReqs, bots }), true);
+  assert.equal(isChatTargetStillAlive({ chatId: "dm:b_missing", requirements: aliveReqs, bots }), false);
+
+  // When topic was deleted mid-queue, resolveLiveDispatchableBot returns null even if bot & group are alive
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b1",
+      isPrivate: false,
+      targetGroupId: "g1",
+      chatId: "grp:g1:proj:p1:req:r_deleted",
+      requirements: aliveReqs,
+      bots,
+      groups,
+      isOnline: () => true,
+    }),
+    null,
+  );
+  assert.equal(
+    resolveLiveDispatchableBot({
+      botId: "b1",
+      isPrivate: false,
+      targetGroupId: "g1",
+      chatId: "grp:g1:proj:p1:req:r1",
+      requirements: aliveReqs,
+      bots,
+      groups,
+      isOnline: () => true,
+    })?.id,
+    "b1",
+  );
+
+  // Residual ②: computeRemovedGroupBotIds identifies differential bots when deleting/updating a group
+  assert.deepEqual(computeRemovedGroupBotIds(["b1", "b2", "b3", "b2"], ["b1", "b4"]), ["b2", "b3"]);
+  assert.deepEqual(computeRemovedGroupBotIds(["b1"], ["b1", "b2"]), []);
+
+  // Source guards for abortChatExecution, deleteGroup revocation + full resync, and BotModal edit-mode pill sync
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function deleteRequirement[\s\S]*?abortChatExecution\(req\.chatId,\s*req\.groupId\);/,
+    "deleteRequirement must abort active and queued chat executions",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function deleteProject[\s\S]*?abortChatExecution\(req\.chatId,\s*req\.groupId\);/,
+    "deleteProject must abort active and queued chat executions for all project topics",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function deleteGroup[\s\S]*?revokeRemovedLocalBotsFromRequirements\(removedBotIds,\s*migratedReqsBefore,\s*target\.mode\)[\s\S]*?migratedReqIdSet\.has\(r\.id\)/,
+    "deleteGroup must revoke differential local bots and resync all migrated requirements",
+  );
+
+  const botModalSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/BotModal.vue"),
+    "utf8",
+  );
+  assert.match(
+    botModalSrc,
+    /function handleQuickVendorPillClick[\s\S]*?else\s*\{\s*providerChoice\.value = vp\.id as UiProviderChoice;\s*\}/,
+    "editingBot quick pill click must synchronize providerChoice without overwriting custom bot identity",
+  );
+  assert.ok(botModalSrc.includes("syncCompatibleProviderChoiceByUrl("));
 });

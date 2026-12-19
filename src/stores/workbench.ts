@@ -54,7 +54,9 @@ import {
 import {
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
+  computeRemovedGroupBotIds,
   evaluateTargetContextSync,
+  isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
   pruneGroupBotIds,
@@ -399,7 +401,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.5");
+  const appVersion = ref<string>("0.9.6");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1155,7 +1157,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.5").then((ver) => {
+    void getAppVersionNative("0.9.6").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1587,6 +1589,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const p = ev.payload || {};
     const chatId = ev.chat_id || String(p.chat_id || "");
     if (!chatId) return;
+    if (!isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })) {
+      return;
+    }
 
     const senderName = String(p.display_name || bot?.name || botId);
 
@@ -1830,16 +1835,59 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return resolveChatGroupId(chatId, requirements.value, groups.value, group.value.id);
   }
 
+  function evictBotFromChatQueue(botId: string, chatId: string): void {
+    const queue = sequentialQueues.get(chatId);
+    if (queue && queue.botIds.delete(botId)) {
+      const qKey = `${botId}:${chatId}`;
+      if (!apiPending.has(qKey)) {
+        delete progressByKey[qKey];
+      }
+    }
+  }
+
   function evictBotFromSequentialQueues(botId: string, onlyGroupId?: string): void {
-    for (const [cid, queue] of sequentialQueues.entries()) {
+    for (const cid of sequentialQueues.keys()) {
       if (onlyGroupId && resolveGroupIdForChat(cid) !== onlyGroupId) {
         continue;
       }
-      if (queue.botIds.delete(botId)) {
-        const qKey = `${botId}:${cid}`;
-        if (!apiPending.has(qKey)) {
-          delete progressByKey[qKey];
-        }
+      evictBotFromChatQueue(botId, cid);
+    }
+  }
+
+  function abortChatExecution(chatId: string, groupIdForCancel?: string): void {
+    if (!chatId) return;
+    const queue = sequentialQueues.get(chatId);
+    if (queue) {
+      queue.cancelled = true;
+      queue.botIds.clear();
+      sequentialQueues.delete(chatId);
+    }
+    const suffix = `:${chatId}`;
+    for (const key of Array.from(apiPending.keys())) {
+      if (key.endsWith(suffix)) {
+        const bid = key.slice(0, key.length - suffix.length);
+        stopApiTurn(bid, chatId, true);
+      }
+    }
+    for (const [k, prog] of Object.entries(progressByKey)) {
+      if (prog.chatId === chatId) {
+        delete progressByKey[k];
+      }
+    }
+    const isPrivateScope = groupIdForCancel
+      ? groupIdForCancel.startsWith("dm:")
+      : (chatId.startsWith("dm:") && !chatId.startsWith("grp:"));
+    const scopeGroupId = groupIdForCancel ?? resolveGroupIdForChat(chatId);
+    const cancelTargets = isPrivateScope
+      ? bots.value.filter((b) => !b.api && chatId.startsWith(dmChatId(b.id)))
+      : bots.value.filter((b) => {
+          if (b.api) return false;
+          const grp = groups.value.find((g) => g.id === scopeGroupId);
+          return grp ? grp.botIds.includes(b.id) : false;
+        });
+    for (const b of cancelTargets) {
+      if (ensureRuntime(b.id).status === "online") {
+        void connections.get(b.id)?.cancelChat(chatId, !isPrivateScope).catch(() => {});
       }
     }
   }
@@ -2083,7 +2131,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         window.clearTimeout(flushTimer);
         flushTimer = null;
       }
-      if (apiPending.get(key) !== requestId || !messagesByChat[chatId]) return;
+      if (
+        apiPending.get(key) !== requestId ||
+        !messagesByChat[chatId] ||
+        !isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
+      ) {
+        return;
+      }
       await appendAndPersistMessage({
         id: createId("amsg"),
         chatId,
@@ -2612,7 +2666,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             const liveBot = resolveLiveDispatchableBot({
               botId: bot.id,
               isPrivate: privateChat,
-              targetGroupId: fixedTargetGroupId,
+              targetGroupId: privateChat
+                ? null
+                : (resolveGroupIdForChat(target.chatId) ?? fixedTargetGroupId),
+              chatId: target.chatId,
+              requirements: requirements.value,
               bots: bots.value,
               groups: groups.value,
               isOnline: (id) => ensureRuntime(id).status === "online",
@@ -4238,6 +4296,41 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return newGrp;
   }
 
+  async function revokeRemovedLocalBotsFromRequirements(
+    removedBotIds: ReadonlyArray<string>,
+    targetReqs: ReadonlyArray<Pick<RequirementItem, "chatId">>,
+    groupMode: DefaultGroupConfig["mode"],
+  ): Promise<void> {
+    if (removedBotIds.length === 0 || targetReqs.length === 0) return;
+    const revokeTasks: Array<Promise<unknown>> = [];
+    for (const removedId of removedBotIds) {
+      const removedBot = bots.value.find((b) => b.id === removedId);
+      if (!removedBot || removedBot.api || ensureRuntime(removedId).status !== "online") {
+        continue;
+      }
+      const conn = connections.get(removedId);
+      if (!conn) continue;
+      for (const r of targetReqs) {
+        revokeTasks.push(
+          conn.syncContext(r.chatId, {
+            project_id: "",
+            project_name: "",
+            work_dir: "",
+            background: "",
+            write_dirs: [],
+            is_group: true,
+            group_member: false,
+            group_enabled: true,
+            group_mode: groupMode,
+          }),
+        );
+      }
+    }
+    if (revokeTasks.length > 0) {
+      await Promise.allSettled(revokeTasks);
+    }
+  }
+
   async function updateGroupSettings(
     patch: { name?: string; botIds: string[] },
     groupId?: string,
@@ -4248,7 +4341,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const current = groups.value[idx];
     const validIds = new Set(bots.value.map((b) => b.id));
     const nextBotIds = patch.botIds.filter((id) => validIds.has(id));
-    const removedBotIds = current.botIds.filter((id) => !nextBotIds.includes(id));
+    const removedBotIds = computeRemovedGroupBotIds(current.botIds, nextBotIds);
     const cleanName = patch.name?.trim();
     groups.value[idx] = {
       ...current,
@@ -4263,33 +4356,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     // Notify removed online local agent-bots with a minimal sanitized revocation payload (no project data)
     if (removedBotIds.length > 0) {
       const groupReqs = requirements.value.filter((r) => r.groupId === gid);
-      const revokeTasks: Array<Promise<unknown>> = [];
-      for (const removedId of removedBotIds) {
-        const removedBot = bots.value.find((b) => b.id === removedId);
-        if (!removedBot || removedBot.api || ensureRuntime(removedId).status !== "online") {
-          continue;
-        }
-        const conn = connections.get(removedId);
-        if (!conn) continue;
-        for (const r of groupReqs) {
-          revokeTasks.push(
-            conn.syncContext(r.chatId, {
-              project_id: "",
-              project_name: "",
-              work_dir: "",
-              background: "",
-              write_dirs: [],
-              is_group: true,
-              group_member: false,
-              group_enabled: true,
-              group_mode: current.mode,
-            }),
-          );
-        }
-      }
-      if (revokeTasks.length > 0) {
-        await Promise.allSettled(revokeTasks);
-      }
+      await revokeRemovedLocalBotsFromRequirements(removedBotIds, groupReqs, current.mode);
     }
 
     if (activeRequirement.value && activeRequirement.value.groupId === gid) {
@@ -4305,8 +4372,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const target = groups.value.find((g) => g.id === groupId);
     if (!target) return false;
     const remaining = groups.value.filter((g) => g.id !== groupId);
-    const fallbackGroupId = remaining[0]?.id ?? "default";
-    const fallbackGroupName = remaining[0]?.name ?? "默认群组";
+    const fallbackGroup = remaining[0];
+    const fallbackGroupId = fallbackGroup?.id ?? "default";
+    const fallbackGroupName = fallbackGroup?.name ?? "默认群组";
+    const migratedReqsBefore = requirements.value.filter((r) => r.groupId === groupId);
+    const removedBotIds = computeRemovedGroupBotIds(target.botIds, fallbackGroup?.botIds ?? []);
+
+    for (const removedId of removedBotIds) {
+      for (const r of migratedReqsBefore) {
+        evictBotFromChatQueue(removedId, r.chatId);
+        stopApiTurn(removedId, r.chatId, true);
+      }
+    }
+
     projects.value = projects.value.map((p) =>
       p.groupId === groupId ? { ...p, groupId: fallbackGroupId } : p,
     );
@@ -4328,9 +4406,15 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       activeGroupScope.value = fallbackGroupId;
     }
     await saveState();
-    if (activeTarget.value?.kind === "requirement" && activeTarget.value.groupId === fallbackGroupId) {
-      void syncRequirementContext(activeTarget.value.requirementId);
+
+    await revokeRemovedLocalBotsFromRequirements(removedBotIds, migratedReqsBefore, target.mode);
+    const migratedReqIdSet = new Set(migratedReqsBefore.map((r) => r.id));
+    for (const r of requirements.value) {
+      if (migratedReqIdSet.has(r.id)) {
+        void syncRequirementContext(r.id);
+      }
     }
+
     showToast(`🗑 已删除群组「${target.name}」（原有项目已保留至「${fallbackGroupName}」）`);
     return true;
   }
@@ -5237,17 +5321,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const now = new Date().toISOString();
     deletedRequirementTombstones[requirementId] = now;
 
+    abortChatExecution(req.chatId, req.groupId);
     requirements.value = requirements.value.filter((r) => r.id !== requirementId);
     delete messagesByChat[req.chatId];
     delete unreadByChat[req.chatId];
     delete cancelPhaseByChat[req.chatId];
+    delete chatSystemPrompts[req.chatId];
+    delete includeProjectBgByChat[req.chatId];
+    delete shareGroupContextByChat[req.chatId];
+    delete peerReplyPolicyByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
-    for (const [k, prog] of Object.entries(progressByKey)) {
-      if (prog.chatId === req.chatId) {
-        delete progressByKey[k];
-      }
-    }
     if (projectLocks[req.projectId]?.requirement_id === req.id) {
       await releaseProjectWriteLock(req.projectId, req.id);
       delete projectLocks[req.projectId];
@@ -5276,6 +5360,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete localProjectPaths[projectId];
 
     const projReqs = requirements.value.filter((r) => r.projectId === projectId);
+    for (const req of projReqs) {
+      abortChatExecution(req.chatId, req.groupId);
+    }
     projects.value = projects.value.filter((p) => p.id !== projectId);
     requirements.value = requirements.value.filter((r) => r.projectId !== projectId);
 
@@ -5291,13 +5378,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       delete messagesByChat[req.chatId];
       delete unreadByChat[req.chatId];
       delete cancelPhaseByChat[req.chatId];
+      delete chatSystemPrompts[req.chatId];
+      delete includeProjectBgByChat[req.chatId];
+      delete shareGroupContextByChat[req.chatId];
+      delete peerReplyPolicyByChat[req.chatId];
       delete topicModelOverrides[req.chatId];
       delete topicReasoningOverrides[req.chatId];
-      for (const [k, prog] of Object.entries(progressByKey)) {
-        if (prog.chatId === req.chatId) {
-          delete progressByKey[k];
-        }
-      }
       await deletePersistedMessagesForChat(req.chatId);
       deletedRequirementTombstones[req.id] = now;
     }

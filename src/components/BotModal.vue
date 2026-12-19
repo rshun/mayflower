@@ -178,6 +178,21 @@ function applyCompatibleVendorPreset(preset: OnboardingCloudPreset): void {
   authMode.value = "stored";
 }
 
+function syncCompatibleProviderChoiceByUrl(url: string): void {
+  if (mode.value !== "compatible") return;
+  const matched = findCompatibleVendorPresetByUrl(url);
+  providerChoice.value = matched ? (matched.id as UiProviderChoice) : "compatible";
+}
+
+function handleQuickVendorPillClick(vp: OnboardingCloudPreset): void {
+  baseUrl.value = vp.baseUrl || "";
+  if (!props.editingBot) {
+    applyCompatibleVendorPreset(vp);
+  } else {
+    providerChoice.value = vp.id as UiProviderChoice;
+  }
+}
+
 function handleProviderChoiceChange(): void {
   const vendor = COMPATIBLE_VENDOR_PRESETS.find((p) => p.id === providerChoice.value);
   if (vendor) {
@@ -743,6 +758,7 @@ async function handleDelete(): Promise<void> {
                       ? 'http://127.0.0.1:1234/v1'
                       : 'https://api.example.com/v1'
               "
+              @input="syncCompatibleProviderChoiceByUrl(baseUrl)"
             />
             <div v-if="mode === 'compatible'" class="mf-quick-url-pills">
               <span class="mf-muted">{{ t("bot.quickEndpointLabel") }}</span>
@@ -751,11 +767,8 @@ async function handleDelete(): Promise<void> {
                 :key="vp.id"
                 type="button"
                 class="mf-mini-btn"
-                :class="{ primary: baseUrl.trim() === vp.baseUrl }"
-                @click="
-                  baseUrl = vp.baseUrl || '';
-                  if (!editingBot) applyCompatibleVendorPreset(vp);
-                "
+                :class="{ primary: findCompatibleVendorPresetByUrl(baseUrl)?.id === vp.id }"
+                @click="handleQuickVendorPillClick(vp)"
               >
                 {{ vp.avatar }} {{ vp.name }}
               </button>
@@ -771,7 +784,10 @@ async function handleDelete(): Promise<void> {
                   type="button"
                   class="mf-mini-btn"
                   :class="{ primary: baseUrl.trim() === alt.url }"
-                  @click="baseUrl = alt.url"
+                  @click="
+                    baseUrl = alt.url;
+                    syncCompatibleProviderChoiceByUrl(alt.url);
+                  "
                 >
                   {{ alt.label }}
                 </button>
