@@ -3975,7 +3975,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       isOnline: (id) => ensureRuntime(id).status === "online",
       requireApiBot: true,
     });
-    if (!dispatchCheck.ok || !dispatchCheck.bot.api) {
+    if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "wrong_bot_kind") {
         showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
       } else if (dispatchCheck.reason === "not_member") {
@@ -3994,6 +3994,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false };
     }
     const writerBot = dispatchCheck.bot;
+    const writerApi = writerBot.api;
+    if (!writerApi) {
+      showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+      return { ok: false };
+    }
 
     const fullList = (messagesByChat[params.chatId] || []).filter((m) => !m.deletedAt);
     const { anchorIndex, anchorSummary } = findActiveContextAnchor(fullList);
@@ -4051,8 +4056,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const resolvedModel = resolveBotModelForChat(writerBot, params.chatId, proj?.id);
     const resolvedEffort = resolveBotReasoningForChat(writerBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...writerBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-      : { ...writerBot.api, reasoningEffort: resolvedEffort.effort };
+      ? { ...writerApi, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...writerApi, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildMeetingReportPrompt({
       mode: params.mode,
@@ -5574,7 +5579,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       isOnline: (id) => ensureRuntime(id).status === "online",
       requireApiBot: true,
     });
-    if (!dispatchCheck.ok || !dispatchCheck.bot.api) {
+    if (!dispatchCheck.ok) {
       if (dispatchCheck.reason === "wrong_bot_kind") {
         showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
       } else if (dispatchCheck.reason === "not_member") {
@@ -5593,6 +5598,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       return { ok: false };
     }
     const judgeBot = dispatchCheck.bot;
+    const judgeApi = judgeBot.api;
+    if (!judgeApi) {
+      showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+      return { ok: false };
+    }
 
     const peerNames = Array.from(
       new Set(
@@ -5627,8 +5637,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const resolvedModel = resolveBotModelForChat(judgeBot, params.chatId, proj?.id);
     const resolvedEffort = resolveBotReasoningForChat(judgeBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...judgeBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-      : { ...judgeBot.api, reasoningEffort: resolvedEffort.effort };
+      ? { ...judgeApi, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...judgeApi, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildJudgeVerdictPrompt(
       params.triggerUserText,

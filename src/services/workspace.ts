@@ -1,6 +1,7 @@
 import type {
   ActiveChatTarget,
   ActiveProgress,
+  ApiProfile,
   BotConfig,
   ChatMessage,
   DefaultGroupConfig,
