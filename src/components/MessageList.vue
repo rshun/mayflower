@@ -757,7 +757,10 @@ onBeforeUnmount(() => {
         {{ t("app.emptySubtitle") }}
       </div>
       <div class="mf-empty-actions">
-        <button type="button" class="mf-btn primary" @click="emit('open-bot-modal')">
+        <button type="button" class="mf-btn primary" @click="store.openOnboardingWizard()">
+          {{ t("onboard.openBtn") }}
+        </button>
+        <button type="button" class="mf-btn" @click="emit('open-bot-modal')">
           {{ t("app.addBot") }}
         </button>
         <button type="button" class="mf-btn" @click="emit('open-project-modal')">

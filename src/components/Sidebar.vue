@@ -461,6 +461,14 @@ function statusBadgeLabel(status: RequirementStatus): string {
           <button
             type="button"
             class="mf-mini-btn"
+            :title="t('onboard.sidebarBtnTitle')"
+            @click="store.openOnboardingWizard()"
+          >
+            {{ t("onboard.sidebarBtn") }}
+          </button>
+          <button
+            type="button"
+            class="mf-mini-btn"
             :disabled="scanningBots"
             :title="t('sidebar.scanLocalBotsTitle')"
             @click="handleScanLocalBots"
