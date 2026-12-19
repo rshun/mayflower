@@ -32,7 +32,7 @@ const { t } = useI18n();
 const scanning = ref(false);
 const saving = ref(false);
 const errorMsg = ref("");
-const addToDefaultGroup = ref(true);
+const addToDefaultGroup = ref(false);
 
 const cliInstalled = reactive<Record<string, boolean>>({});
 const cliChecked = reactive<Record<string, boolean>>({});
@@ -61,7 +61,7 @@ const cloudDrafts = reactive<Record<string, CloudDraftState>>({});
 
 function initCloudDrafts(): void {
   for (const preset of ONBOARDING_CLOUD_PRESETS) {
-    cloudDrafts[preset.provider] = {
+    cloudDrafts[preset.id] = {
       checked: false,
       envAvailable: false,
       authMode: "stored",
@@ -84,8 +84,14 @@ function isLocalSvcAdded(provider: "ollama" | "lmstudio"): boolean {
 }
 
 function isCloudAdded(preset: OnboardingCloudPreset): boolean {
-  const draft = cloudDrafts[preset.provider];
-  return isProviderAlreadyAdded(preset.provider, store.bots, draft?.baseUrl || preset.baseUrl);
+  const draft = cloudDrafts[preset.id];
+  const altUrls = preset.altBaseUrls?.map((a) => a.url);
+  return isProviderAlreadyAdded(
+    preset.provider,
+    store.bots,
+    draft?.baseUrl || preset.baseUrl,
+    altUrls,
+  );
 }
 
 function isAgentInstanceAdded(inst: DiscoveredLocalBot): boolean {
@@ -155,7 +161,7 @@ async function runEnvironmentScan(): Promise<void> {
 
   const cloudEnvTask = Promise.all(
     ONBOARDING_CLOUD_PRESETS.map(async (preset) => {
-      const draft = cloudDrafts[preset.provider];
+      const draft = cloudDrafts[preset.id];
       if (!draft || !tauri) return;
       try {
         await checkApiProfile({
@@ -189,22 +195,22 @@ watch(
   (isOpen) => {
     if (!isOpen) {
       for (const preset of ONBOARDING_CLOUD_PRESETS) {
-        if (cloudDrafts[preset.provider]) {
-          cloudDrafts[preset.provider].apiKey = "";
+        if (cloudDrafts[preset.id]) {
+          cloudDrafts[preset.id].apiKey = "";
         }
       }
       errorMsg.value = "";
       return;
     }
     initCloudDrafts();
-    addToDefaultGroup.value = true;
+    addToDefaultGroup.value = false;
     void runEnvironmentScan();
   },
   { immediate: true },
 );
 
-function onCloudKeyInput(provider: string): void {
-  const draft = cloudDrafts[provider];
+function onCloudKeyInput(presetId: string): void {
+  const draft = cloudDrafts[presetId];
   if (!draft) return;
   if (draft.apiKey.trim().length > 0) {
     draft.authMode = "stored";
@@ -235,7 +241,7 @@ const selectedCount = computed(() => {
     }
   }
   for (const preset of ONBOARDING_CLOUD_PRESETS) {
-    const draft = cloudDrafts[preset.provider];
+    const draft = cloudDrafts[preset.id];
     if (draft?.checked && !isCloudAdded(preset)) {
       count += 1;
     }
@@ -262,7 +268,7 @@ async function handleConfirm(): Promise<void> {
 
   // Validate selected cloud presets first before mutating state
   for (const preset of ONBOARDING_CLOUD_PRESETS) {
-    const draft = cloudDrafts[preset.provider];
+    const draft = cloudDrafts[preset.id];
     if (!draft?.checked || isCloudAdded(preset)) continue;
     const displayName = draft.name.trim() || preset.name;
     if (!draft.model.trim() || (preset.provider === "compatible" && !draft.baseUrl.trim())) {
@@ -359,12 +365,14 @@ async function handleConfirm(): Promise<void> {
 
     // 4. Cloud API cards
     for (const preset of ONBOARDING_CLOUD_PRESETS) {
-      const draft = cloudDrafts[preset.provider];
+      const draft = cloudDrafts[preset.id];
       if (!draft?.checked || isCloudAdded(preset)) continue;
 
       const cleanName = draft.name.trim() || preset.name;
       const handle = dedupeBotHandle(
-        preset.provider === "compatible" ? cleanName : preset.handle,
+        preset.id === "openai" && cleanName.toLowerCase() !== "openai"
+          ? cleanName
+          : preset.handle,
         usedHandles,
       );
       usedHandles.add(handle);
@@ -584,17 +592,17 @@ async function handleConfirm(): Promise<void> {
           <div class="mf-onboard-cloud-list">
             <div
               v-for="preset in ONBOARDING_CLOUD_PRESETS"
-              :key="preset.provider"
+              :key="preset.id"
               class="mf-onboard-cloud-card"
               :class="{
-                selected: cloudDrafts[preset.provider]?.checked && !isCloudAdded(preset),
+                selected: cloudDrafts[preset.id]?.checked && !isCloudAdded(preset),
                 disabled: isCloudAdded(preset),
               }"
             >
               <div class="mf-onboard-cloud-head">
                 <label class="mf-onboard-card-top">
                   <input
-                    v-model="cloudDrafts[preset.provider].checked"
+                    v-model="cloudDrafts[preset.id].checked"
                     type="checkbox"
                     :disabled="isCloudAdded(preset)"
                   />
@@ -605,72 +613,83 @@ async function handleConfirm(): Promise<void> {
                     <div class="mf-onboard-card-name">{{ preset.name }}</div>
                     <div
                       class="mf-onboard-status"
-                      :class="{ ok: cloudDrafts[preset.provider]?.envAvailable || isCloudAdded(preset) }"
+                      :class="{ ok: cloudDrafts[preset.id]?.envAvailable || isCloudAdded(preset) }"
                     >
                       <template v-if="isCloudAdded(preset)">
                         {{ t("onboard.alreadyAdded") }}
                       </template>
-                      <template v-else-if="cloudDrafts[preset.provider]?.envAvailable">
+                      <template v-else-if="cloudDrafts[preset.id]?.envAvailable">
                         {{ t("onboard.envDetected", { env: preset.keyEnv }) }}
                       </template>
                       <template v-else>
-                        {{ preset.defaultModel }}
+                        {{ cloudDrafts[preset.id]?.baseUrl || preset.defaultModel }}
                       </template>
                     </div>
                   </div>
                 </label>
 
-                <div
-                  v-if="cloudDrafts[preset.provider]?.envAvailable && !isCloudAdded(preset)"
-                  class="mf-onboard-auth-switch"
-                >
-                  <button
-                    type="button"
-                    class="mf-mini-btn"
-                    :class="{ primary: cloudDrafts[preset.provider].authMode === 'env' }"
-                    @click="
-                      cloudDrafts[preset.provider].authMode = 'env';
-                      cloudDrafts[preset.provider].checked = true;
-                    "
-                  >
-                    {{ t("onboard.useEnvMode", { env: preset.keyEnv }) }}
-                  </button>
-                  <button
-                    type="button"
-                    class="mf-mini-btn"
-                    :class="{ primary: cloudDrafts[preset.provider].authMode === 'stored' }"
-                    @click="cloudDrafts[preset.provider].authMode = 'stored'"
-                  >
-                    {{ t("onboard.useStoredKey") }}
-                  </button>
+                <div class="mf-onboard-auth-switch">
+                  <template v-if="preset.altBaseUrls && !isCloudAdded(preset)">
+                    <button
+                      v-for="alt in preset.altBaseUrls"
+                      :key="alt.url"
+                      type="button"
+                      class="mf-mini-btn"
+                      :class="{ primary: cloudDrafts[preset.id].baseUrl === alt.url }"
+                      @click="cloudDrafts[preset.id].baseUrl = alt.url"
+                    >
+                      {{ alt.label }}
+                    </button>
+                  </template>
+                  <template v-if="cloudDrafts[preset.id]?.envAvailable && !isCloudAdded(preset)">
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      :class="{ primary: cloudDrafts[preset.id].authMode === 'env' }"
+                      @click="
+                        cloudDrafts[preset.id].authMode = 'env';
+                        cloudDrafts[preset.id].checked = true;
+                      "
+                    >
+                      {{ t("onboard.useEnvMode", { env: preset.keyEnv }) }}
+                    </button>
+                    <button
+                      type="button"
+                      class="mf-mini-btn"
+                      :class="{ primary: cloudDrafts[preset.id].authMode === 'stored' }"
+                      @click="cloudDrafts[preset.id].authMode = 'stored'"
+                    >
+                      {{ t("onboard.useStoredKey") }}
+                    </button>
+                  </template>
                 </div>
               </div>
 
               <div v-if="!isCloudAdded(preset)" class="mf-onboard-cloud-fields">
                 <input
-                  v-if="cloudDrafts[preset.provider].authMode === 'stored'"
-                  v-model="cloudDrafts[preset.provider].apiKey"
+                  v-if="cloudDrafts[preset.id].authMode === 'stored'"
+                  v-model="cloudDrafts[preset.id].apiKey"
                   type="password"
                   autocomplete="off"
                   class="mf-input"
                   :placeholder="t('onboard.apiKeyPlaceholder')"
-                  @input="onCloudKeyInput(preset.provider)"
+                  @input="onCloudKeyInput(preset.id)"
                 />
                 <div v-if="preset.provider === 'compatible'" class="mf-onboard-compat-row">
                   <input
-                    v-model="cloudDrafts[preset.provider].name"
+                    v-model="cloudDrafts[preset.id].name"
                     type="text"
                     class="mf-input"
                     :placeholder="t('onboard.customNamePlaceholder')"
                   />
                   <input
-                    v-model="cloudDrafts[preset.provider].baseUrl"
+                    v-model="cloudDrafts[preset.id].baseUrl"
                     type="text"
                     class="mf-input"
                     :placeholder="t('onboard.baseUrlPlaceholder')"
                   />
                   <input
-                    v-model="cloudDrafts[preset.provider].model"
+                    v-model="cloudDrafts[preset.id].model"
                     type="text"
                     class="mf-input"
                     :placeholder="t('onboard.modelPlaceholder')"

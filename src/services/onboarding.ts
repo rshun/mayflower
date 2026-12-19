@@ -14,6 +14,7 @@ export interface OnboardingCliPreset {
 }
 
 export interface OnboardingCloudPreset {
+  id: "deepseek" | "anthropic" | "kimi" | "google" | "qwen" | "glm" | "minimax" | "openai";
   provider: "deepseek" | "anthropic" | "compatible";
   name: string;
   avatar: string;
@@ -22,6 +23,7 @@ export interface OnboardingCloudPreset {
   defaultModel: string;
   keyEnv: string;
   baseUrl?: string;
+  altBaseUrls?: { label: string; url: string }[];
 }
 
 export const ONBOARDING_CLI_PRESETS: OnboardingCliPreset[] = [
@@ -58,6 +60,7 @@ export const ONBOARDING_CLI_PRESETS: OnboardingCliPreset[] = [
 
 export const ONBOARDING_CLOUD_PRESETS: OnboardingCloudPreset[] = [
   {
+    id: "deepseek",
     provider: "deepseek",
     name: "DeepSeek",
     avatar: "🐋",
@@ -67,6 +70,7 @@ export const ONBOARDING_CLOUD_PRESETS: OnboardingCloudPreset[] = [
     keyEnv: "DEEPSEEK_API_KEY",
   },
   {
+    id: "anthropic",
     provider: "anthropic",
     name: "Claude",
     avatar: "🧠",
@@ -77,6 +81,74 @@ export const ONBOARDING_CLOUD_PRESETS: OnboardingCloudPreset[] = [
     baseUrl: "https://api.anthropic.com",
   },
   {
+    id: "kimi",
+    provider: "compatible",
+    name: "Kimi",
+    avatar: "🌙",
+    color: "#2563eb",
+    handle: "kimi",
+    defaultModel: "moonshot-v1-auto",
+    keyEnv: "MOONSHOT_API_KEY",
+    baseUrl: "https://api.moonshot.cn/v1",
+    altBaseUrls: [
+      { label: "CN (.cn)", url: "https://api.moonshot.cn/v1" },
+      { label: "Global (.ai)", url: "https://api.moonshot.ai/v1" },
+    ],
+  },
+  {
+    id: "google",
+    provider: "compatible",
+    name: "Google Gemini",
+    avatar: "♊",
+    color: "#4285f4",
+    handle: "gemini",
+    defaultModel: "gemini-2.5-flash",
+    keyEnv: "GEMINI_API_KEY",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
+  {
+    id: "qwen",
+    provider: "compatible",
+    name: "千问 Qwen",
+    avatar: "☁️",
+    color: "#6366f1",
+    handle: "qwen",
+    defaultModel: "qwen-plus",
+    keyEnv: "DASHSCOPE_API_KEY",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    altBaseUrls: [
+      { label: "CN", url: "https://dashscope.aliyuncs.com/compatible-mode/v1" },
+      { label: "Intl", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" },
+    ],
+  },
+  {
+    id: "glm",
+    provider: "compatible",
+    name: "GLM",
+    avatar: "🔮",
+    color: "#3b82f6",
+    handle: "glm",
+    defaultModel: "glm-4-plus",
+    keyEnv: "ZHIPU_API_KEY",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+  },
+  {
+    id: "minimax",
+    provider: "compatible",
+    name: "MiniMax",
+    avatar: "🐚",
+    color: "#ec4899",
+    handle: "minimax",
+    defaultModel: "MiniMax-M2",
+    keyEnv: "MINIMAX_API_KEY",
+    baseUrl: "https://api.minimaxi.com/v1",
+    altBaseUrls: [
+      { label: "CN (minimaxi.com)", url: "https://api.minimaxi.com/v1" },
+      { label: "Global (minimax.io)", url: "https://api.minimax.io/v1" },
+    ],
+  },
+  {
+    id: "openai",
     provider: "compatible",
     name: "OpenAI",
     avatar: "🤖",
@@ -87,6 +159,23 @@ export const ONBOARDING_CLOUD_PRESETS: OnboardingCloudPreset[] = [
     baseUrl: "https://api.openai.com/v1",
   },
 ];
+
+export const COMPATIBLE_VENDOR_PRESETS: OnboardingCloudPreset[] = ONBOARDING_CLOUD_PRESETS.filter(
+  (p) => p.provider === "compatible",
+);
+
+export function findCompatibleVendorPresetByUrl(
+  baseUrl?: string | null,
+): OnboardingCloudPreset | undefined {
+  const clean = (baseUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+  if (!clean) return undefined;
+  return COMPATIBLE_VENDOR_PRESETS.find((p) => {
+    if ((p.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase() === clean) return true;
+    return Boolean(
+      p.altBaseUrls?.some((alt) => alt.url.trim().replace(/\/+$/, "").toLowerCase() === clean),
+    );
+  });
+}
 
 export function shouldAutoOpenOnboarding(input: {
   botsCount: number;
@@ -119,12 +208,22 @@ export function isProviderAlreadyAdded(
   provider: ApiProfile["provider"],
   existingBots: BotConfig[],
   baseUrl?: string,
+  altUrls?: string[],
 ): boolean {
-  const cleanUrl = (baseUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+  const candidates = new Set<string>();
+  if (baseUrl?.trim()) {
+    candidates.add(baseUrl.trim().replace(/\/+$/, "").toLowerCase());
+  }
+  for (const alt of altUrls || []) {
+    if (alt.trim()) {
+      candidates.add(alt.trim().replace(/\/+$/, "").toLowerCase());
+    }
+  }
   return existingBots.some((b) => {
     if (!b.api || b.api.provider !== provider) return false;
-    if (provider === "compatible" && cleanUrl) {
-      return (b.api.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase() === cleanUrl;
+    if (provider === "compatible" && candidates.size > 0) {
+      const existingUrl = (b.api.baseUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+      return candidates.has(existingUrl);
     }
     return true;
   });

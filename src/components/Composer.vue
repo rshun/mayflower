@@ -1024,11 +1024,81 @@ function handleOutsideMouseDown(ev: MouseEvent): void {
   }
 }
 
+const COMPOSER_HEIGHT_STORAGE_KEY = "mayflower_composer_height";
+const COMPOSER_MIN_HEIGHT = 48;
+const COMPOSER_MAX_HEIGHT = 540;
+
+function readInitialComposerHeight(): number | null {
+  if (typeof window === "undefined") return null;
+  const raw = Number(window.localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY));
+  if (!Number.isFinite(raw) || raw < COMPOSER_MIN_HEIGHT) return null;
+  return Math.min(COMPOSER_MAX_HEIGHT, Math.round(raw));
+}
+
+const composerHeight = ref<number | null>(readInitialComposerHeight());
+const isResizingComposer = ref(false);
+let composerResizeStartY = 0;
+let composerResizeStartHeight = 76;
+
+function onComposerResizeMove(ev: MouseEvent): void {
+  if (!isResizingComposer.value) return;
+  const deltaY = composerResizeStartY - ev.clientY;
+  const viewportCap =
+    typeof window !== "undefined"
+      ? Math.max(160, Math.min(COMPOSER_MAX_HEIGHT, Math.round(window.innerHeight * 0.62)))
+      : COMPOSER_MAX_HEIGHT;
+  const next = Math.max(
+    COMPOSER_MIN_HEIGHT,
+    Math.min(viewportCap, Math.round(composerResizeStartHeight + deltaY)),
+  );
+  composerHeight.value = next;
+}
+
+function stopComposerResize(): void {
+  if (!isResizingComposer.value) return;
+  isResizingComposer.value = false;
+  if (typeof document !== "undefined") {
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("mousemove", onComposerResizeMove);
+    window.removeEventListener("mouseup", stopComposerResize);
+    if (composerHeight.value !== null) {
+      window.localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, String(composerHeight.value));
+    }
+  }
+}
+
+function startComposerResize(ev: MouseEvent): void {
+  ev.preventDefault();
+  isResizingComposer.value = true;
+  composerResizeStartY = ev.clientY;
+  composerResizeStartHeight =
+    composerHeight.value ?? textareaRef.value?.getBoundingClientRect().height ?? 72;
+  if (typeof document !== "undefined") {
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ns-resize";
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("mousemove", onComposerResizeMove);
+    window.addEventListener("mouseup", stopComposerResize);
+  }
+}
+
+function resetComposerHeight(): void {
+  composerHeight.value = null;
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem(COMPOSER_HEIGHT_STORAGE_KEY);
+  }
+}
+
 onMounted(() => {
   document.addEventListener("mousedown", handleOutsideMouseDown);
 });
 
 onBeforeUnmount(() => {
+  stopComposerResize();
   document.removeEventListener("mousedown", handleOutsideMouseDown);
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
@@ -1050,6 +1120,15 @@ onBeforeUnmount(() => {
     @dragleave.self="isDragging = false"
     @drop.prevent="handleDrop"
   >
+    <div
+      class="mf-composer-resizer"
+      :class="{ dragging: isResizingComposer }"
+      :title="t('composer.resizeTitle')"
+      @mousedown="startComposerResize"
+      @dblclick="resetComposerHeight"
+    >
+      <span class="mf-composer-resizer-grip" />
+    </div>
     <!-- Lock conflict override prompt -->
     <div v-if="store.lockConflictNotice" class="mf-lock-conflict-bar">
       <span>
@@ -1517,6 +1596,11 @@ onBeforeUnmount(() => {
         ref="textareaRef"
         v-model="inputText"
         class="mf-textarea"
+        :style="
+          composerHeight !== null
+            ? { height: `${composerHeight}px`, maxHeight: `${composerHeight}px` }
+            : undefined
+        "
         rows="2"
         :placeholder="composerPlaceholderText"
         @compositionstart="handleCompositionStart"
