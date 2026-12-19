@@ -1,4 +1,4 @@
-import { dedupeAttachmentBlocksInTurns, type ApiTurnPayload } from "./apiChat.ts";
+import { isSupportedImageFile, dedupeAttachmentBlocksInTurns, type ApiTurnPayload } from "./apiChat.ts";
 import type {
   ApiImageInput,
   ChatMessage,
@@ -68,6 +68,9 @@ export interface ContextPlanResult {
   turns: ApiTurnPayload[];
   breakdown: ContextBreakdown;
   anchorMessageId?: string;
+  cutoffMissing?: boolean;
+  cutoffTargetMismatch?: boolean;
+  targetUserMessageId?: string;
 }
 
 export function estimateTextTokens(text: string): number {
@@ -235,6 +238,24 @@ function resolveQuoteText(opts: {
   return rq.excerpt ? `引用 ${sender}：\n${rq.excerpt}` : "";
 }
 
+export function restorePromptImages(msg: ChatMessage): ApiImageInput[] | null {
+  const images: ApiImageInput[] = [];
+  for (const att of msg.attachments ?? []) {
+    if (!att.is_image) continue;
+    const cleanMime = (att.mime || "").trim().toLowerCase();
+    if (!isSupportedImageFile(cleanMime) || images.length >= 3) return null;
+    const rawUrl = (att.url || "").trim();
+    const match = rawUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
+    if (!match || match[1].trim().toLowerCase() !== cleanMime) return null;
+    const dataBase64 = match[2].replace(/\s+/g, "");
+    if (!dataBase64 || dataBase64.length > 5592408 || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)) {
+      return null;
+    }
+    images.push({ mime: cleanMime, dataBase64, name: att.name });
+  }
+  return images;
+}
+
 export function buildContextPlan(
   history: readonly ChatMessage[],
   botId: string,
@@ -249,14 +270,23 @@ export function buildContextPlan(
     budgetPreset?: ContextBudgetPreset;
     draftMessage?: DraftComposerContextInput;
     cutoffMessageId?: string;
+    allowCutoffTargetWithoutRecipient?: boolean;
   },
 ): ContextPlanResult {
   const scopedBase = history.filter((msg) => msg.chatId === chatId && !msg.deletedAt);
   let scoped = [...scopedBase];
-  if (opts?.cutoffMessageId) {
-    const cutoffIdx = scopedBase.findIndex((m) => m.id === opts.cutoffMessageId);
+  const hasExplicitCutoff = opts?.cutoffMessageId !== undefined;
+  const cleanCutoffId = hasExplicitCutoff ? opts!.cutoffMessageId!.trim() : "";
+  let cutoffMissing = false;
+  if (hasExplicitCutoff) {
+    const cutoffIdx = cleanCutoffId
+      ? scopedBase.findIndex((m) => m.id === cleanCutoffId)
+      : -1;
     if (cutoffIdx >= 0) {
       scoped = scopedBase.slice(0, cutoffIdx + 1);
+    } else {
+      cutoffMissing = true;
+      scoped = [];
     }
   }
 
@@ -273,26 +303,43 @@ export function buildContextPlan(
     });
   }
 
-  const msgById = new Map<string, ChatMessage>();
-  const triggerPromptByBotMsgId = new Map<string, string>();
-  let latestUserPrompt = "";
-  for (const m of scoped) {
-    if (m.id) msgById.set(m.id, m);
-    if (m.kind === "context_divider") {
-      latestUserPrompt = "";
-      continue;
-    }
-    if (m.senderType === "user" && m.text.trim()) {
-      latestUserPrompt = singleLineExcerpt(m.text, 400);
-    } else if (m.senderType === "bot" && m.id && latestUserPrompt) {
-      triggerPromptByBotMsgId.set(m.id, latestUserPrompt);
-    }
-  }
-
+  const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
   const { anchorIndex, anchorSummary, anchorMessage } = findActiveContextAnchor(scoped);
   const sliceAfterAnchor = scoped.slice(anchorIndex + 1);
 
-  const shareGroup = Boolean(opts?.shareGroupContext) && !opts?.isPrivate;
+  const msgById = new Map<string, ChatMessage>();
+  for (const m of scoped) {
+    if (m.id) {
+      msgById.set(m.id, m);
+    }
+  }
+
+  // Only associate trigger prompts within the active post-anchor window so
+  // quoting a pre-divider reply never drags pre-divider prompts into a new context,
+  // while non-anchor report cards (useAsContextAnchor=false) preserve continuity.
+  const triggerPromptByBotMsgId = new Map<string, string>();
+  const promptsInContext = new Map<string, ChatMessage>();
+  let latestUserPrompt: ChatMessage | undefined;
+  for (const m of sliceAfterAnchor) {
+    if (m.kind === "context_divider") continue;
+    if (m.senderType === "user") {
+      promptsInContext.set(m.id, m);
+      latestUserPrompt = m;
+    } else if (m.senderType === "bot" && m.id) {
+      // Quoting a reply does not grant access to the question behind it.
+      const prompt = m.triggerMessageId ? promptsInContext.get(m.triggerMessageId) : latestUserPrompt;
+      if (
+        prompt?.senderType === "user" &&
+        !prompt.excludeFromContext &&
+        (shareGroup ||
+          prompt.apiRecipients?.includes(botId) ||
+          (m.botId === botId && m.regenerateRecipientId === botId))
+      ) {
+        triggerPromptByBotMsgId.set(m.id, singleLineExcerpt(prompt.text, 400));
+      }
+    }
+  }
+
   const peerPolicy: PeerReplyContextPolicy = opts?.peerPolicy || "compact";
   const presetSpec = CONTEXT_BUDGET_PRESETS[opts?.budgetPreset || "standard"];
 
@@ -308,7 +355,12 @@ export function buildContextPlan(
     if (shareGroup) {
       candidates.push(msg);
     } else if (
-      (msg.senderType === "user" && (msg.id === "__draft__" || msg.apiRecipients?.includes(botId))) ||
+      (msg.senderType === "user" &&
+        (msg.id === "__draft__" ||
+          msg.apiRecipients?.includes(botId) ||
+          (Boolean(opts?.allowCutoffTargetWithoutRecipient) &&
+            Boolean(cleanCutoffId) &&
+            msg.id === cleanCutoffId))) ||
       (msg.senderType === "bot" && msg.botId === botId)
     ) {
       candidates.push(msg);
@@ -324,6 +376,11 @@ export function buildContextPlan(
     }
   }
   const targetUserMsg = targetUserIdx >= 0 ? candidates[targetUserIdx] : undefined;
+  const cutoffTargetMismatch =
+    hasExplicitCutoff &&
+    !opts?.draftMessage &&
+    !cutoffMissing &&
+    (!targetUserMsg || targetUserMsg.id !== cleanCutoffId);
 
   const cleanSysPrompt = opts?.systemPrompt?.trim() || "";
   const cleanProjectBg = opts?.projectBackground?.trim() || "";
@@ -338,6 +395,37 @@ export function buildContextPlan(
   const projectBgTokens = cleanProjectBg
     ? estimateTextTokens(`当前项目背景说明：\n${cleanProjectBg}`)
     : 0;
+
+  if (cutoffMissing || cutoffTargetMismatch) {
+    const budgetTokens = presetSpec.maxTokens;
+    return {
+      turns: [],
+      anchorMessageId: anchorMessage?.id,
+      cutoffMissing,
+      cutoffTargetMismatch,
+      targetUserMessageId: undefined,
+      breakdown: {
+        systemTokens,
+        projectBgTokens,
+        anchorSummaryTokens: 0,
+        historyTokens: 0,
+        currentInputTokens: 0,
+        totalTokens: 0,
+        budgetTokens,
+        usageRatio: 0,
+        historyMessageCount: 0,
+        totalCandidateCount: 0,
+        trimmedCount: 0,
+        excludedCount,
+        compactedPeerCount: 0,
+        estimatedBytes: 0,
+        overHardLimit: false,
+        suggestReportForNewBot: false,
+        hasActiveAnchor: false,
+        quoteOnlyActive: false,
+      },
+    };
+  }
 
   const effectiveImages =
     opts?.draftMessage?.images && opts.draftMessage.images.length > 0
@@ -374,6 +462,9 @@ export function buildContextPlan(
     return {
       turns,
       anchorMessageId: anchorMessage?.id,
+      cutoffMissing,
+      cutoffTargetMismatch,
+      targetUserMessageId: targetUserMsg?.id,
       breakdown: {
         systemTokens,
         projectBgTokens,
@@ -588,7 +679,16 @@ export function buildContextPlan(
         triggerPromptByBotMsgId,
       });
       const body = quote ? `${quote}\n\n${entry.rawMsg.text}` : entry.rawMsg.text;
-      if (shareGroup && !entry.rawMsg.apiRecipients?.includes(botId) && entry.rawMsg.id !== "__draft__") {
+      const isDirectCutoffTarget =
+        Boolean(opts?.allowCutoffTargetWithoutRecipient) &&
+        Boolean(cleanCutoffId) &&
+        entry.rawMsg.id === cleanCutoffId;
+      if (
+        shareGroup &&
+        !entry.rawMsg.apiRecipients?.includes(botId) &&
+        !isDirectCutoffTarget &&
+        entry.rawMsg.id !== "__draft__"
+      ) {
         finalContent = `[群聊记录 · 用户发言]：\n${body}`;
       } else {
         finalContent = body;
@@ -643,6 +743,9 @@ export function buildContextPlan(
   return {
     turns: mergedTurns,
     anchorMessageId: anchorMessage?.id,
+    cutoffMissing,
+    cutoffTargetMismatch,
+    targetUserMessageId: targetUserMsg?.id,
     breakdown: {
       systemTokens,
       projectBgTokens,

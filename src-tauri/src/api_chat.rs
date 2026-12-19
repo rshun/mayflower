@@ -6,7 +6,7 @@ use crate::usage_ledger::{self, LedgerRecord, NormalizedUsage};
 use crate::{extensions, mcp_client, secrets, AppState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -14,8 +14,31 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
 
-static REQUESTS: LazyLock<Mutex<HashMap<String, Child>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+struct RequestRegistry {
+    active: HashMap<String, Child>,
+    cancelled: VecDeque<String>,
+}
+
+impl RequestRegistry {
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled.iter().any(|item| item == id)
+    }
+
+    fn mark_cancelled(&mut self, id: &str) {
+        let clean = id.trim();
+        if clean.is_empty() || self.is_cancelled(clean) {
+            return;
+        }
+        if self.cancelled.len() >= 256 {
+            self.cancelled.pop_front();
+        }
+        self.cancelled.push_back(clean.to_owned());
+    }
+}
+
+static REQUESTS: LazyLock<Mutex<RequestRegistry>> =
+    LazyLock::new(|| Mutex::new(RequestRegistry::default()));
 
 const STATUS_MARKER: &str = "\n__MF_HTTP_STATUS__:";
 
@@ -603,11 +626,12 @@ pub async fn probe_local_model_services() -> Result<Vec<LocalModelServiceInfo>, 
 
 #[tauri::command]
 pub fn cancel_api_chat(request_id: String) -> Result<(), String> {
-    if let Some(mut child) = REQUESTS
-        .lock()
-        .map_err(|_| "请求状态异常")?
-        .remove(&request_id)
-    {
+    let child = {
+        let mut reg = REQUESTS.lock().map_err(|_| "请求状态异常")?;
+        reg.mark_cancelled(&request_id);
+        reg.active.remove(&request_id)
+    };
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -868,6 +892,13 @@ fn complete(
     enable_mcp: bool,
     app: Option<&AppHandle>,
 ) -> Result<ApiChatResult, String> {
+    if REQUESTS
+        .lock()
+        .map_err(|_| "请求状态异常")?
+        .is_cancelled(&id)
+    {
+        return Err("已取消".into());
+    }
     if direct::supported(&profile.provider) {
         return direct::run(&profile, &messages, id, Some(data_dir), work_dir, app);
     }
@@ -1385,7 +1416,10 @@ where
         .stderr(Stdio::piped());
     let (mut input, output, err_output) = {
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
-        if requests.contains_key(&id) {
+        if requests.is_cancelled(&id) {
+            return Err("已取消".into());
+        }
+        if requests.active.contains_key(&id) {
             return Err("请求已发送".into());
         }
         let mut child = cmd.spawn().map_err(|_| start_error)?;
@@ -1394,7 +1428,7 @@ where
             child.stdout.take().unwrap(),
             child.stderr.take().unwrap(),
         );
-        requests.insert(id.clone(), child);
+        requests.active.insert(id.clone(), child);
         pipes
     };
 
@@ -1489,12 +1523,12 @@ where
         }
 
         let mut requests = REQUESTS.lock().map_err(|_| "请求状态异常")?;
-        let child = requests.get_mut(&id).ok_or("已取消")?;
+        let child = requests.active.get_mut(&id).ok_or("已取消")?;
         let status = child.try_wait();
         if read_failed || status.is_err() || std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            requests.remove(&id);
+            requests.active.remove(&id);
             return Err(if read_failed {
                 "请求传输失败或响应过大"
             } else {
@@ -1503,7 +1537,7 @@ where
             .into());
         }
         if let Ok(Some(exit)) = status {
-            requests.remove(&id);
+            requests.active.remove(&id);
             drop(requests);
             let writer_ok = matches!(writer.join(), Ok(Ok(())));
             if !exit.success() || !writer_ok {
@@ -2509,5 +2543,38 @@ mod tests {
         .unwrap();
         assert_eq!(res.content, "已降级兼容返回");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_before_spawn_blocks_request_execution() {
+        let req_id = format!("pre_cancelled_req_{}", std::process::id());
+        cancel_api_chat(req_id.clone()).unwrap();
+        let profile = ApiProfile {
+            provider: "compatible".into(),
+            key_env: "DEEPSEEK_API_KEY".into(),
+            model: "demo".into(),
+            auth_mode: None,
+            secret_id: None,
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            channel: None,
+            direct_mode: None,
+            thinking_budget: None,
+            reasoning_effort: None,
+        };
+        let err = complete(
+            profile,
+            vec![Turn {
+                role: "user".into(),
+                content: "hello".into(),
+                images: vec![],
+            }],
+            req_id,
+            &std::env::temp_dir(),
+            None,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "已取消");
     }
 }

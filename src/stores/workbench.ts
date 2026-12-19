@@ -18,6 +18,7 @@ import {
   resolveEffectiveBotModel,
   resolveEffectiveReasoningEffort,
   resolveOrderedTargetBots,
+  stripAttachmentTextBlocks,
   type ResolvedBotModel,
 } from "@/services/apiChat";
 import {
@@ -36,6 +37,7 @@ import {
 } from "@/services/transfer";
 import {
   buildContextPlan,
+  restorePromptImages,
   buildMeetingReportPrompt,
   findActiveContextAnchor,
   type ContextPlanResult,
@@ -55,15 +57,27 @@ import {
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
+  createWriteLockCoordinator,
+  describeDispatchRecipient,
   evaluateTargetContextSync,
+  findRegenerateTriggerUserMessage,
+  isBotBusyInChat,
   isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
   pruneGroupBotIds,
+  reconcileSnapshotHistory,
+  releaseSequentialQueueIfMatch,
   reorderById,
   resolveChatGroupId,
   resolveLiveDispatchableBot,
   selectContextSyncBots,
+  takeLocalTrigger,
+  waitForLocalTurn,
+  tryReserveSequentialQueue,
+  validateChatDispatchTarget,
+  validateOpenCodeBuildContext,
+  type SequentialQueueEntry,
 } from "@/services/workspace";
 import {
   isLocalInstanceAlreadyAdded,
@@ -331,7 +345,18 @@ function createInitialState(): PersistedWorkbenchState {
   };
 }
 
+interface ConfirmedDispatch {
+  target: ActiveChatTarget;
+  recipients: string[];
+  workDir: string;
+  quote?: ReplyQuote;
+  images: ApiImageInput[];
+  cards: AttachmentMeta[];
+  textBlocks: string[];
+}
+
 export interface PendingExternalSend {
+  dispatch?: ConfirmedDispatch;
   chatId: string;
   isGroup: boolean;
   rawText: string;
@@ -401,7 +426,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.6");
+  const appVersion = ref<string>("0.9.7");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -480,8 +505,65 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   const pendingButtonKeys = reactive<Record<string, boolean>>({});
   const seenBotSeqs = new Set<string>();
-  const openCodeLockRefs = new Map<string, number>();
-  const staleSessionHealAt = new Map<string, number>();
+  const pendingLocalTriggerIds = new Map<string, string[]>();
+  const writeLockCoordinator = createWriteLockCoordinator({
+    acquireBackendLock: (projectId, requirementId, requirementTitle, force) =>
+      acquireProjectWriteLock(projectId, requirementId, requirementTitle, force),
+    releaseBackendLock: (projectId, requirementId, leaseId) =>
+      releaseProjectWriteLock(projectId, requirementId, leaseId),
+    getProgress: () => Object.values(progressByKey),
+    resolveRequirementByChatId: (chatId) => requirements.value.find((r) => r.chatId === chatId),
+    resolveChatIdByRequirementId: (requirementId) =>
+      requirements.value.find((r) => r.id === requirementId)?.chatId,
+    onHolderObserved: (projectId, holder) => {
+      projectLocks[projectId] = holder;
+    },
+    onRequirementUnlocked: (projectId, requirementId) => {
+      if (projectLocks[projectId]?.requirement_id === requirementId) {
+        delete projectLocks[projectId];
+      }
+    },
+  });
+
+  function enqueueLocalTriggerId(botId: string, chatId: string, triggerMsgId: string): void {
+    const key = `${botId}:${chatId}`;
+    const arr = pendingLocalTriggerIds.get(key);
+    if (arr) arr.push(triggerMsgId);
+    else pendingLocalTriggerIds.set(key, [triggerMsgId]);
+  }
+
+  function consumeLocalTriggerId(
+    botId: string,
+    chatId: string,
+    explicitId?: string,
+  ): string | undefined {
+    const key = `${botId}:${chatId}`;
+    const arr = pendingLocalTriggerIds.get(key);
+    if (!arr) return explicitId;
+    const head = takeLocalTrigger(arr, explicitId);
+    if (arr.length === 0) pendingLocalTriggerIds.delete(key);
+    return head;
+  }
+
+  async function completeLocalTurn(botId: string, chatId: string, triggerId?: string): Promise<void> {
+    const turn = sequentialQueues.get(chatId)?.localTurn;
+    if (turn?.botId === botId && triggerId && turn.triggerId !== triggerId) return;
+    if (!pendingLocalTriggerIds.get(`${botId}:${chatId}`)?.length) {
+      writeLockCoordinator.clearLocalBotPending(chatId, botId);
+    }
+    if (turn?.botId === botId) turn.finish();
+    await maybeReleaseProjectLock(chatId);
+  }
+
+  function removeQueuedLocalTriggerId(botId: string, chatId: string, triggerMsgId: string): void {
+    const key = `${botId}:${chatId}`;
+    const arr = pendingLocalTriggerIds.get(key);
+    if (!arr) return;
+    const idx = arr.lastIndexOf(triggerMsgId);
+    if (idx >= 0) arr.splice(idx, 1);
+    if (arr.length === 0) pendingLocalTriggerIds.delete(key);
+  }
+
   const connections = new Map<string, BotConnection>();
   let initialized = false;
   let toastTimer: number | null = null;
@@ -1157,7 +1239,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.6").then((ver) => {
+    void getAppVersionNative("0.9.7").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1209,8 +1291,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const rt = ensureRuntime(botId);
         rt.status = status;
         rt.lastError = error;
-        if (status === "online" && activeTarget.value?.kind === "requirement") {
-          void syncRequirementContext(activeTarget.value.requirementId, [botId]);
+        if (status === "online") {
+          if (typeof activeTarget !== "undefined" && activeTarget.value?.kind === "requirement") {
+            void syncRequirementContext(activeTarget.value.requirementId, [botId]);
+          }
+          if (requirements.value.some((r) => writeLockCoordinator.hasRunningLocalTask(r.chatId, botId))) {
+            void connections.get(botId)?.catchUpHttp(rt.lastSeqId ?? 0)?.catch?.(() => {});
+          }
+        } else if (status === "offline" || status === "error") {
+          // A dropped event stream says nothing about the remote write outcome.
+          for (const prog of Object.values(progressByKey)) {
+            if (prog.botId === botId && prog.source === "local") {
+              prog.text = "连接中断，等待确认任务状态";
+            }
+          }
+          if (requirements.value.some((r) => writeLockCoordinator.hasRunningLocalTask(r.chatId, botId))) {
+            showToast("连接中断，保留项目写锁。请等待完成事件，强制接管前请确认远端已停止写入。", 6000);
+          }
         }
       },
       onMeta: (botId: string, meta: BotMetaResponse, latencyMs: number) => {
@@ -1306,6 +1403,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const idSet = new Set(cleanIds);
     const curList = messagesByChat[chatId] || [];
+    for (let i = 0; i < curList.length; i += 1) {
+      const candidate = curList[i];
+      if (candidate.senderType !== "user" || !idSet.has(candidate.id)) continue;
+      for (let j = i + 1; j < curList.length; j += 1) {
+        const follower = curList[j];
+        if (follower.kind === "context_divider" || follower.senderType === "user") break;
+        if (follower.senderType === "bot" && !follower.triggerMessageId && !idSet.has(follower.id)) {
+          follower.triggerMessageId = candidate.id;
+          await persistMessage(follower);
+        }
+      }
+    }
     const beforeCount = curList.length;
     messagesByChat[chatId] = curList.filter((m) => !idSet.has(m.id));
     const removedInMem = beforeCount - messagesByChat[chatId].length;
@@ -1316,6 +1425,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (highlightedMessageId.value && idSet.has(highlightedMessageId.value)) {
       highlightedMessageId.value = null;
     }
+    cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
 
     const persistedRemoved = await deletePersistedMessagesByIds(chatId, cleanIds);
     const deletedAt = new Date().toISOString();
@@ -1359,6 +1469,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       replyDraft.value = null;
     }
     highlightedMessageId.value = null;
+    cancelQueuedBotsIfTriggerDeleted(cid, null);
     await deletePersistedMessagesForChat(cid);
     exitMessageSelectMode();
     showToast("🧹 已清空当前会话的全部本地消息");
@@ -1482,89 +1593,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
-  async function maybeAutoHealStaleSession(
-    botId: string,
-    chatId: string,
-    errorMsg: ChatMessage,
-  ): Promise<void> {
-    if (!isMissingRemoteSessionReply(errorMsg.text)) return;
-
-    // Only auto-heal live events (within 45s) so historical catch-up events never trigger /new on boot
-    const createdMs = Date.parse(errorMsg.createdAt);
-    if (Number.isFinite(createdMs) && Math.abs(Date.now() - createdMs) > 45_000) {
-      return;
-    }
-
-    const healKey = `${botId}:${chatId}`;
-    const lastHeal = staleSessionHealAt.get(healKey) || 0;
-    if (Date.now() - lastHeal < 30_000) {
-      return;
-    }
-    staleSessionHealAt.set(healKey, Date.now());
-
-    const conn = connections.get(botId);
-    if (!conn || ensureRuntime(botId).status !== "online") {
-      return;
-    }
-
-    const bot = bots.value.find((b) => b.id === botId);
-    const isGroup = chatId.startsWith("grp:");
-    const list = messagesByChat[chatId] || [];
-    let retryCandidate: ChatMessage | undefined;
-    if (!isGroup) {
-      for (let i = list.length - 1; i >= 0; i -= 1) {
-        const cand = list[i];
-        if (cand.senderType === "user") {
-          const candMs = Date.parse(cand.createdAt);
-          const freshEnough = !Number.isFinite(candMs) || Date.now() - candMs < 90_000;
-          const plainText = cand.text.trim();
-          const hasAttachments = Boolean(cand.attachments && cand.attachments.length > 0);
-          if (freshEnough && plainText && !plainText.startsWith("/") && !hasAttachments) {
-            retryCandidate = cand;
-          }
-          break;
-        }
-      }
-    }
-
-    try {
-      await conn.sendMessage({
-        chat_id: chatId,
-        message_id: createId("heal_new"),
-        idempotency_key: createIdempotencyKey("heal_new"),
-        sender_name: "你",
-        is_group: isGroup,
-        text: "/new",
-        direct_bot_callback: true,
-      });
-
-      if (retryCandidate) {
-        showToast(
-          `🔄 检测到「${bot?.name || botId}」旧会话 ID 未在远端保存，已自动重置会话并重新发送…`,
-          4200,
-        );
-        await new Promise((resolve) => window.setTimeout(resolve, 240));
-        await conn.sendMessage({
-          chat_id: chatId,
-          message_id: createId("heal_retry"),
-          idempotency_key: createIdempotencyKey("heal_retry"),
-          sender_name: "你",
-          is_group: false,
-          text: retryCandidate.text,
-          reply_to_text: retryCandidate.replyTo?.excerpt,
-          mentions: extractMentions(retryCandidate.text),
-        });
-      } else {
-        showToast(
-          `🔄 已自动重置「${bot?.name || botId}」失效的旧会话 ID，直接继续发送消息即可正常对话`,
-          4200,
-        );
-      }
-    } catch {
-      // Keep the inline [🔄 重置失效会话 (/new)] button available for manual retry
-    }
-  }
-
   async function resetActiveDmSession(): Promise<void> {
     const target = activeTarget.value;
     if (!target || !isPrivate.value) return;
@@ -1594,12 +1622,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     const senderName = String(p.display_name || bot?.name || botId);
+    const explicitTrigger = String(p.trigger_message_id || p.reply_to || "").trim() || undefined;
 
     switch (ev.type) {
       case "progress_start": {
         const progressId = String(p.progress_id || createId("prog"));
         cancelPhaseByChat[chatId] = "idle";
         progressByKey[`${botId}:${progressId}`] = {
+          source: "local",
           progressId,
           chatId,
           botId,
@@ -1620,6 +1650,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           cur.updatedAt = Date.now();
         } else {
           progressByKey[key] = {
+            source: "local",
             progressId,
             chatId,
             botId,
@@ -1636,6 +1667,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const progressId = String(p.progress_id || "");
         delete progressByKey[`${botId}:${progressId}`];
         cancelPhaseByChat[chatId] = "idle";
+        const triggerId = consumeLocalTriggerId(botId, chatId, explicitTrigger);
         const msg: ChatMessage = {
           id: String(p.message_id || `${botId}_seq_${ev.seq_id}`),
           chatId,
@@ -1646,20 +1678,24 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           senderAvatar: bot?.avatar || "🤖",
           senderColor: bot?.color || "#4f8cff",
           text: String(p.text || ""),
+          ...(triggerId ? { triggerMessageId: triggerId } : {}),
           createdAt: ev.created_at || new Date().toISOString(),
         };
         attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
         maybeRecordBotUsage(botId, bot, rt, ev, msg);
-        await maybeReleaseProjectLock(chatId);
+        await completeLocalTurn(botId, chatId, triggerId);
         notifyIfInactive(chatId, senderName, msg.text);
-        void maybeAutoHealStaleSession(botId, chatId, msg);
+        if (isMissingRemoteSessionReply(msg.text)) {
+          showToast("会话已失效，请使用回复中的重置按钮，确认后再手动发送原问题。");
+        }
         break;
       }
       case "progress_delete": {
         const progressId = String(p.progress_id || "");
         delete progressByKey[`${botId}:${progressId}`];
-        await maybeReleaseProjectLock(chatId);
+        const triggerId = consumeLocalTriggerId(botId, chatId, explicitTrigger);
+        await completeLocalTurn(botId, chatId, triggerId);
         break;
       }
       case "cancel_status": {
@@ -1678,7 +1714,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
               delete progressByKey[k];
             }
           }
-          await maybeReleaseProjectLock(chatId);
+          pendingLocalTriggerIds.delete(`${botId}:${chatId}`);
+          await completeLocalTurn(botId, chatId);
           window.setTimeout(() => {
             if (cancelPhaseByChat[chatId] === "cancelled") {
               cancelPhaseByChat[chatId] = "idle";
@@ -1689,6 +1726,11 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
       case "message": {
         const rawButtons = Array.isArray(p.buttons) ? (p.buttons as InlineButton[][]) : undefined;
+        // A side message during streaming is not the progress completion event.
+        const hasProgress = Object.values(progressByKey).some(
+          (p) => p.source === "local" && p.chatId === chatId && p.botId === botId,
+        );
+        const triggerId = hasProgress ? explicitTrigger : consumeLocalTriggerId(botId, chatId, explicitTrigger);
         const msg: ChatMessage = {
           id: String(p.message_id || `${botId}_seq_${ev.seq_id}`),
           chatId,
@@ -1699,15 +1741,18 @@ export const useWorkbenchStore = defineStore("workbench", () => {
           senderAvatar: bot?.avatar || "🤖",
           senderColor: bot?.color || "#4f8cff",
           text: String(p.text || ""),
+          ...(triggerId ? { triggerMessageId: triggerId } : {}),
           buttons: rawButtons,
           createdAt: ev.created_at || new Date().toISOString(),
         };
         attachStaleSessionRecoveryButton(msg);
         await appendAndPersistMessage(msg);
         maybeRecordBotUsage(botId, bot, rt, ev, msg);
-        await maybeReleaseProjectLock(chatId);
+        if (!hasProgress) await completeLocalTurn(botId, chatId, triggerId);
         notifyIfInactive(chatId, senderName, msg.text);
-        void maybeAutoHealStaleSession(botId, chatId, msg);
+        if (isMissingRemoteSessionReply(msg.text)) {
+          showToast("会话已失效，请使用回复中的重置按钮，确认后再手动发送原问题。");
+        }
         break;
       }
       case "file": {
@@ -1789,15 +1834,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   async function maybeReleaseProjectLock(chatId: string): Promise<void> {
-    const req = requirements.value.find((r) => r.chatId === chatId);
-    if (!req) return;
-    const stillRunning = Object.values(progressByKey).some((p) => p.chatId === chatId);
-    if (!stillRunning) {
-      await releaseProjectWriteLock(req.projectId, req.id);
-      if (projectLocks[req.projectId]?.requirement_id === req.id) {
-        delete projectLocks[req.projectId];
-      }
-    }
+    await writeLockCoordinator.maybeReleaseForChat(chatId);
   }
 
   function extractMentions(text: string): string[] {
@@ -1811,7 +1848,28 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   const apiPending = new Map<string, string>();
-  const sequentialQueues = new Map<string, { cancelled: boolean; botIds: Set<string> }>();
+  const sequentialQueues = new Map<string, SequentialQueueEntry>();
+
+  function cancelQueuedBotsIfTriggerDeleted(
+    chatId: string,
+    deletedIds: ReadonlySet<string> | null,
+  ): void {
+    const queue = sequentialQueues.get(chatId);
+    if (!queue) return;
+    if (deletedIds !== null && (!queue.triggerMessageId || !deletedIds.has(queue.triggerMessageId))) {
+      return;
+    }
+    queue.cancelled = true;
+    queue.localTurn?.finish();
+    for (const queuedBotId of queue.botIds) {
+      const qKey = `${queuedBotId}:${chatId}`;
+      if (!apiPending.has(qKey)) {
+        delete progressByKey[qKey];
+      }
+    }
+    queue.botIds.clear();
+    sequentialQueues.delete(chatId);
+  }
 
   async function readFileAsDataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
     return new Promise((resolve, reject) => {
@@ -1837,6 +1895,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   function evictBotFromChatQueue(botId: string, chatId: string): void {
     const queue = sequentialQueues.get(chatId);
+    if (queue?.localTurn?.botId === botId) {
+      queue.cancelled = true;
+      queue.localTurn.finish();
+    }
     if (queue && queue.botIds.delete(botId)) {
       const qKey = `${botId}:${chatId}`;
       if (!apiPending.has(qKey)) {
@@ -1859,6 +1921,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const queue = sequentialQueues.get(chatId);
     if (queue) {
       queue.cancelled = true;
+      queue.localTurn?.finish();
       queue.botIds.clear();
       sequentialQueues.delete(chatId);
     }
@@ -1872,6 +1935,12 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const [k, prog] of Object.entries(progressByKey)) {
       if (prog.chatId === chatId) {
         delete progressByKey[k];
+      }
+    }
+    writeLockCoordinator.clearLocalBotPending(chatId);
+    for (const key of Array.from(pendingLocalTriggerIds.keys())) {
+      if (key.endsWith(suffix)) {
+        pendingLocalTriggerIds.delete(key);
       }
     }
     const isPrivateScope = groupIdForCancel
@@ -1983,21 +2052,164 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     });
   }
 
+  async function acquireManagedWriteLock(
+    proj: ProjectItem,
+    req: RequirementItem,
+    force = false,
+    showComposerTakeoverBar = false,
+  ): Promise<{ ok: true; release: () => Promise<void> } | { ok: false }> {
+    const res = await writeLockCoordinator.acquire(proj, req, force);
+    if (!res.ok) {
+      if (res.holder) {
+        if (showComposerTakeoverBar) {
+          lockConflictNotice.value = { projectId: proj.id, holder: res.holder };
+          showToast(
+            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待或手动强制接管。`,
+            4500,
+          );
+        } else {
+          showToast(
+            `项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待当前写入完成后再试。`,
+            4500,
+          );
+        }
+      } else {
+        showToast(`项目「${proj.name}」当前无法取得写锁，请稍后重试。`, 4500);
+      }
+      return { ok: false };
+    }
+    if (lockConflictNotice.value?.projectId === proj.id) {
+      lockConflictNotice.value = null;
+    }
+    return {
+      ok: true,
+      release: res.release,
+    };
+  }
+
+  type ApiTurnOptions = {
+    latestImages?: ApiImageInput[];
+    activeSkillNames?: string[];
+    overridePeerPolicy?: PeerReplyContextPolicy;
+    cutoffMessageId?: string;
+    allowCutoffTargetWithoutRecipient?: boolean;
+  };
+
+  async function prepareApiTurn(
+    bot: BotConfig,
+    chatId: string,
+    opts: ApiTurnOptions | undefined,
+    history: readonly ChatMessage[],
+  ) {
+    if (!bot.api) throw new Error("目标模型不可用");
+    const chatGid = resolveGroupIdForChat(chatId);
+    const chatPrompt =
+      chatSystemPrompts[chatId]?.trim() ||
+      (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
+      bot.api.systemPrompt?.trim() ||
+      "";
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
+    const projectWorkDir = proj?.workDir?.trim() || undefined;
+    const projectBackground =
+      isChatProjectBackgroundEnabled(chatId) && proj?.background?.trim() ? proj.background.trim() : "";
+
+    const enabledSkills = extensionsConfig.value.autoInjectSkillIndex
+      ? skills.value.filter((s) => s.enabled).map((item) => ({ ...item })) : [];
+    const shareGroupContext = isGroupContextShared(chatId);
+    const peerPolicy = opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(chatId);
+    const budgetPreset = contextBudgetPreset.value;
+    const resolvedModel = resolveBotModelForChat(bot, chatId, proj?.id);
+    const resolvedEffort = resolveBotReasoningForChat(bot, chatId);
+    const effectiveProfile: ApiProfile = resolvedModel
+      ? { ...bot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...bot.api, reasoningEffort: resolvedEffort.effort };
+    const shouldEnableMcp =
+      !isDirect(bot.api.provider) &&
+      extensionsConfig.value.enableApiMcpTools &&
+      mcpServers.value.some((s) => s.enabled && !s.configError);
+
+    const activeSkillNames = Array.from(new Set(opts?.activeSkillNames ?? []));
+    const activeSkillsLoaded: Array<{ name: string; content: string }> = [];
+    for (const sName of activeSkillNames) {
+      try {
+        const loaded = await readSkillNative(sName, projectWorkDir);
+        if (loaded.content.trim()) {
+          activeSkillsLoaded.push({ name: loaded.name, content: loaded.content });
+        }
+      } catch {
+        // Skip unavailable skill cleanly without blocking chat
+      }
+    }
+    const skillSystemSection = buildSkillSystemSection({
+      autoIndexSkills: enabledSkills,
+      activeSkills: activeSkillsLoaded,
+    });
+    const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
+
+    const planOpts = {
+      systemPrompt: combinedSystemPrompt || undefined,
+      projectBackground: projectBackground || undefined,
+      latestImages: opts?.latestImages,
+      shareGroupContext,
+      isPrivate: chatId.startsWith("dm:"),
+      peerPolicy,
+      budgetPreset,
+      cutoffMessageId: opts?.cutoffMessageId,
+      allowCutoffTargetWithoutRecipient: opts?.allowCutoffTargetWithoutRecipient,
+    };
+    const plan = buildContextPlan(history, bot.id, chatId, planOpts);
+    const rebuildPlan = (
+      liveHistory?: readonly ChatMessage[],
+      deletedIds?: Record<string, string>,
+    ) => buildContextPlan(reconcileSnapshotHistory(history, liveHistory, deletedIds), bot.id, chatId, planOpts);
+    return { plan, rebuildPlan, projectWorkDir, effectiveProfile, resolvedModel, shouldEnableMcp };
+  }
+
   async function runApiTurn(
     bot: BotConfig,
     chatId: string,
-    opts?: {
-      latestImages?: ApiImageInput[];
-      activeSkillNames?: string[];
-      overridePeerPolicy?: PeerReplyContextPolicy;
-      cutoffMessageId?: string;
+    opts?: ApiTurnOptions & {
+      prepared?: Promise<Awaited<ReturnType<typeof prepareApiTurn>>>;
+      queue?: SequentialQueueEntry;
+      onFailure?: (reason: string) => void;
     },
   ): Promise<void> {
     if (!bot.api) return;
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: bot.id,
+      chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status !== "offline" && ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) return opts?.onFailure?.("目标不可用");
+
     const key = `${bot.id}:${chatId}`;
+    if (apiPending.has(key)) return opts?.onFailure?.("已有请求");
+
+    const buildCheck = validateOpenCodeBuildContext({
+      bot,
+      chatId,
+      requirements: requirements.value,
+      projects: projects.value,
+    });
+    if (!buildCheck.ok) {
+      opts?.onFailure?.("项目不可写");
+      showToast(
+        `${bot.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+        4500,
+      );
+      return;
+    }
+    let releaseTurnWriteLock: (() => Promise<void>) | null = null;
     const requestId = createId("api");
     apiPending.set(key, requestId);
     progressByKey[key] = {
+      source: "api",
       botId: bot.id,
       chatId,
       progressId: requestId,
@@ -2011,47 +2223,45 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     };
     let flushTimer: number | null = null;
     try {
-      const chatGid = resolveGroupIdForChat(chatId);
-      const chatPrompt =
-        chatSystemPrompts[chatId]?.trim() ||
-        (chatGid ? chatSystemPrompts[chatGid]?.trim() : "") ||
-        bot.api.systemPrompt?.trim() ||
-        "";
-      const req = requirements.value.find((r) => r.chatId === chatId);
-      const proj = req ? projects.value.find((p) => p.id === req.projectId) : null;
-      const projectWorkDir = proj?.workDir?.trim() || undefined;
-      const projectBackground =
-        isChatProjectBackgroundEnabled(chatId) && proj?.background?.trim() ? proj.background.trim() : "";
-
-      const enabledSkills = skills.value.filter((s) => s.enabled);
-      const activeSkillNames = Array.from(new Set(opts?.activeSkillNames ?? []));
-      const activeSkillsLoaded: Array<{ name: string; content: string }> = [];
-      for (const sName of activeSkillNames) {
-        try {
-          const loaded = await readSkillNative(sName, projectWorkDir);
-          if (loaded.content.trim()) {
-            activeSkillsLoaded.push({ name: loaded.name, content: loaded.content });
-          }
-        } catch {
-          // Skip unavailable skill cleanly without blocking chat
+      if (buildCheck.needsLock) {
+        const lockGuard = await acquireManagedWriteLock(
+          buildCheck.project,
+          buildCheck.requirement,
+          false,
+        );
+        if (!lockGuard.ok) {
+          opts?.onFailure?.("无法取得写锁");
+          return;
+        }
+        releaseTurnWriteLock = lockGuard.release;
+        if (
+          apiPending.get(key) !== requestId || opts?.queue?.cancelled ||
+          !isChatTargetStillAlive({ chatId, requirements: requirements.value, bots: bots.value })
+        ) {
+          return;
         }
       }
-      const skillSystemSection = buildSkillSystemSection({
-        autoIndexSkills: extensionsConfig.value.autoInjectSkillIndex ? enabledSkills : [],
-        activeSkills: activeSkillsLoaded,
-      });
-      const combinedSystemPrompt = [chatPrompt, skillSystemSection].filter(Boolean).join("\n\n");
-
-      const plan = buildContextPlan(messagesByChat[chatId] || [], bot.id, chatId, {
-        systemPrompt: combinedSystemPrompt || undefined,
-        projectBackground: projectBackground || undefined,
-        latestImages: opts?.latestImages,
-        shareGroupContext: isGroupContextShared(chatId),
-        isPrivate: chatId.startsWith("dm:"),
-        peerPolicy: opts?.overridePeerPolicy ?? getEffectivePeerReplyPolicy(chatId),
-        budgetPreset: contextBudgetPreset.value,
-        cutoffMessageId: opts?.cutoffMessageId,
-      });
+      const isCurrent = () => apiPending.get(key) === requestId && !opts?.queue?.cancelled;
+      const liveChatMessages =
+        typeof messagesByChat !== "undefined" ? (messagesByChat[chatId] ?? []) : [];
+      const preparedTurn = await (opts?.prepared ?? prepareApiTurn(bot, chatId, opts, liveChatMessages));
+      if (!isCurrent()) return;
+      const { projectWorkDir, effectiveProfile, resolvedModel, shouldEnableMcp } = preparedTurn;
+      const plan =
+        opts?.prepared && typeof preparedTurn.rebuildPlan === "function"
+          ? preparedTurn.rebuildPlan(
+              typeof messagesByChat !== "undefined" ? messagesByChat[chatId] : undefined,
+              typeof deletedMessageTombstones !== "undefined" ? deletedMessageTombstones : undefined,
+            )
+          : preparedTurn.plan;
+      if (
+        plan.cutoffMissing ||
+        plan.cutoffTargetMismatch ||
+        !plan.turns.some((turn) => turn.role === "user")
+      ) {
+        opts?.onFailure?.("原始问题已不可用");
+        return;
+      }
       const turns = plan.turns;
       let pendingDelta = "";
       let pendingReasoning = "";
@@ -2077,15 +2287,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         prog.updatedAt = Date.now();
         flushedOnce = true;
       };
-      const resolvedModel = resolveBotModelForChat(bot, chatId, proj?.id);
-      const resolvedEffort = resolveBotReasoningForChat(bot, chatId);
-      const effectiveProfile: ApiProfile = resolvedModel
-        ? { ...bot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-        : { ...bot.api, reasoningEffort: resolvedEffort.effort };
-      const shouldEnableMcp =
-        !isDirect(bot.api.provider) &&
-        extensionsConfig.value.enableApiMcpTools &&
-        mcpServers.value.some((s) => s.enabled && !s.configError);
       const result = await requestApiChat(
         effectiveProfile,
         turns,
@@ -2126,6 +2327,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         },
         projectWorkDir,
         shouldEnableMcp,
+        isCurrent,
       );
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -2138,6 +2340,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ) {
         return;
       }
+      const resolvedTriggerId = opts?.cutoffMessageId?.trim() || plan.targetUserMessageId;
       await appendAndPersistMessage({
         id: createId("amsg"),
         chatId,
@@ -2151,11 +2354,14 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         usage: result.usage || undefined,
         durationMs: result.durationMs,
         modelName: resolvedModel ? resolvedModel.displayLabel : displayBotModelLabel(bot.api),
+        ...(resolvedTriggerId ? { triggerMessageId: resolvedTriggerId } : {}),
+        ...(opts?.allowCutoffTargetWithoutRecipient ? { regenerateRecipientId: bot.id } : {}),
         createdAt: new Date().toISOString(),
       });
       notifyIfInactive(chatId, bot.name, result.content);
     } catch (err) {
       if (apiPending.get(key) === requestId) {
+        opts?.onFailure?.("模型请求失败");
         showToast(`${bot.name} 请求失败：${typeof err === "string" ? err : "请检查接入配置"}`, 6000);
       }
     } finally {
@@ -2167,6 +2373,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         apiPending.delete(key);
         delete progressByKey[key];
         cancelPhaseByChat[chatId] = "idle";
+      }
+      if (releaseTurnWriteLock) {
+        await releaseTurnWriteLock();
       }
     }
   }
@@ -2196,7 +2405,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     stagedFiles: File[] = [],
     forceLockOverride = false,
     opts?: {
-      confirmedExternal?: boolean;
+      confirmedDispatch?: ConfirmedDispatch;
       onConfirmed?: () => void;
       explicitTargetBotIds?: string[];
       stagedProjectFiles?: ProjectFileEntry[];
@@ -2213,7 +2422,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     const privateChat = isPrivate.value;
     const targetBots = chatBots.value;
-    const replyQuote = replyDraft.value ? { ...replyDraft.value } : undefined;
+    const confirmed = opts?.confirmedDispatch;
+    const replyQuote = confirmed ? confirmed.quote : replyDraft.value ? { ...replyDraft.value } : undefined;
+    const workDirAtSend = activeProject.value?.workDir?.trim() || "";
     const explicitOrderIds =
       !privateChat && opts?.explicitTargetBotIds && opts.explicitTargetBotIds.length > 0
         ? opts.explicitTargetBotIds
@@ -2229,227 +2440,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       : targetBots.filter(
           (b) => b.api && (privateChat || mentionsApi(text, b.api.handle)),
         );
-    const activeQueue = sequentialQueues.get(target.chatId);
-    for (const b of apiBots) {
-      const rt = ensureRuntime(b.id);
-      if (rt.status !== "online") {
-        showToast(rt.lastError || `请先启用并配置 ${b.name}`);
-        return false;
-      }
-      if (apiPending.has(`${b.id}:${target.chatId}`) || activeQueue?.botIds.has(b.id)) {
-        showToast(`${b.name} 仍在回复或排队中，请稍候或先停止请求`);
-        return false;
-      }
-      if (text.startsWith("/")) {
-        showToast("直连和 API Bot 不支持本机 /斜杠 指令（请使用顶部「新上下文」或「预设」按钮）");
-        return false;
-      }
-    }
-
-    const openCodeBuildBots = apiBots.filter(
-      (b) => b.api?.provider === "opencode" && b.api.directMode === "build",
-    );
-    if (openCodeBuildBots.length > 0) {
-      if (target.kind !== "requirement" || !activeProject.value?.workDir?.trim()) {
-        showToast(
-          "OpenCode 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回 plan 模式",
-          4500,
-        );
-        return false;
-      }
-    }
-
-    // Parse staged files & @-referenced project files for API / Direct CLI bots before confirmation prompt
-    const apiImages: ApiImageInput[] = [];
-    const apiImageCards: AttachmentMeta[] = [];
-    const apiTextBlocks: string[] = [];
-    if (apiBots.length > 0) {
-      const seenTextLabels = new Set<string>();
-      const seenTextContents = new Set<string>();
-      const seenImageKeys = new Set<string>();
-      let skippedDuplicateCount = 0;
-
-      for (const f of stagedFiles) {
-        if (isSupportedImageFile(f.type)) {
-          if (f.size > 4 * 1024 * 1024) {
-            showToast(`图片 ${f.name} 超过 4MB 上限`);
-            return false;
-          }
-          const nonCodexDirect = apiBots.find((b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex");
-          if (nonCodexDirect) {
-            showToast(`目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`);
-            return false;
-          }
-          const { dataUrl, base64 } = await readFileAsDataUrl(f);
-          const imgKey = `${base64.length}:${base64.slice(0, 64)}:${base64.slice(-64)}`;
-          if (seenImageKeys.has(imgKey)) {
-            skippedDuplicateCount += 1;
-            continue;
-          }
-          if (apiImages.length >= 3) {
-            showToast("单次最多附带 3 张图片");
-            return false;
-          }
-          seenImageKeys.add(imgKey);
-          apiImages.push({ mime: f.type, dataBase64: base64, name: f.name });
-          apiImageCards.push({
-            attachment_id: createId("img"),
-            name: f.name,
-            mime: f.type,
-            size: f.size,
-            is_image: true,
-            url: dataUrl,
-          });
-        } else if (isSupportedTextFile(f.name, f.type)) {
-          if (f.size > 128 * 1024) {
-            showToast(`文本/代码附件 ${f.name} 超过 128KB 上限`);
-            return false;
-          }
-          const content = await f.text();
-          const labelKey = f.name.trim().toLowerCase();
-          if (seenTextLabels.has(labelKey) || seenTextContents.has(content)) {
-            skippedDuplicateCount += 1;
-            continue;
-          }
-          seenTextLabels.add(labelKey);
-          seenTextContents.add(content);
-          apiTextBlocks.push(buildAttachmentTextBlock(f.name, content));
-        } else {
-          showToast(`直连和 API Bot 暂不支持二进制文件 ${f.name}（仅支持图片或文本/代码/日志）`);
-          return false;
-        }
-      }
-
-      const projectWorkDir = target.kind === "requirement" ? activeProject.value?.workDir?.trim() || "" : "";
-      if (incomingProjectFiles.length > 0 && !projectWorkDir) {
-        showToast("当前项目未绑定工作目录，无法读取项目文件");
-        return false;
-      }
-      if (projectWorkDir) {
-        const knownHandles = targetBots.map((b) =>
-          (b.api?.handle || ensureRuntime(b.id).botHandle || b.name).toLowerCase(),
-        );
-        const candidates: Array<{ relPath: string; explicit: boolean }> = [];
-        const candidateKeys = new Set<string>();
-        for (const pf of incomingProjectFiles) {
-          const key = pf.relPath.trim().toLowerCase();
-          if (key && !candidateKeys.has(key)) {
-            candidateKeys.add(key);
-            candidates.push({ relPath: pf.relPath, explicit: true });
-          } else if (key) {
-            skippedDuplicateCount += 1;
-          }
-        }
-        for (const rel of extractAtFileMentions(text, knownHandles)) {
-          const key = rel.trim().toLowerCase();
-          if (key && !candidateKeys.has(key)) {
-            candidateKeys.add(key);
-            candidates.push({ relPath: rel, explicit: false });
-          }
-        }
-
-        for (const cand of candidates) {
-          try {
-            const file = await readProjectFileNative(projectWorkDir, cand.relPath);
-            if (file.isImage && file.dataBase64) {
-              const nonCodexDirect = apiBots.find(
-                (b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex",
-              );
-              if (nonCodexDirect) {
-                showToast(
-                  `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
-                );
-                return false;
-              }
-              const imgKey = `${file.dataBase64.length}:${file.dataBase64.slice(0, 64)}:${file.dataBase64.slice(-64)}`;
-              if (seenImageKeys.has(imgKey)) {
-                skippedDuplicateCount += 1;
-                continue;
-              }
-              if (apiImages.length >= 3) {
-                showToast("单次最多附带 3 张图片");
-                return false;
-              }
-              seenImageKeys.add(imgKey);
-              apiImages.push({ mime: file.mime, dataBase64: file.dataBase64, name: file.relPath });
-              apiImageCards.push({
-                attachment_id: createId("img"),
-                name: file.relPath,
-                mime: file.mime,
-                size: file.size,
-                is_image: true,
-                url: `data:${file.mime};base64,${file.dataBase64}`,
-                project_ref:
-                  target.kind === "requirement"
-                    ? { project_id: target.projectId, rel_path: file.relPath }
-                    : undefined,
-              });
-            } else if (file.textContent != null) {
-              const relKey = file.relPath.trim().toLowerCase();
-              const nameKey = file.name.trim().toLowerCase();
-              if (
-                seenTextLabels.has(relKey) ||
-                seenTextLabels.has(nameKey) ||
-                seenTextContents.has(file.textContent)
-              ) {
-                skippedDuplicateCount += 1;
-                continue;
-              }
-              seenTextLabels.add(relKey);
-              seenTextContents.add(file.textContent);
-              apiTextBlocks.push(buildAttachmentTextBlock(file.relPath, file.textContent));
-            }
-          } catch (err) {
-            const msg = typeof err === "string" ? err : err instanceof Error ? err.message : "读取项目文件失败";
-            if (!cand.explicit && msg.includes("在项目目录中未找到文件")) {
-              continue;
-            }
-            showToast(msg, 4500);
-            return false;
-          }
-        }
-      }
-
-      if (skippedDuplicateCount > 0) {
-        showToast(`已自动去重 ${skippedDuplicateCount} 份重复文档/图片`, 2200);
-      }
-    }
-
-    if (apiBots.length > 0 && !opts?.confirmedExternal) {
-      const acked = new Set(externalSendAckBotIds.value);
-      const firstTimeBots = apiBots.filter((b) => !acked.has(b.id));
-      let crossBotQuote: PendingExternalSend["crossBotQuote"];
-      if (!privateChat && replyQuote) {
-        const quotedMsg = (messagesByChat[target.chatId] || []).find((m) => m.id === replyQuote.messageId);
-        const targetIdSet = new Set(apiBots.map((b) => b.id));
-        if (quotedMsg?.senderType === "bot" && quotedMsg.botId && !targetIdSet.has(quotedMsg.botId)) {
-          crossBotQuote = {
-            senderName: replyQuote.senderName || quotedMsg.senderName,
-            excerpt: replyQuote.excerpt,
-          };
-        }
-      }
-      if (firstTimeBots.length > 0 || crossBotQuote) {
-        pendingExternalSend.value = {
-          chatId: target.chatId,
-          isGroup: !privateChat,
-          rawText,
-          stagedFiles,
-          stagedProjectFiles: incomingProjectFiles,
-          activeSkillNames: opts?.activeSkillNames,
-          forceLockOverride,
-          explicitTargetBotIds: opts?.explicitTargetBotIds,
-          dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
-          overridePeerPolicy: opts?.overridePeerPolicy,
-          bots: apiBots,
-          firstTimeBots,
-          crossBotQuote,
-          onConfirmed: opts?.onConfirmed,
-        };
-        return false;
-      }
-    }
-
     const localBots = explicitOrderIds
       ? resolveOrderedTargetBots(
           targetBots.filter((b) => !b.api && ensureRuntime(b.id).status === "online"),
@@ -2464,293 +2454,702 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const onlineBots = explicitOrderIds
       ? resolveOrderedTargetBots([...localBots, ...apiBots], explicitOrderIds)
       : [...localBots, ...apiBots];
-    if (onlineBots.length === 0) {
-      showToast(!privateChat && targetBots.some((b) => b.api)
-        ? "请使用 @点名或在输入框上方勾选要回复的 Bot" : "当前会话没有在线的 Bot，请检查连接。");
+
+    if (explicitOrderIds?.some((id) => !onlineBots.some((bot) => bot.id === id))) {
+      const missing = targetBots.filter((bot) => explicitSet?.has(bot.id) && !onlineBots.includes(bot));
+      showToast(`${missing.map((b) => b.name).join("、") || "所选 Bot"} 已离线或不可用，本次未发送`);
       return false;
     }
-    if (activeQueue) {
-      const busyBot = onlineBots.find((b) => activeQueue.botIds.has(b.id));
-      if (busyBot) {
-        showToast(`${busyBot.name} 仍在排队中，请等待当前队列完成或先停止`);
+    const recipients = onlineBots.map(describeDispatchRecipient);
+    if (confirmed && (
+      confirmed.workDir !== workDirAtSend ||
+      JSON.stringify(confirmed.target) !== JSON.stringify(target) ||
+      JSON.stringify(confirmed.recipients) !== JSON.stringify(recipients)
+    )) {
+      showToast("会话或收件人已变更，请重新确认发送");
+      return false;
+    }
+    const activeQueue = sequentialQueues.get(target.chatId);
+    for (const b of apiBots) {
+      const rt = ensureRuntime(b.id);
+      if (rt.status !== "online") {
+        showToast(rt.lastError || `请先启用并配置 ${b.name}`);
         return false;
       }
-    }
-
-    // Project-level write lock check for concurrent requirements in the same project
-    let openCodeLockTarget: { projectId: string; requirementId: string } | null = null;
-    if (target.kind === "requirement") {
-      const proj = activeProject.value;
-      const req = activeRequirement.value;
       if (
-        !proj || !req || proj.groupId !== target.groupId || req.projectId !== proj.id ||
-        req.chatId !== target.chatId || req.groupId !== target.groupId
+        isBotBusyInChat({
+          botId: b.id,
+          chatId: target.chatId,
+          apiPendingKeys: apiPending,
+          queuedBotIds: activeQueue?.botIds,
+        })
       ) {
-        showToast("话题与项目不匹配，请重新选择话题");
+        showToast(`${b.name} 仍在回复或排队中，请稍候或先停止请求`);
         return false;
       }
-      if (localBots.length) {
-        const syncRes = await syncRequirementContextDetailed(
-          target.requirementId,
-          localBots.map((b) => b.id),
+      if (text.startsWith("/")) {
+        showToast("直连和 API Bot 不支持本机 /斜杠 指令（请使用顶部「新上下文」或「预设」按钮）");
+        return false;
+      }
+    }
+
+    const openCodeBuildBots = apiBots.filter(
+      (b) => Boolean(b.api && isDirect(b.api.provider) && b.api.directMode === "build"),
+    );
+    for (const b of openCodeBuildBots) {
+      const buildCheck = validateOpenCodeBuildContext({
+        bot: b,
+        chatId: target.chatId,
+        requirements: requirements.value,
+        projects: projects.value,
+      });
+      if (!buildCheck.ok) {
+        showToast(
+          `${b.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+          4500,
         );
-        if (!syncRes.ok) {
-          const failedHint =
-            syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
-          showToast(`项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。消息未发送。`, 4500);
-          return false;
-        }
-      }
-      const localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
-      const openCodeNeedsLock = openCodeBuildBots.length > 0;
-      if (localNeedsLock || openCodeNeedsLock) {
-        const res = await acquireProjectWriteLock(proj.id, req.id, req.title, forceLockOverride);
-        if (!res.acquired && res.holder) {
-          projectLocks[proj.id] = res.holder;
-          lockConflictNotice.value = { projectId: proj.id, holder: res.holder };
-          showToast(`项目「${proj.name}」正被「${res.holder.requirement_title}」占用写锁，请等待或手动强制接管。`, 4500);
-          return false;
-        }
-        if (res.holder) {
-          projectLocks[proj.id] = res.holder;
-        }
-        lockConflictNotice.value = null;
-        if (openCodeNeedsLock && !localNeedsLock) {
-          const lockKey = `${proj.id}:${req.id}`;
-          openCodeLockRefs.set(lockKey, (openCodeLockRefs.get(lockKey) ?? 0) + 1);
-          openCodeLockTarget = { projectId: proj.id, requirementId: req.id };
-        }
+        return false;
       }
     }
 
-    const releaseOpenCodeBuildLock = async (lockTarget: { projectId: string; requirementId: string } | null) => {
-      if (!lockTarget) return;
-      const lockKey = `${lockTarget.projectId}:${lockTarget.requirementId}`;
-      const next = (openCodeLockRefs.get(lockKey) ?? 1) - 1;
-      if (next > 0) {
-        openCodeLockRefs.set(lockKey, next);
-        return;
-      }
-      openCodeLockRefs.delete(lockKey);
-      if (projectLocks[lockTarget.projectId]?.requirement_id === lockTarget.requirementId) {
-        delete projectLocks[lockTarget.projectId];
-      }
-      try {
-        await releaseProjectWriteLock(lockTarget.projectId, lockTarget.requirementId);
-      } catch {
-        // Ignore release errors when app closes or lock already moved
-      }
-    };
-
-    const messageId = createId("umsg");
-    if (activeChatId.value === target.chatId) replyDraft.value = null;
-
-    // Upload staged files per local agent-bot & retain preview metadata
-    const attachmentsByBot = new Map<string, string[]>();
-    let displayAttachments: AttachmentMeta[] | undefined =
-      apiImageCards.length > 0 ? [...apiImageCards] : undefined;
-
-    if (stagedFiles.length > 0 && localBots.length > 0) {
-      for (const bot of localBots) {
-        const conn = connections.get(bot.id);
-        if (!conn) continue;
-        const ids: string[] = [];
-        const metas: AttachmentMeta[] = [];
-        for (const f of stagedFiles) {
-          const meta = await conn.uploadAttachment(f);
-          ids.push(meta.attachment_id);
-          metas.push(meta);
-        }
-        attachmentsByBot.set(bot.id, ids);
-        if (!displayAttachments) {
-          displayAttachments = metas;
-        }
-      }
+    if (onlineBots.length === 0) {
+      showToast(
+        !privateChat && targetBots.some((b) => b.api)
+          ? "请使用 @点名或在输入框上方勾选要回复的 Bot"
+          : "当前会话没有在线的 Bot，请检查连接。",
+      );
+      return false;
     }
-
-    const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
-    const effectiveMentions = explicitSet
-      ? Array.from(
-          new Set([
-            ...mentions,
-            ...localBots.map((b) => (ensureRuntime(b.id).botHandle || b.name).toLowerCase()),
-          ]),
-        )
-      : mentions;
-
-    const localMsg: ChatMessage = {
-      id: messageId,
-      apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
-      chatId: target.chatId,
-      senderType: "user",
-      senderName: "你",
-      text: combinedText,
-      replyTo: replyQuote,
-      attachments: displayAttachments,
-      createdAt: new Date().toISOString(),
-    };
-    await appendAndPersistMessage(localMsg);
 
     const effectiveDispatchMode: MultiBotDispatchMode =
       !privateChat && onlineBots.length > 1
         ? (opts?.dispatchMode ?? multiBotDispatchMode.value)
         : "parallel";
 
-    if (effectiveDispatchMode === "sequential") {
-      const queueState = {
-        cancelled: false,
-        botIds: new Set(onlineBots.map((b) => b.id)),
-      };
-      sequentialQueues.set(target.chatId, queueState);
-      const totalCount = onlineBots.length;
-      const queueBaseNow = Date.now();
-      for (let idx = 1; idx < totalCount; idx += 1) {
-        const qBot = onlineBots[idx];
-        const qKey = `${qBot.id}:${target.chatId}`;
-        progressByKey[qKey] = {
-          botId: qBot.id,
-          chatId: target.chatId,
-          progressId: createId("queue"),
-          displayName: qBot.name,
-          text: `排队中（第 ${idx + 1} / ${totalCount} 位，等待前序 AI 回复）`,
-          streamingText: "",
-          streamingReasoning: "",
-          startedAt: queueBaseNow + idx,
-          updatedAt: queueBaseNow + idx,
-          cancelPhase: "idle",
-        };
-      }
-
-      const dispatchBot = async (bot: BotConfig) => {
-        if (bot.api) {
-          await runApiTurn(bot, target.chatId, {
-            latestImages: apiImages.length > 0 ? apiImages : undefined,
-            activeSkillNames: opts?.activeSkillNames,
-            overridePeerPolicy: opts?.overridePeerPolicy,
-            cutoffMessageId: localMsg.id,
-          });
-          return;
-        }
-        const conn = connections.get(bot.id);
-        if (!conn) throw new Error("Bot 已断开连接");
-        await conn.sendMessage({
-          chat_id: target.chatId,
-          message_id: messageId,
-          idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-          sender_name: "你",
-          is_group: !privateChat,
-          text,
-          reply_to_text: replyQuote?.excerpt,
-          mentions: effectiveMentions,
-          attachment_ids: attachmentsByBot.get(bot.id),
-        });
-      };
-
-      const fixedTargetGroupId = privateChat
-        ? null
-        : (resolveGroupIdForChat(target.chatId) ??
-          (target.kind === "requirement" ? target.groupId : null));
-
-      void (async () => {
-        try {
-          for (const bot of onlineBots) {
-            if (queueState.cancelled) break;
-            const bKey = `${bot.id}:${target.chatId}`;
-            const wasStillQueued = queueState.botIds.delete(bot.id);
-            if (!apiPending.has(bKey)) {
-              delete progressByKey[bKey];
-            }
-            if (!wasStillQueued) {
-              continue;
-            }
-            const liveBot = resolveLiveDispatchableBot({
-              botId: bot.id,
-              isPrivate: privateChat,
-              targetGroupId: privateChat
-                ? null
-                : (resolveGroupIdForChat(target.chatId) ?? fixedTargetGroupId),
-              chatId: target.chatId,
-              requirements: requirements.value,
-              bots: bots.value,
-              groups: groups.value,
-              isOnline: (id) => ensureRuntime(id).status === "online",
-            });
-            if (!liveBot) {
-              continue;
-            }
-            try {
-              await dispatchBot(liveBot);
-            } catch (err) {
-              showToast(
-                `${liveBot.name} 发送失败：${err instanceof Error ? err.message : "请检查连接状态"}`,
-                4500,
-              );
-            }
-          }
-        } finally {
-          for (const leftoverId of queueState.botIds) {
-            const bKey = `${leftoverId}:${target.chatId}`;
-            if (!apiPending.has(bKey)) {
-              delete progressByKey[bKey];
-            }
-          }
-          if (sequentialQueues.get(target.chatId) === queueState) {
-            sequentialQueues.delete(target.chatId);
-          }
-          await releaseOpenCodeBuildLock(openCodeLockTarget);
-        }
-      })();
-      return true;
-    }
-
-    const trackedBuildPromises: Array<Promise<void>> = [];
-    const results = await Promise.allSettled(
-      onlineBots.map(async (bot) => {
-        if (bot.api) {
-          const runPromise = runApiTurn(bot, target.chatId, {
-            latestImages: apiImages.length > 0 ? apiImages : undefined,
-            activeSkillNames: opts?.activeSkillNames,
-            overridePeerPolicy: opts?.overridePeerPolicy,
-            cutoffMessageId: localMsg.id,
-          });
-          if (
-            openCodeLockTarget &&
-            bot.api.provider === "opencode" &&
-            bot.api.directMode === "build"
-          ) {
-            trackedBuildPromises.push(runPromise);
-          }
-          return;
-        }
-        const conn = connections.get(bot.id);
-        if (!conn) throw new Error("Bot 已断开连接");
-        await conn.sendMessage({
-          chat_id: target.chatId,
-          message_id: messageId,
-          idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
-          sender_name: "你",
-          is_group: !privateChat,
-          text,
-          reply_to_text: replyQuote?.excerpt,
-          mentions: effectiveMentions,
-          attachment_ids: attachmentsByBot.get(bot.id),
-        });
-      }),
-    );
-
-    if (openCodeLockTarget) {
-      const targetLock = openCodeLockTarget;
-      void Promise.allSettled(trackedBuildPromises).finally(() => {
-        void releaseOpenCodeBuildLock(targetLock);
-      });
-    }
-
-    const failed = results.filter((r) => r.status === "rejected");
-    if (failed.length === onlineBots.length) {
-      showToast("消息发送失败，请检查本地 Bot 连接状态。");
+    if (effectiveDispatchMode === "sequential" && localBots.some((b) =>
+      pendingLocalTriggerIds.has(`${b.id}:${target.chatId}`) ||
+      writeLockCoordinator.hasRunningLocalTask(target.chatId, b.id))) {
+      showToast("本地 Bot 尚有任务未结束，请等待后再顺序发送");
       return false;
     }
-    return true;
+    if (activeQueue) {
+      if (effectiveDispatchMode === "sequential") {
+        showToast("当前话题已有串行任务正在执行，请等待完成或先停止当前队列");
+        return false;
+      }
+      const busyBot = onlineBots.find((b) => activeQueue.botIds.has(b.id) || activeQueue.localTurn?.botId === b.id);
+      if (busyBot) {
+        showToast(`${busyBot.name} 仍在排队中，请等待当前队列完成或先停止`);
+        return false;
+      }
+    }
+
+    // BUG-16: Synchronously reserve the per-topic sequential queue slot BEFORE any `await`
+    let reservedQueue: SequentialQueueEntry | null = null;
+    let queueHandedOff = false;
+    if (effectiveDispatchMode === "sequential") {
+      reservedQueue = tryReserveSequentialQueue(
+        sequentialQueues,
+        target.chatId,
+        onlineBots.map((b) => b.id),
+      );
+      if (!reservedQueue) {
+        showToast("当前话题已有串行任务正在执行，请等待完成或先停止当前队列");
+        return false;
+      }
+    }
+
+    try {
+      // Parse staged files & @-referenced project files for API / Direct CLI bots before confirmation prompt
+      const apiImages = confirmed?.images ?? [];
+      const apiImageCards = confirmed?.cards ?? [];
+      const apiTextBlocks = confirmed?.textBlocks ?? [];
+      if (apiBots.length > 0 && !confirmed) {
+        const seenTextLabels = new Set<string>();
+        const seenTextContents = new Set<string>();
+        const seenImageKeys = new Set<string>();
+        let skippedDuplicateCount = 0;
+
+        for (const f of stagedFiles) {
+          if (isSupportedImageFile(f.type)) {
+            if (f.size > 4 * 1024 * 1024) {
+              showToast(`图片 ${f.name} 超过 4MB 上限`);
+              return false;
+            }
+            const nonCodexDirect = apiBots.find(
+              (b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex",
+            );
+            if (nonCodexDirect) {
+              showToast(
+                `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
+              );
+              return false;
+            }
+            const { dataUrl, base64 } = await readFileAsDataUrl(f);
+            const imgKey = `${base64.length}:${base64.slice(0, 64)}:${base64.slice(-64)}`;
+            if (seenImageKeys.has(imgKey)) {
+              skippedDuplicateCount += 1;
+              continue;
+            }
+            if (apiImages.length >= 3) {
+              showToast("单次最多附带 3 张图片");
+              return false;
+            }
+            seenImageKeys.add(imgKey);
+            apiImages.push({ mime: f.type, dataBase64: base64, name: f.name });
+            apiImageCards.push({
+              attachment_id: createId("img"),
+              name: f.name,
+              mime: f.type,
+              size: f.size,
+              is_image: true,
+              url: dataUrl,
+            });
+          } else if (isSupportedTextFile(f.name, f.type)) {
+            if (f.size > 128 * 1024) {
+              showToast(`文本/代码附件 ${f.name} 超过 128KB 上限`);
+              return false;
+            }
+            const content = await f.text();
+            const labelKey = f.name.trim().toLowerCase();
+            if (seenTextLabels.has(labelKey) || seenTextContents.has(content)) {
+              skippedDuplicateCount += 1;
+              continue;
+            }
+            seenTextLabels.add(labelKey);
+            seenTextContents.add(content);
+            apiTextBlocks.push(buildAttachmentTextBlock(f.name, content));
+          } else {
+            showToast(`直连和 API Bot 暂不支持二进制文件 ${f.name}（仅支持图片或文本/代码/日志）`);
+            return false;
+          }
+        }
+
+        const projectWorkDir =
+          target.kind === "requirement" ? workDirAtSend : "";
+        if (incomingProjectFiles.length > 0 && !projectWorkDir) {
+          showToast("当前项目未绑定工作目录，无法读取项目文件");
+          return false;
+        }
+        if (projectWorkDir) {
+          const knownHandles = targetBots.map((b) =>
+            (b.api?.handle || ensureRuntime(b.id).botHandle || b.name).toLowerCase(),
+          );
+          const candidates: Array<{ relPath: string; explicit: boolean }> = [];
+          const candidateKeys = new Set<string>();
+          for (const pf of incomingProjectFiles) {
+            const key = pf.relPath.trim().toLowerCase();
+            if (key && !candidateKeys.has(key)) {
+              candidateKeys.add(key);
+              candidates.push({ relPath: pf.relPath, explicit: true });
+            } else if (key) {
+              skippedDuplicateCount += 1;
+            }
+          }
+          for (const rel of extractAtFileMentions(text, knownHandles)) {
+            const key = rel.trim().toLowerCase();
+            if (key && !candidateKeys.has(key)) {
+              candidateKeys.add(key);
+              candidates.push({ relPath: rel, explicit: false });
+            }
+          }
+
+          for (const cand of candidates) {
+            try {
+              const file = await readProjectFileNative(projectWorkDir, cand.relPath);
+              if (file.isImage && file.dataBase64) {
+                const nonCodexDirect = apiBots.find(
+                  (b) => b.api && isDirect(b.api.provider) && b.api.provider !== "codex",
+                );
+                if (nonCodexDirect) {
+                  showToast(
+                    `目前直连 CLI 仅 Codex 支持原生图片附件，请取消勾选 ${nonCodexDirect.name} 或改用视觉 API`,
+                  );
+                  return false;
+                }
+                const imgKey = `${file.dataBase64.length}:${file.dataBase64.slice(0, 64)}:${file.dataBase64.slice(-64)}`;
+                if (seenImageKeys.has(imgKey)) {
+                  skippedDuplicateCount += 1;
+                  continue;
+                }
+                if (apiImages.length >= 3) {
+                  showToast("单次最多附带 3 张图片");
+                  return false;
+                }
+                seenImageKeys.add(imgKey);
+                apiImages.push({ mime: file.mime, dataBase64: file.dataBase64, name: file.relPath });
+                apiImageCards.push({
+                  attachment_id: createId("img"),
+                  name: file.relPath,
+                  mime: file.mime,
+                  size: file.size,
+                  is_image: true,
+                  url: `data:${file.mime};base64,${file.dataBase64}`,
+                  project_ref:
+                    target.kind === "requirement"
+                      ? { project_id: target.projectId, rel_path: file.relPath }
+                      : undefined,
+                });
+              } else if (file.textContent != null) {
+                const relKey = file.relPath.trim().toLowerCase();
+                const nameKey = file.name.trim().toLowerCase();
+                if (
+                  seenTextLabels.has(relKey) ||
+                  seenTextLabels.has(nameKey) ||
+                  seenTextContents.has(file.textContent)
+                ) {
+                  skippedDuplicateCount += 1;
+                  continue;
+                }
+                seenTextLabels.add(relKey);
+                seenTextContents.add(file.textContent);
+                apiTextBlocks.push(buildAttachmentTextBlock(file.relPath, file.textContent));
+              }
+            } catch (err) {
+              const msg =
+                typeof err === "string"
+                  ? err
+                  : err instanceof Error
+                    ? err.message
+                    : "读取项目文件失败";
+              if (!cand.explicit && msg.includes("在项目目录中未找到文件")) {
+                continue;
+              }
+              showToast(msg, 4500);
+              return false;
+            }
+          }
+        }
+
+        if (skippedDuplicateCount > 0) {
+          showToast(`已自动去重 ${skippedDuplicateCount} 份重复文档/图片`, 2200);
+        }
+      }
+
+      if (apiBots.length > 0 && !confirmed) {
+        const acked = new Set(externalSendAckBotIds.value);
+        const firstTimeBots = apiBots.filter((b) => !acked.has(b.id));
+        let crossBotQuote: PendingExternalSend["crossBotQuote"];
+        if (!privateChat && replyQuote) {
+          const quotedMsg = (messagesByChat[target.chatId] || []).find(
+            (m) => m.id === replyQuote.messageId,
+          );
+          const targetIdSet = new Set(apiBots.map((b) => b.id));
+          if (quotedMsg?.senderType === "bot" && quotedMsg.botId && !targetIdSet.has(quotedMsg.botId)) {
+            crossBotQuote = {
+              senderName: replyQuote.senderName || quotedMsg.senderName,
+              excerpt: replyQuote.excerpt,
+            };
+          }
+        }
+        if (firstTimeBots.length > 0 || crossBotQuote) {
+          pendingExternalSend.value = {
+            chatId: target.chatId,
+            isGroup: !privateChat,
+            rawText,
+            dispatch: {
+              target: { ...target }, recipients, quote: replyQuote, workDir: workDirAtSend,
+              images: apiImages, cards: apiImageCards, textBlocks: apiTextBlocks,
+            },
+            stagedFiles: [...stagedFiles],
+            stagedProjectFiles: incomingProjectFiles.map((file) => ({ ...file })),
+            activeSkillNames: opts?.activeSkillNames?.slice(),
+            forceLockOverride,
+            explicitTargetBotIds: opts?.explicitTargetBotIds?.slice(),
+            dispatchMode: opts?.dispatchMode ?? multiBotDispatchMode.value,
+            overridePeerPolicy: opts?.overridePeerPolicy,
+            bots: apiBots,
+            firstTimeBots,
+            crossBotQuote,
+            onConfirmed: opts?.onConfirmed,
+          };
+          return false;
+        }
+      }
+
+      // Project-level write lock check for concurrent requirements in the same project
+      let sendLockGuard: { release: () => Promise<void> } | null = null;
+      let localNeedsLock = false;
+      if (target.kind === "requirement") {
+        const proj = activeProject.value;
+        const req = activeRequirement.value;
+        if (
+          !proj ||
+          !req ||
+          proj.groupId !== target.groupId ||
+          proj.id !== target.projectId ||
+          req.id !== target.requirementId ||
+          req.projectId !== proj.id ||
+          req.chatId !== target.chatId ||
+          req.groupId !== target.groupId
+        ) {
+          showToast("话题与项目不匹配，请重新选择话题");
+          return false;
+        }
+        if (localBots.length) {
+          const busyBot = localBots.find((bot) =>
+            writeLockCoordinator.hasRunningLocalTask(target.chatId, bot.id),
+          );
+          if (proj.writeDirs.length && busyBot) {
+            showToast(`${busyBot.name} 仍在执行任务，请等待完成后再发送`);
+            return false;
+          }
+          const syncRes = await syncRequirementContextDetailed(
+            target.requirementId,
+            localBots.map((b) => b.id),
+          );
+          if (!syncRes.ok) {
+            const failedHint =
+              syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+            showToast(
+              `项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。消息未发送。`,
+              4500,
+            );
+            return false;
+          }
+        }
+        localNeedsLock = localBots.length > 0 && proj.writeDirs.length > 0;
+        const openCodeNeedsLock = openCodeBuildBots.length > 0;
+        if (localNeedsLock || openCodeNeedsLock) {
+          const acquiredGuard = await acquireManagedWriteLock(proj, req, forceLockOverride, true);
+          if (!acquiredGuard.ok) {
+            return false;
+          }
+          sendLockGuard = { release: acquiredGuard.release };
+        }
+      }
+
+      // Re-verify sequential reservation was not cancelled while awaiting async preflight
+      if (
+        effectiveDispatchMode === "sequential" &&
+        (!reservedQueue ||
+          reservedQueue.cancelled ||
+          sequentialQueues.get(target.chatId) !== reservedQueue)
+      ) {
+        if (sendLockGuard) {
+          await sendLockGuard.release();
+        }
+        return false;
+      }
+
+      const messageId = createId("umsg");
+      if (activeChatId.value === target.chatId && replyDraft.value?.messageId === replyQuote?.messageId) {
+        replyDraft.value = null;
+      }
+
+      // Upload staged files per local agent-bot & persist user message; roll back acquired write lock on failure
+      const attachmentsByBot = new Map<string, string[]>();
+      let displayAttachments: AttachmentMeta[] | undefined =
+        apiImageCards.length > 0 ? [...apiImageCards] : undefined;
+      const effectiveMentions = explicitSet
+        ? Array.from(
+            new Set([
+              ...mentions,
+              ...localBots.map((b) => (ensureRuntime(b.id).botHandle || b.name).toLowerCase()),
+            ]),
+          )
+        : mentions;
+      let localMsg: ChatMessage;
+
+      try {
+        if (stagedFiles.length > 0 && localBots.length > 0) {
+          for (const bot of localBots) {
+            const conn = connections.get(bot.id);
+            if (!conn) continue;
+            const ids: string[] = [];
+            const metas: AttachmentMeta[] = [];
+            for (const f of stagedFiles) {
+              const meta = await conn.uploadAttachment(f);
+              ids.push(meta.attachment_id);
+              metas.push(meta);
+            }
+            attachmentsByBot.set(bot.id, ids);
+            if (!displayAttachments) {
+              displayAttachments = metas;
+            }
+          }
+        }
+
+        const combinedText = [text, ...apiTextBlocks].filter(Boolean).join("\n\n");
+        localMsg = {
+          id: messageId,
+          apiRecipients: apiBots.length ? apiBots.map((b) => b.id) : undefined,
+          chatId: target.chatId,
+          senderType: "user",
+          senderName: "你",
+          text: combinedText,
+          replyTo: replyQuote,
+          attachments: displayAttachments,
+          createdAt: new Date().toISOString(),
+        };
+        await appendAndPersistMessage(localMsg);
+      } catch (err) {
+        if (sendLockGuard) {
+          await sendLockGuard.release();
+        }
+        showToast(
+          err instanceof Error ? err.message : "附件上传或消息保存失败，消息未发送。",
+          4500,
+        );
+        return false;
+      }
+
+      const failures = new Map<string, string>();
+      const reportFailures = () => {
+        if (!failures.size) return;
+        const details = onlineBots.filter((b) => failures.has(b.id))
+          .map((b) => `${b.name}（${failures.get(b.id)}）`);
+        showToast(`未完成：${details.join("、")}。请仅重试失败的 Bot。`, 6000);
+      };
+
+      if (effectiveDispatchMode === "sequential") {
+        const queueState = reservedQueue!;
+        if (queueState.cancelled || sequentialQueues.get(target.chatId) !== queueState) {
+          if (sendLockGuard) {
+            await sendLockGuard.release();
+          }
+          return false;
+        }
+        queueState.triggerMessageId = localMsg.id;
+        queueState.phase = "running";
+        queueHandedOff = true;
+
+        // Capture policy, model, prompt, skill reads and history for all recipients
+        // before the first bot runs. Live dispatch checks still apply at each turn.
+        const history = (messagesByChat[target.chatId] ?? []).map((m) => ({
+          ...m, apiRecipients: m.apiRecipients?.slice(), replyTo: m.replyTo && { ...m.replyTo },
+        }));
+        const turnOptions = {
+          latestImages: apiImages.length ? apiImages : undefined,
+          activeSkillNames: opts?.activeSkillNames,
+          overridePeerPolicy: opts?.overridePeerPolicy,
+          cutoffMessageId: localMsg.id,
+        };
+        const snapshots = new Map<string, ReturnType<typeof prepareApiTurn>>();
+        const queuedBots = new Map<string, BotConfig>();
+        for (const bot of apiBots) {
+          queuedBots.set(bot.id, { ...bot, api: bot.api && { ...bot.api } });
+          const prepared = prepareApiTurn(bot, target.chatId, turnOptions, history);
+          // A cancelled or evicted turn may never await its snapshot.
+          void prepared.catch(() => {});
+          snapshots.set(bot.id, prepared);
+        }
+        const totalCount = onlineBots.length;
+        const queueBaseNow = Date.now();
+        for (let idx = 1; idx < totalCount; idx += 1) {
+          const qBot = onlineBots[idx];
+          const qKey = `${qBot.id}:${target.chatId}`;
+          progressByKey[qKey] = {
+            source: "queue",
+            botId: qBot.id,
+            chatId: target.chatId,
+            progressId: createId("queue"),
+            displayName: qBot.name,
+            text: `排队中（第 ${idx + 1} / ${totalCount} 位，等待前序 AI 回复）`,
+            streamingText: "",
+            streamingReasoning: "",
+            startedAt: queueBaseNow + idx,
+            updatedAt: queueBaseNow + idx,
+            cancelPhase: "idle",
+          };
+        }
+
+        const dispatchBot = async (bot: BotConfig) => {
+          if (bot.api) {
+            const prepared = snapshots.get(bot.id);
+            if (!prepared) throw new Error("目标类型已变更");
+            const queuedBot = queuedBots.get(bot.id);
+            if (!queuedBot?.api || queuedBot.api.provider !== bot.api.provider ||
+                queuedBot.api.directMode !== bot.api.directMode || queuedBot.api.baseUrl !== bot.api.baseUrl) {
+              throw new Error("模型连接或写入模式已变更，请重新发送");
+            }
+            await runApiTurn(queuedBot, target.chatId, {
+              ...turnOptions, prepared, queue: queueState,
+              onFailure: (reason) => {
+                failures.set(bot.id, reason);
+                reportFailures();
+              },
+            });
+            return;
+          }
+          const conn = connections.get(bot.id);
+          if (!conn) throw new Error("Bot 已断开连接");
+          const rollback = localNeedsLock
+            ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
+            : undefined;
+          if (rollback === null) throw new Error("Bot 仍在执行任务，请稍后再试");
+          const done = waitForLocalTurn(queueState, bot.id, messageId);
+          enqueueLocalTriggerId(bot.id, target.chatId, messageId);
+          try {
+            const receipt = await conn.sendMessage({
+              chat_id: target.chatId,
+              message_id: messageId,
+              idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
+              sender_name: "你",
+              is_group: !privateChat,
+              text,
+              reply_to_text: replyQuote?.excerpt,
+              mentions: effectiveMentions,
+              attachment_ids: attachmentsByBot.get(bot.id),
+            });
+            if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收消息");
+          } catch (err) {
+            removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
+            rollback?.();
+            queueState.localTurn?.finish();
+            throw err;
+          }
+          const timer = window.setTimeout(() => {
+            queueState.cancelled = true;
+            queueState.localTurn?.finish();
+            showToast(`${bot.name} 未返回完成事件，已停止队列，请确认远端任务状态`, 6000);
+          }, 10 * 60_000);
+          try {
+            await done;
+          } finally {
+            window.clearTimeout(timer);
+          }
+        };
+
+        const fixedTargetGroupId = privateChat
+          ? null
+          : (resolveGroupIdForChat(target.chatId) ??
+            (target.kind === "requirement" ? target.groupId : null));
+
+        void (async () => {
+          try {
+            for (const bot of onlineBots) {
+              if (queueState.cancelled) break;
+              const triggerStillUsable = (messagesByChat[target.chatId] || []).some(
+                (m) => m.id === localMsg.id && !m.deletedAt && !m.excludeFromContext,
+              );
+              if (!triggerStillUsable) {
+                queueState.cancelled = true;
+                break;
+              }
+              const bKey = `${bot.id}:${target.chatId}`;
+              const wasStillQueued = queueState.botIds.delete(bot.id);
+              if (!apiPending.has(bKey)) {
+                delete progressByKey[bKey];
+              }
+              if (!wasStillQueued || apiPending.has(bKey)) {
+                failures.set(bot.id, "已移出队列或忙碌");
+                continue;
+              }
+              const liveBot = resolveLiveDispatchableBot({
+                botId: bot.id,
+                isPrivate: privateChat,
+                targetGroupId: privateChat
+                  ? null
+                  : (resolveGroupIdForChat(target.chatId) ?? fixedTargetGroupId),
+                chatId: target.chatId,
+                requirements: requirements.value,
+                bots: bots.value,
+                groups: groups.value,
+                isOnline: (id) => ensureRuntime(id).status === "online",
+              });
+              if (!liveBot || Boolean(liveBot.api) !== snapshots.has(bot.id)) {
+                failures.set(bot.id, "目标已变更或离线");
+                reportFailures();
+                continue;
+              }
+              try {
+                await dispatchBot(liveBot);
+              } catch {
+                failures.set(bot.id, "发送失败，请检查连接和配置");
+                reportFailures();
+              }
+            }
+          } finally {
+            if (!queueState.cancelled) reportFailures();
+            for (const leftoverId of queueState.botIds) {
+              const bKey = `${leftoverId}:${target.chatId}`;
+              if (!apiPending.has(bKey)) {
+                delete progressByKey[bKey];
+              }
+            }
+            releaseSequentialQueueIfMatch(sequentialQueues, target.chatId, queueState);
+            if (sendLockGuard) {
+              await sendLockGuard.release();
+            }
+          }
+        })();
+        return true;
+      }
+
+      const trackedApiPromises: Array<Promise<void>> = [];
+      const results = await Promise.allSettled(
+        onlineBots.map(async (bot) => {
+          if (bot.api) {
+            const runPromise = runApiTurn(bot, target.chatId, {
+              latestImages: apiImages.length > 0 ? apiImages : undefined,
+              activeSkillNames: opts?.activeSkillNames,
+              overridePeerPolicy: opts?.overridePeerPolicy,
+              cutoffMessageId: localMsg.id,
+              onFailure: (reason) => failures.set(bot.id, reason),
+            }).catch(() => { failures.set(bot.id, "请求异常"); });
+            trackedApiPromises.push(runPromise);
+            return;
+          }
+          const conn = connections.get(bot.id);
+          if (!conn) throw new Error("Bot 已断开连接");
+          const rollback = localNeedsLock
+            ? writeLockCoordinator.markLocalBotPending(target.chatId, bot.id)
+            : undefined;
+          if (rollback === null) throw new Error("Bot 仍在执行任务，请稍后再试");
+          enqueueLocalTriggerId(bot.id, target.chatId, messageId);
+          try {
+            const receipt = await conn.sendMessage({
+              chat_id: target.chatId,
+              message_id: messageId,
+              idempotency_key: `send:${target.chatId}:${messageId}:${bot.id}`,
+              sender_name: "你",
+              is_group: !privateChat,
+              text,
+              reply_to_text: replyQuote?.excerpt,
+              mentions: effectiveMentions,
+              attachment_ids: attachmentsByBot.get(bot.id),
+            });
+            if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收消息");
+          } catch (err) {
+            removeQueuedLocalTriggerId(bot.id, target.chatId, messageId);
+            rollback?.();
+            throw err;
+          }
+        }),
+      );
+
+      if (sendLockGuard) {
+        const guard = sendLockGuard;
+        if (trackedApiPromises.length > 0) {
+          void Promise.allSettled(trackedApiPromises).finally(() => {
+            void guard.release();
+          });
+        } else {
+          await guard.release();
+        }
+      }
+
+      results.forEach((result, index) => {
+        if (result.status === "rejected") {
+          const bot = onlineBots[index];
+          failures.set(bot.id, connections.has(bot.id) ? "本地发送失败或忙碌" : "连接已断开");
+        }
+      });
+      reportFailures();
+      const reportedCount = failures.size;
+      if (trackedApiPromises.length) {
+        void Promise.allSettled(trackedApiPromises).then(() => {
+          if (failures.size > reportedCount) reportFailures();
+        });
+      }
+      if (failures.size === onlineBots.length) return false;
+      return true;
+    } finally {
+      if (!queueHandedOff) {
+        releaseSequentialQueueIfMatch(sequentialQueues, target.chatId, reservedQueue);
+      }
+    }
   }
 
   async function clickInlineButton(msg: ChatMessage, btn: InlineButton): Promise<void> {
@@ -2758,28 +3157,104 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const guardKey = `${msg.id}:${btn.command}`;
     if (pendingButtonKeys[guardKey]) return;
 
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: msg.botId,
+      chatId: msg.chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => Boolean(connections.get(id)) && ensureRuntime(id).status === "online",
+      requireLocalBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "not_member") {
+        showToast("该 Bot 已不在当前群组中，无法执行历史按钮操作。");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("关联的项目或话题已失效，无法执行该按钮操作。");
+      } else if (dispatchCheck.reason === "offline") {
+        showToast("该按钮对应的 Bot 当前离线，无法执行。");
+      } else {
+        showToast("该按钮对应的 Bot 当前不可用，无法执行。");
+      }
+      return;
+    }
+
     const conn = connections.get(msg.botId);
-    if (!conn || ensureRuntime(msg.botId).status !== "online") {
+    if (!conn) {
       showToast("该按钮对应的 Bot 当前离线，无法执行。");
       return;
     }
 
+    const queue = sequentialQueues.get(msg.chatId);
+    if (queue?.localTurn?.botId === msg.botId || queue?.botIds.has(msg.botId)) {
+      showToast("该 Bot 正在执行顺序任务，请稍后再试");
+      return;
+    }
     pendingButtonKeys[guardKey] = true;
-    const idemKey = createIdempotencyKey("btn");
-    const isGroup = msg.chatId.startsWith("grp:");
+    let buttonLockRelease: (() => Promise<void>) | null = null;
     try {
-      await conn.sendMessage({
-        chat_id: msg.chatId,
-        message_id: createId("cb"),
-        idempotency_key: idemKey,
-        sender_name: "你",
-        is_group: isGroup,
-        text: btn.command,
-        direct_bot_callback: true,
-      });
+      let needsWriteLock = false;
+      if (dispatchCheck.requirement && dispatchCheck.project) {
+        const proj = dispatchCheck.project;
+        const req = dispatchCheck.requirement;
+        needsWriteLock = proj.writeDirs.length > 0;
+        if (needsWriteLock) {
+          if (writeLockCoordinator.hasRunningLocalTask(msg.chatId, msg.botId)) {
+            showToast("Bot 仍在执行任务，请稍后再试");
+            return;
+          }
+          const acquiredGuard = await acquireManagedWriteLock(proj, req, false, false);
+          if (!acquiredGuard.ok) {
+            return;
+          }
+          buttonLockRelease = acquiredGuard.release;
+        }
+        const syncRes = await syncRequirementContextDetailed(req.id, [msg.botId]);
+        if (!syncRes.ok) {
+          const failedHint =
+            syncRes.failedBotNames.length > 0 ? `（${syncRes.failedBotNames.join("、")}）` : "";
+          showToast(
+            `项目上下文同步失败${failedHint}，请检查 Bot 连接与目录设置。按钮操作未执行。`,
+            4500,
+          );
+          return;
+        }
+      }
+
+      const idemKey = createIdempotencyKey("btn");
+      const isGroup = !dispatchCheck.isPrivate;
+      const rollback = needsWriteLock
+        ? writeLockCoordinator.markLocalBotPending(msg.chatId, msg.botId)
+        : undefined;
+      if (rollback === null) {
+        showToast("Bot 仍在执行任务，请稍后再试");
+        return;
+      }
+      try {
+        const receipt = await conn.sendMessage({
+          chat_id: msg.chatId,
+          message_id: createId("cb"),
+          idempotency_key: idemKey,
+          sender_name: "你",
+          is_group: isGroup,
+          text: btn.command,
+          direct_bot_callback: true,
+        });
+        if (!receipt.accepted && !receipt.duplicate) throw new Error("Bot 未接收按钮操作");
+      } catch (err) {
+        rollback?.();
+        throw err;
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "按钮回调失败");
     } finally {
+      if (buttonLockRelease) {
+        await buttonLockRelease();
+      }
       window.setTimeout(() => {
         delete pendingButtonKeys[guardKey];
       }, 650);
@@ -2792,6 +3267,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const queue = sequentialQueues.get(target.chatId);
     if (queue) {
       queue.cancelled = true;
+      queue.localTurn?.finish();
       for (const queuedBotId of queue.botIds) {
         const qKey = `${queuedBotId}:${target.chatId}`;
         if (!apiPending.has(qKey)) {
@@ -2813,11 +3289,32 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     for (const b of targetBots) {
       if (b.api) stopApiTurn(b.id, target.chatId);
     }
+    let forceClearedOfflineLocal = false;
+    for (const b of targetBots) {
+      if (b.api || ensureRuntime(b.id).status === "online") continue;
+      const hadPendingLock = writeLockCoordinator.hasRunningLocalTask(target.chatId, b.id);
+      let hadLocalProgress = false;
+      for (const [pKey, prog] of Object.entries(progressByKey)) {
+        if (prog.chatId === target.chatId && prog.botId === b.id && prog.source === "local") {
+          delete progressByKey[pKey];
+          hadLocalProgress = true;
+        }
+      }
+      pendingLocalTriggerIds.delete(`${b.id}:${target.chatId}`);
+      if (hadPendingLock || hadLocalProgress) {
+        writeLockCoordinator.clearLocalBotPending(target.chatId, b.id);
+        forceClearedOfflineLocal = true;
+      }
+    }
     await Promise.allSettled(
       targetBots
-        .filter((b) => ensureRuntime(b.id).status === "online")
+        .filter((b) => !b.api && ensureRuntime(b.id).status === "online")
         .map((b) => connections.get(b.id)?.cancelChat(target.chatId, !privateChat)),
     );
+    if (forceClearedOfflineLocal) {
+      await maybeReleaseProjectLock(target.chatId);
+      showToast("已强制解除离线 Bot 的本地写锁等待，继续操作前请确认远端进程已停止写入。", 5500);
+    }
   }
 
   async function syncRequirementContextDetailed(
@@ -3226,11 +3723,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     if (!savedBot.enabled) {
       evictBotFromSequentialQueues(savedBot.id);
+      for (const key of Array.from(pendingLocalTriggerIds.keys())) {
+        if (key.startsWith(`${savedBot.id}:`)) {
+          pendingLocalTriggerIds.delete(key);
+        }
+      }
       for (const [pKey, p] of Object.entries(progressByKey)) {
         if (p.botId === savedBot.id) {
           stopApiTurn(savedBot.id, p.chatId, true);
           delete progressByKey[pKey];
         }
+      }
+      for (const cid of writeLockCoordinator.clearBotAcrossAllChats(savedBot.id)) {
+        void maybeReleaseProjectLock(cid);
       }
     }
     await saveState();
@@ -3241,11 +3746,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const pending = pendingExternalSend.value;
     if (!pending) return;
     pendingExternalSend.value = null;
+    if (pending.chatId && pending.chatId !== activeChatId.value) {
+      showToast("当前会话已切换，已取消发送");
+      return;
+    }
     if (rememberBots && pending.firstTimeBots.length > 0) {
       const ackSet = new Set(externalSendAckBotIds.value);
       for (const b of pending.firstTimeBots) ackSet.add(b.id);
       externalSendAckBotIds.value = Array.from(ackSet);
       await saveState();
+    }
+    if (pending.chatId && pending.chatId !== activeChatId.value) {
+      showToast("当前会话已切换，已取消发送");
+      return;
     }
     if (pending.customAction) {
       await pending.customAction.run();
@@ -3257,7 +3770,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       pending.stagedFiles,
       pending.forceLockOverride,
       {
-        confirmedExternal: true,
+        confirmedDispatch: pending.dispatch,
         explicitTargetBotIds: pending.explicitTargetBotIds,
         stagedProjectFiles: pending.stagedProjectFiles,
         activeSkillNames: pending.activeSkillNames,
@@ -3389,6 +3902,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     msg.updatedAt = new Date().toISOString();
     await persistMessage(msg);
     emitPatchSyncOp(msg, { excludeFromContext: msg.excludeFromContext, updatedAt: msg.updatedAt });
+    if (msg.excludeFromContext) {
+      cancelQueuedBotsIfTriggerDeleted(chatId, new Set([msg.id]));
+    }
     showToast(msg.excludeFromContext ? "🚫 该消息已排除出上下文" : "↩ 该消息已恢复带入上下文");
   }
 
@@ -3413,6 +3929,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       }
     }
     if (changed > 0) {
+      if (exclude) {
+        cancelQueuedBotsIfTriggerDeleted(chatId, idSet);
+      }
       showToast(
         exclude ? `🚫 已批量排除 ${changed} 条消息出上下文` : `↩ 已批量恢复 ${changed} 条消息到上下文`,
       );
@@ -3446,14 +3965,38 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     messageIds?: string[];
     confirmedExternal?: boolean;
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
-    const writerBot = bots.value.find((b) => b.id === params.writerBotId);
-    if (!writerBot?.api) {
-      showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: params.writerBotId,
+      chatId: params.chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "wrong_bot_kind") {
+        showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
+      } else if (dispatchCheck.reason === "not_member") {
+        showToast("所选执笔 Bot 已不在当前群组中");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("当前话题或关联项目已失效，无法生成会议报告");
+      } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
+        const rt = ensureRuntime(dispatchCheck.bot.id);
+        showToast(rt.lastError || `请先启用并检查 ${dispatchCheck.bot.name} 状态`);
+      } else {
+        showToast("所选执笔 Bot 不可用或已停用");
+      }
       return { ok: false };
     }
-    const rt = ensureRuntime(writerBot.id);
-    if (rt.status !== "online") {
-      showToast(rt.lastError || `请先启用并检查 ${writerBot.name} 状态`);
+    const writerBot = dispatchCheck.bot;
+    const writerApi = writerBot.api;
+    if (!writerApi) {
+      showToast("请选择一个直连 CLI 或 API Bot 作为执笔 AI");
       return { ok: false };
     }
 
@@ -3513,8 +4056,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const resolvedModel = resolveBotModelForChat(writerBot, params.chatId, proj?.id);
     const resolvedEffort = resolveBotReasoningForChat(writerBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...writerBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-      : { ...writerBot.api, reasoningEffort: resolvedEffort.effort };
+      ? { ...writerApi, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...writerApi, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildMeetingReportPrompt({
       mode: params.mode,
@@ -4004,55 +4547,135 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     composerPrefillText.value = { text, seq: (composerPrefillText.value?.seq ?? 0) + 1 };
   }
 
-  async function regenerateBotMessage(msgId: string, overrideBotId?: string): Promise<void> {
+  async function regenerateBotMessage(
+    msgId: string,
+    overrideBotId?: string,
+    confirmedExternal = false,
+  ): Promise<void> {
     const cid = activeChatId.value;
     if (!cid) return;
     const list = messagesByChat[cid] || [];
-    const idx = list.findIndex((m) => m.id === msgId);
+    const idx = list.findIndex((m) => m.id === msgId && !m.deletedAt);
     if (idx < 0) return;
     const targetMsg = list[idx];
+    if (targetMsg.senderType !== "bot") return;
     const botId = overrideBotId || targetMsg.botId;
-    const bot = bots.value.find((b) => b.id === botId);
-    if (!bot?.api) {
-      showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
-      return;
-    }
-    const rt = ensureRuntime(bot.id);
-    if (rt.status !== "online") {
-      showToast(rt.lastError || `请先启用并配置 ${bot.name}`);
-      return;
-    }
-    if (apiPending.has(`${bot.id}:${cid}`)) {
-      showToast(`${bot.name} 仍在回复，请稍候`);
-      return;
-    }
-    if (!externalSendAckBotIds.value.includes(bot.id)) {
-      let userText = "";
-      for (let i = idx - 1; i >= 0; i -= 1) {
-        if (list[i].kind === "context_divider") break;
-        if (list[i].senderType === "user") {
-          userText = list[i].text;
-          break;
-        }
+    if (!botId) return;
+
+    const dispatchCheck = validateChatDispatchTarget({
+      botId,
+      chatId: cid,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "wrong_bot_kind") {
+        showToast("仅直连或 API Bot 支持一键重答 / 换模型重答");
+      } else if (dispatchCheck.reason === "not_member") {
+        showToast("该 Bot 已不在当前群组中，无法重答");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("当前话题或关联项目已失效，无法重答");
+      } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
+        const rt = ensureRuntime(dispatchCheck.bot.id);
+        showToast(rt.lastError || `请先启用并配置 ${dispatchCheck.bot.name}`);
+      } else {
+        showToast("目标 Bot 不可用或已停用，无法重答");
       }
-      if (userText) {
-        prefillComposer(isPrivate.value ? userText : `@${bot.api.handle} ${userText}`);
-        showToast(`该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送`, 4000);
+      return;
+    }
+
+    const bot = dispatchCheck.bot;
+    if (!bot.api) return;
+
+    const activeQueue = sequentialQueues.get(cid);
+    if (
+      isBotBusyInChat({
+        botId: bot.id,
+        chatId: cid,
+        apiPendingKeys: apiPending,
+        queuedBotIds: activeQueue?.botIds,
+      })
+    ) {
+      showToast(`${bot.name} 仍在回复或排队中，请稍候或先停止请求`);
+      return;
+    }
+
+    const triggerUserMsg = findRegenerateTriggerUserMessage(
+      list,
+      msgId,
+      deletedMessageTombstones,
+      overrideBotId,
+    );
+    if (!triggerUserMsg) {
+      showToast("无法确认原始提问或收件人，请重新发送问题");
+      return;
+    }
+    if (triggerUserMsg.excludeFromContext) {
+      showToast("对应的原始提问已被排除出上下文，请先恢复纳入上下文后再重答");
+      return;
+    }
+
+    const buildCheck = validateOpenCodeBuildContext({
+      bot,
+      chatId: cid,
+      requirements: requirements.value,
+      projects: projects.value,
+    });
+    if (!buildCheck.ok) {
+      showToast(
+        `${bot.name} 可写模式（build）要求在已绑定项目目录的话题中使用，请先绑定目录或切回只读 plan 模式`,
+        4500,
+      );
+      return;
+    }
+
+    const images = restorePromptImages(triggerUserMsg);
+    if (!images || (images.length && isDirect(bot.api.provider) && bot.api.provider !== "codex")) {
+      showToast("原图片不可用或当前直连模型不支持图片，请重新上传或选择支持图片的模型");
+      return;
+    }
+
+    if (!confirmedExternal && !externalSendAckBotIds.value.includes(bot.id)) {
+      const cleanUserText = stripAttachmentTextBlocks(triggerUserMsg.text) || triggerUserMsg.text;
+      if (images.length === 0 && cleanUserText) {
+        prefillComposer(
+          dispatchCheck.isPrivate ? cleanUserText : `@${bot.api.handle} ${cleanUserText}`,
+        );
+        showToast("该 Bot 尚未完成首次外发确认，已填入输入框供确认后发送", 4000);
         return;
       }
+      pendingExternalSend.value = {
+        chatId: cid,
+        isGroup: !dispatchCheck.isPrivate,
+        rawText: cleanUserText,
+        stagedFiles: [],
+        forceLockOverride: false,
+        bots: [bot],
+        firstTimeBots: [bot],
+        customAction: {
+          title: "🔄 换模型重答外发确认",
+          summaryText: `将原提问${images.length ? `及 ${images.length} 张图片` : ""}发送给「${bot.name}」重新生成回复，请确认不含敏感凭据。`,
+          run: async () => {
+            await regenerateBotMessage(msgId, overrideBotId, true);
+          },
+        },
+      };
+      return;
     }
-    for (let i = idx - 1; i >= 0; i -= 1) {
-      const m = list[i];
-      if (m.kind === "context_divider") break;
-      if (m.senderType === "user") {
-        if (!m.apiRecipients?.includes(bot.id)) {
-          m.apiRecipients = [...(m.apiRecipients || []), bot.id];
-          await persistMessage(m);
-        }
-        break;
-      }
-    }
-    void runApiTurn(bot, cid);
+
+    const switchingBot = Boolean(overrideBotId && overrideBotId !== targetMsg.botId);
+    void runApiTurn(bot, cid, {
+      cutoffMessageId: triggerUserMsg.id,
+      allowCutoffTargetWithoutRecipient: switchingBot || targetMsg.regenerateRecipientId === bot.id,
+      latestImages: images.length ? images : undefined,
+    });
   }
 
   function resolveBotModelForChat(
@@ -4179,12 +4802,13 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     await saveState();
   }
 
-  async function setOpenCodeDirectMode(
+  async function setDirectBotMode(
     botId: string,
     nextMode: "plan" | "build",
   ): Promise<boolean> {
     const idx = bots.value.findIndex((b) => b.id === botId);
-    if (idx < 0 || bots.value[idx].api?.provider !== "opencode") return false;
+    const currentApi = idx >= 0 ? bots.value[idx].api : undefined;
+    if (!currentApi || !isDirect(currentApi.provider)) return false;
     if (nextMode === "build") {
       const hasBoundDir =
         activeTarget.value?.kind === "requirement" && Boolean(activeProject.value?.workDir?.trim());
@@ -4193,10 +4817,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         return false;
       }
     }
-    const prev = bots.value[idx].api!;
     bots.value[idx] = {
       ...bots.value[idx],
-      api: { ...prev, directMode: nextMode },
+      api: { ...currentApi, directMode: nextMode },
     };
     await saveState();
     const modeLabel =
@@ -4204,6 +4827,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     showToast(t("composer.opencodeModeSwitched", { name: bots.value[idx].name, mode: modeLabel }), 2000);
     return true;
   }
+
+  const setOpenCodeDirectMode = setDirectBotMode;
 
   async function updateBotCachedModels(botId: string, cachedModels: string[]): Promise<void> {
     const idx = bots.value.findIndex((b) => b.id === botId);
@@ -4239,11 +4864,19 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function deleteBot(botId: string): Promise<void> {
     const targetBot = bots.value.find((b) => b.id === botId);
     evictBotFromSequentialQueues(botId);
+    for (const key of Array.from(pendingLocalTriggerIds.keys())) {
+      if (key.startsWith(`${botId}:`)) {
+        pendingLocalTriggerIds.delete(key);
+      }
+    }
     for (const [pKey, p] of Object.entries(progressByKey)) {
       if (p.botId === botId) {
         stopApiTurn(botId, p.chatId, true);
         delete progressByKey[pKey];
       }
+    }
+    for (const cid of writeLockCoordinator.clearBotAcrossAllChats(botId)) {
+      void maybeReleaseProjectLock(cid);
     }
     if (targetBot?.api?.secretId) {
       void deleteApiSecret(targetBot.api.secretId).catch(() => {});
@@ -4269,7 +4902,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
     delete botRuntime[botId];
     bots.value = bots.value.filter((b) => b.id !== botId);
-    const remainingIds = new Set(bots.value.map((b) => b.id));
+    const remainingIds = new Set<string>(bots.value.map((b) => b.id));
     groups.value = pruneGroupBotIds(groups.value, remainingIds, botId);
     if (projectScope.value === dmChatId(botId)) {
       activeTarget.value = null;
@@ -4936,14 +5569,38 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     replies: ChatMessage[];
     confirmedExternal?: boolean;
   }): Promise<{ ok: boolean; pendingConfirm?: boolean }> {
-    const judgeBot = bots.value.find((b) => b.id === params.judgeBotId);
-    if (!judgeBot?.api) {
-      showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+    const dispatchCheck = validateChatDispatchTarget({
+      botId: params.judgeBotId,
+      chatId: params.chatId,
+      bots: bots.value,
+      groups: groups.value,
+      requirements: requirements.value,
+      projects: projects.value,
+      isOnline: (id) => ensureRuntime(id).status === "online",
+      requireApiBot: true,
+    });
+    if (!dispatchCheck.ok) {
+      if (dispatchCheck.reason === "wrong_bot_kind") {
+        showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
+      } else if (dispatchCheck.reason === "not_member") {
+        showToast("所选裁判 Bot 已不在当前群组中");
+      } else if (
+        dispatchCheck.reason === "chat_dead" ||
+        dispatchCheck.reason === "invalid_topic_context"
+      ) {
+        showToast("当前话题或关联项目已失效，无法执行裁决");
+      } else if (dispatchCheck.reason === "offline" && dispatchCheck.bot) {
+        const rt = ensureRuntime(dispatchCheck.bot.id);
+        showToast(rt.lastError || `请先启用并检查 ${dispatchCheck.bot.name} 状态`);
+      } else {
+        showToast("所选裁判 Bot 不可用或已停用");
+      }
       return { ok: false };
     }
-    const rt = ensureRuntime(judgeBot.id);
-    if (rt.status !== "online") {
-      showToast(rt.lastError || `请先启用并检查 ${judgeBot.name} 状态`);
+    const judgeBot = dispatchCheck.bot;
+    const judgeApi = judgeBot.api;
+    if (!judgeApi) {
+      showToast("请选择一个 API 或直连 CLI Bot 作为裁判");
       return { ok: false };
     }
 
@@ -4980,8 +5637,8 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     const resolvedModel = resolveBotModelForChat(judgeBot, params.chatId, proj?.id);
     const resolvedEffort = resolveBotReasoningForChat(judgeBot, params.chatId);
     const effectiveProfile: ApiProfile = resolvedModel
-      ? { ...judgeBot.api, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
-      : { ...judgeBot.api, reasoningEffort: resolvedEffort.effort };
+      ? { ...judgeApi, model: resolvedModel.model, reasoningEffort: resolvedEffort.effort }
+      : { ...judgeApi, reasoningEffort: resolvedEffort.effort };
 
     const prompt = buildJudgeVerdictPrompt(
       params.triggerUserText,
@@ -5003,7 +5660,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         id: createId("msg"),
         chatId: params.chatId,
         botId: judgeBot.id,
-        botHandle: judgeBot.api.handle,
+        botHandle: judgeApi.handle,
         seqId: 0,
         senderType: "bot",
         senderName: `${judgeBot.name} ⚖️`,
@@ -5332,6 +5989,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     delete peerReplyPolicyByChat[req.chatId];
     delete topicModelOverrides[req.chatId];
     delete topicReasoningOverrides[req.chatId];
+    writeLockCoordinator.discardRequirementState(req.projectId, req.id, req.chatId);
     if (projectLocks[req.projectId]?.requirement_id === req.id) {
       await releaseProjectWriteLock(req.projectId, req.id);
       delete projectLocks[req.projectId];
@@ -5366,6 +6024,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     projects.value = projects.value.filter((p) => p.id !== projectId);
     requirements.value = requirements.value.filter((r) => r.projectId !== projectId);
 
+    for (const req of projReqs) {
+      writeLockCoordinator.discardRequirementState(projectId, req.id, req.chatId);
+    }
     if (projectLocks[projectId]) {
       await releaseProjectWriteLock(projectId, "*");
       delete projectLocks[projectId];
@@ -5970,6 +6631,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     resolveBotReasoningForChat,
     setTopicBotReasoning,
     updateBotReasoningEffort,
+    setDirectBotMode,
     setOpenCodeDirectMode,
     updateBotCachedModels,
     requestOpenTopicModelPicker,

@@ -1,4 +1,6 @@
 import test from "node:test";
+import { stripTypeScriptTypes } from "node:module";
+import * as workspace from "../src/services/workspace.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,16 +10,29 @@ import {
   buildForkedTopicMessages,
   buildPinnedSummaryMarkdown,
   computeRemovedGroupBotIds,
+  createWriteLockCoordinator,
   evaluateTargetContextSync,
+  findRegenerateTriggerUserMessage,
+  isBotBusyInChat,
   isChatTargetStillAlive,
   migrateActiveTargetOnGroupDelete,
   normalizeGroupsState,
   pruneGroupBotIds,
+  releaseSequentialQueueIfMatch,
   reorderById,
   resolveChatGroupId,
   resolveLiveDispatchableBot,
   selectContextSyncBots,
+  tryReserveSequentialQueue,
+  validateChatDispatchTarget,
+  validateOpenCodeBuildContext,
 } from "../src/services/workspace.ts";
+import { materializeImportedMessages } from "../src/services/transfer.ts";
+import {
+  acquireProjectWriteLock,
+  getProjectWriteLocks,
+  releaseProjectWriteLock,
+} from "../src/utils/nativeBridge.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -461,4 +476,1069 @@ test("v0.9.6 residual edge cases: deleted topic liveness, group delete different
     "editingBot quick pill click must synchronize providerChoice without overwriting custom bot identity",
   );
   assert.ok(botModalSrc.includes("syncCompatibleProviderChoiceByUrl("));
+});
+
+test("BUG-08 & BUG-10: validateChatDispatchTarget and findRegenerateTriggerUserMessage block removed group bots and missing triggers", () => {
+  const bots = [
+    {
+      id: "api_in",
+      name: "ApiInGroup",
+      avatar: "🤖",
+      color: "#111",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      api: { provider: "deepseek", model: "deepseek-chat", keyEnv: "DEEPSEEK_API_KEY", handle: "api_in" },
+    },
+    {
+      id: "api_removed",
+      name: "ApiRemovedFromGroup",
+      avatar: "🤖",
+      color: "#222",
+      host: "127.0.0.1",
+      port: 0,
+      token: "",
+      enabled: true,
+      api: { provider: "deepseek", model: "deepseek-chat", keyEnv: "DEEPSEEK_API_KEY", handle: "api_out" },
+    },
+    {
+      id: "local_in",
+      name: "LocalInGroup",
+      avatar: "🛠️",
+      color: "#333",
+      host: "127.0.0.1",
+      port: 18791,
+      token: "",
+      enabled: true,
+    },
+    {
+      id: "local_removed",
+      name: "LocalRemovedFromGroup",
+      avatar: "🛠️",
+      color: "#444",
+      host: "127.0.0.1",
+      port: 18792,
+      token: "",
+      enabled: true,
+    },
+  ];
+  const groups = [{ id: "g1", name: "核心群", botIds: ["api_in", "local_in"], mode: "mention", maxTurns: 4 }];
+  const projects = [
+    {
+      id: "p1",
+      groupId: "g1",
+      name: "Mayflower",
+      icon: "🌸",
+      workDir: "/repo/mayflower",
+      background: "",
+      writeDirs: ["/repo/mayflower"],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "p_priv",
+      groupId: "dm:api_in",
+      name: "PrivateProj",
+      icon: "🔒",
+      workDir: "/repo/priv",
+      background: "",
+      writeDirs: [],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+  const requirements = [
+    {
+      id: "r1",
+      groupId: "g1",
+      projectId: "p1",
+      title: "Topic 1",
+      chatId: "grp:g1:proj:p1:req:r1",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "r_priv",
+      groupId: "dm:api_in",
+      projectId: "p_priv",
+      title: "Private Topic",
+      chatId: "dm:api_in:proj:p_priv:req:r_priv",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+
+  // BUG-08: Removed group API bot cannot regenerate even though globally enabled & online
+  const removedRegen = validateChatDispatchTarget({
+    botId: "api_removed",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(removedRegen.ok, false);
+  if (!removedRegen.ok) assert.equal(removedRegen.reason, "not_member");
+
+  // Active group API bot succeeds
+  const validRegen = validateChatDispatchTarget({
+    botId: "api_in",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(validRegen.ok, true);
+
+  // Private topic rejects other bots
+  const wrongDmOwner = validateChatDispatchTarget({
+    botId: "api_removed",
+    chatId: "dm:api_in:proj:p_priv:req:r_priv",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireApiBot: true,
+  });
+  assert.equal(wrongDmOwner.ok, false);
+  if (!wrongDmOwner.ok) assert.equal(wrongDmOwner.reason, "not_member");
+
+  // BUG-10: Removed group local bot cannot execute historical inline button callback
+  const removedBtn = validateChatDispatchTarget({
+    botId: "local_removed",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects,
+    isOnline: () => true,
+    requireLocalBot: true,
+  });
+  assert.equal(removedBtn.ok, false);
+  if (!removedBtn.ok) assert.equal(removedBtn.reason, "not_member");
+
+  // BUG-10: Broken/deleted project or mismatched project-topic groupId blocks inline button callback
+  const brokenProjBtn = validateChatDispatchTarget({
+    botId: "local_in",
+    chatId: "grp:g1:proj:p1:req:r1",
+    bots,
+    groups,
+    requirements,
+    projects: [],
+    isOnline: () => true,
+    requireLocalBot: true,
+  });
+  assert.equal(brokenProjBtn.ok, false);
+  if (!brokenProjBtn.ok) assert.equal(brokenProjBtn.reason, "invalid_topic_context");
+
+  // Trigger user message lookup stops at context_divider and ignores deleted user prompts
+  const msgs = [
+    { id: "u1", chatId: "c1", apiRecipients: ["api_in"], senderType: "user", senderName: "你", text: "第一问", createdAt: "t1" },
+    { id: "b1", chatId: "c1", botId: "api_in", senderType: "bot", senderName: "AI", text: "第一答", createdAt: "t2" },
+    { id: "div1", chatId: "c1", kind: "context_divider", senderType: "system", senderName: "系统", text: "分隔", createdAt: "t3" },
+    { id: "u2_del", chatId: "c1", senderType: "user", senderName: "你", text: "已删提问", deletedAt: "t4_del", createdAt: "t4" },
+    { id: "b2", chatId: "c1", botId: "api_in", senderType: "bot", senderName: "AI", text: "孤儿回复", createdAt: "t5" },
+  ];
+  assert.equal(findRegenerateTriggerUserMessage(msgs, "b1")?.id, "u1");
+  assert.equal(findRegenerateTriggerUserMessage(msgs, "b2"), null);
+});
+
+test("BUG-09, BUG-11, BUG-12: OpenCode build lock mutex, attachment upload failure lock rollback, and queued bot busy guard", async () => {
+  const openCodeBuildBot = {
+    id: "oc_build",
+    api: { provider: "opencode", model: "", handle: "opencode", directMode: "build" },
+  };
+  const openCodePlanBot = {
+    id: "oc_plan",
+    api: { provider: "opencode", model: "", handle: "opencode_plan", directMode: "plan" },
+  };
+  const projects = [
+    {
+      id: "proj_lock",
+      groupId: "g1",
+      name: "LockedRepo",
+      icon: "🦀",
+      workDir: "/workspace/locked-repo",
+      background: "",
+      writeDirs: ["/workspace/locked-repo"],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "proj_noworkdir",
+      groupId: "g1",
+      name: "NoDirRepo",
+      icon: "📁",
+      workDir: "   ",
+      background: "",
+      writeDirs: [],
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+  const requirements = [
+    {
+      id: "req_a",
+      groupId: "g1",
+      projectId: "proj_lock",
+      title: "话题 A",
+      chatId: "grp:g1:proj:proj_lock:req:req_a",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "req_b",
+      groupId: "g1",
+      projectId: "proj_lock",
+      title: "话题 B",
+      chatId: "grp:g1:proj:proj_lock:req:req_b",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+    {
+      id: "req_nodir",
+      groupId: "g1",
+      projectId: "proj_noworkdir",
+      title: "无目录话题",
+      chatId: "grp:g1:proj:proj_noworkdir:req:req_nodir",
+      status: "in_progress",
+      createdAt: "2026-12-19T00:00:00Z",
+    },
+  ];
+
+  // BUG-09: OpenCode build requires bound workDir topic; plan mode does not require write lock
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodePlanBot,
+      chatId: "dm:oc_plan",
+      requirements,
+      projects,
+    }),
+    { needsLock: false, ok: true },
+  );
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodeBuildBot,
+      chatId: "dm:oc_build",
+      requirements,
+      projects,
+    }),
+    { needsLock: true, ok: false, reason: "missing_workdir" },
+  );
+  assert.deepEqual(
+    validateOpenCodeBuildContext({
+      bot: openCodeBuildBot,
+      chatId: "grp:g1:proj:proj_noworkdir:req:req_nodir",
+      requirements,
+      projects,
+    }),
+    { needsLock: true, ok: false, reason: "missing_workdir" },
+  );
+  const validBuildCtx = validateOpenCodeBuildContext({
+    bot: openCodeBuildBot,
+    chatId: "grp:g1:proj:proj_lock:req:req_b",
+    requirements,
+    projects,
+  });
+  assert.equal(validBuildCtx.ok, true);
+  assert.equal(validBuildCtx.needsLock, true);
+
+  // BUG-09 & BUG-11: Cross-topic write lock blocks Topic B regenerate while Topic A holds lock; rollback releases cleanly
+  await releaseProjectWriteLock("proj_lock", "*");
+  const lockA = await acquireProjectWriteLock("proj_lock", "req_a", "话题 A", false);
+  assert.equal(lockA.acquired, true);
+
+  // Same topic re-entrant lock acquisition (e.g. sendChatMessage -> runApiTurn) succeeds
+  const reentrantA = await acquireProjectWriteLock("proj_lock", "req_a", "话题 A", false);
+  assert.equal(reentrantA.acquired, true);
+
+  // Topic B attempting regenerate while Topic A holds lock is rejected
+  const blockedB = await acquireProjectWriteLock("proj_lock", "req_b", "话题 B", false);
+  assert.equal(blockedB.acquired, false);
+  assert.equal(blockedB.holder?.requirement_id, "req_a");
+
+  // Simulate BUG-11 attachment upload failure cleanup releasing Topic A's lock
+  await releaseProjectWriteLock("proj_lock", "req_a");
+  assert.equal((await getProjectWriteLocks()).some((l) => l.project_id === "proj_lock"), false);
+
+  // After rollback release, Topic B immediately acquires the project write lock without residue
+  const unblockedB = await acquireProjectWriteLock("proj_lock", "req_b", "话题 B", false);
+  assert.equal(unblockedB.acquired, true);
+  await releaseProjectWriteLock("proj_lock", "req_b");
+
+  // BUG-12: Queued bot (not yet in apiPending) is detected as busy and blocked from duplicate regenerate
+  const apiPending = new Map([["bot_a:chat_1", "req_1"]]);
+  const queuedBotIds = new Set(["bot_b"]);
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_a", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    true,
+  );
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_b", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    true,
+  );
+  assert.equal(
+    isBotBusyInChat({ botId: "bot_c", chatId: "chat_1", apiPendingKeys: apiPending, queuedBotIds }),
+    false,
+  );
+
+  // Source wiring guards across MessageList.vue and workbench.ts for BUG-08..BUG-13
+  const msgListSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/MessageList.vue"),
+    "utf8",
+  );
+  assert.ok(
+    msgListSrc.includes("function canRegenerateSameBot") &&
+      msgListSrc.includes("store.chatBots.some((b) => b.id === msg.botId && b.api"),
+    "MessageList.vue must gate same-bot regenerate button on store.chatBots membership",
+  );
+
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function runApiTurn[\s\S]*?validateChatDispatchTarget\([\s\S]*?validateOpenCodeBuildContext\([\s\S]*?acquireManagedWriteLock\([\s\S]*?plan\.cutoffMissing[\s\S]*?plan\.cutoffTargetMismatch/,
+    "runApiTurn must enforce membership, OpenCode build lock, and missing/mismatched cutoff abort",
+  );
+  assert.match(
+    workbenchSrc,
+    /try\s*\{[\s\S]*?conn\.uploadAttachment\(f\)[\s\S]*?await appendAndPersistMessage\(localMsg\);[\s\S]*?\}\s*catch\s*\(err\)\s*\{[\s\S]*?await sendLockGuard\.release\(\);/,
+    "sendChatMessage must roll back acquired write lock when attachment upload or message persistence throws",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function clickInlineButton[\s\S]*?validateChatDispatchTarget\([\s\S]*?requireLocalBot:\s*true[\s\S]*?acquireManagedWriteLock\([\s\S]*?syncRequirementContextDetailed\(req\.id,\s*\[msg\.botId\]\)/,
+    "clickInlineButton must validate group membership, acquire atomic write lock, and sync context before sending callback",
+  );
+  assert.match(
+    workbenchSrc,
+    /async function regenerateBotMessage[\s\S]*?validateChatDispatchTarget\([\s\S]*?isBotBusyInChat\([\s\S]*?findRegenerateTriggerUserMessage\([\s\S]*?runApiTurn\(bot,\s*cid,\s*\{\s*cutoffMessageId:\s*triggerUserMsg\.id,\s*allowCutoffTargetWithoutRecipient:\s*switchingBot \|\| targetMsg\.regenerateRecipientId === bot\.id,\s*latestImages:/,
+    "regenerateBotMessage must enforce membership, queue/running busy check, and original prompt cutoffMessageId without mutating apiRecipients",
+  );
+});
+
+test("BUG-14: triggerMessageId exact matching on deleted prompt & interleaved replies, recipient immutability, and fork/import ID remapping", () => {
+  // 1. Interleaved replies: u1 (for BotA) -> u2 (for BotB) -> bB (for u2) -> bA (late reply for u1)
+  const interleaved = [
+    { id: "u1", chatId: "c1", senderType: "user", senderName: "你", text: "问A的问题", apiRecipients: ["bot_a"], createdAt: "t1" },
+    { id: "u2", chatId: "c1", senderType: "user", senderName: "你", text: "问B的问题", apiRecipients: ["bot_b"], createdAt: "t2" },
+    { id: "bB", chatId: "c1", botId: "bot_b", senderType: "bot", senderName: "BotB", text: "B的回答", triggerMessageId: "u2", createdAt: "t3" },
+    { id: "bA", chatId: "c1", botId: "bot_a", senderType: "bot", senderName: "BotA", text: "A迟到的回答", triggerMessageId: "u1", createdAt: "t4" },
+  ];
+  assert.equal(findRegenerateTriggerUserMessage(interleaved, "bA")?.id, "u1");
+  assert.equal(findRegenerateTriggerUserMessage(interleaved, "bB")?.id, "u2");
+
+  // 2. Deleted original prompt: deleting u2 must NOT allow bB to fall back to u1
+  const afterPhysicalDeleteU2 = interleaved.filter((m) => m.id !== "u2");
+  assert.equal(findRegenerateTriggerUserMessage(afterPhysicalDeleteU2, "bB"), null);
+  assert.equal(findRegenerateTriggerUserMessage(afterPhysicalDeleteU2, "bA")?.id, "u1");
+
+  // Tombstone or deletedAt on u1 also blocks bA from regenerating
+  assert.equal(findRegenerateTriggerUserMessage(interleaved, "bA", { u1: "2026-12-19T03:00:00Z" }), null);
+
+  // Legacy messages without triggerMessageId: consecutive same-bot replies after deleted middle prompt return null
+  const legacyAfterDelete = [
+    { id: "u1", chatId: "c1", senderType: "user", senderName: "你", text: "旧问题1", createdAt: "t1" },
+    { id: "b1", chatId: "c1", botId: "bot_a", senderType: "bot", senderName: "BotA", text: "旧回答1", createdAt: "t2" },
+    { id: "b2", chatId: "c1", botId: "bot_a", senderType: "bot", senderName: "BotA", text: "旧回答2(原提问已删)", createdAt: "t4" },
+  ];
+  assert.equal(findRegenerateTriggerUserMessage(legacyAfterDelete, "b2"), null);
+
+  // 3. Topic fork remaps triggerMessageId alongside message id and replyTo.messageId
+  let forkSeq = 0;
+  const forked = buildForkedTopicMessages(
+    interleaved,
+    "bA",
+    "grp:g1:proj:p1:req:forked",
+    (p = "msg") => `${p}_fork_${++forkSeq}`,
+  );
+  assert.ok(Array.isArray(forked) && forked.length === 4);
+  const [forkU1, forkU2, forkBB, forkBA] = forked;
+  assert.notEqual(forkU1.id, "u1");
+  assert.notEqual(forkU2.id, "u2");
+  assert.equal(forkBA.triggerMessageId, forkU1.id);
+  assert.equal(forkBB.triggerMessageId, forkU2.id);
+  assert.equal(findRegenerateTriggerUserMessage(forked, forkBA.id)?.id, forkU1.id);
+  assert.equal(findRegenerateTriggerUserMessage(forked, forkBB.id)?.id, forkU2.id);
+
+  // 4. Historical import remaps triggerMessageId to newly materialized message IDs
+  let impSeq = 0;
+  const imported = materializeImportedMessages({
+    messages: interleaved,
+    newChatId: "grp:g1:proj:p1:req:imported",
+    makeId: (p) => `${p}_imp_${++impSeq}`,
+    bots: [],
+  });
+  const [impU1, impU2, impBB, impBA] = imported.messages;
+  assert.notEqual(impU1.id, "u1");
+  assert.equal(impBA.triggerMessageId, impU1.id);
+  assert.equal(impBB.triggerMessageId, impU2.id);
+  assert.equal(findRegenerateTriggerUserMessage(imported.messages, impBA.id)?.id, impU1.id);
+
+  // 5. Verify regenerateBotMessage in workbench.ts never mutates triggerUserMsg.apiRecipients
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  const regenFnMatch = workbenchSrc.match(
+    /async function regenerateBotMessage[\s\S]*?function resolveBotModelForChat/,
+  );
+  assert.ok(regenFnMatch, "regenerateBotMessage block found");
+  assert.equal(
+    regenFnMatch[0].includes("apiRecipients"),
+    false,
+    "regenerateBotMessage must not mutate historical apiRecipients",
+  );
+  assert.match(
+    workbenchSrc,
+    /const resolvedTriggerId = opts\?\.cutoffMessageId\?\.trim\(\) \|\| plan\.targetUserMessageId;[\s\S]*?triggerMessageId:\s*resolvedTriggerId/,
+    "runApiTurn must persist triggerMessageId on newly created bot replies",
+  );
+});
+
+test("BUG-15, BUG-16, BUG-18: early local bot completion lock release, pre-await sequential queue reservation, and atomic inline button write lock", async () => {
+  await releaseProjectWriteLock("proj_coord", "*");
+  const progress = [];
+  const observedLocks = new Map();
+  const reqMap = new Map([
+    ["grp:g1:proj:proj_coord:req:req_a", { id: "req_a", projectId: "proj_coord", title: "话题 A", chatId: "grp:g1:proj:proj_coord:req:req_a" }],
+    ["grp:g1:proj:proj_coord:req:req_b", { id: "req_b", projectId: "proj_coord", title: "话题 B", chatId: "grp:g1:proj:proj_coord:req:req_b" }],
+  ]);
+
+  const coord = createWriteLockCoordinator({
+    acquireBackendLock: (pid, rid, title, force) => acquireProjectWriteLock(pid, rid, title, force),
+    releaseBackendLock: (pid, rid) => releaseProjectWriteLock(pid, rid),
+    getProgress: () => progress,
+    resolveRequirementByChatId: (cid) => reqMap.get(cid),
+    resolveChatIdByRequirementId: (rid) =>
+      Array.from(reqMap.values()).find((r) => r.id === rid)?.chatId,
+    onHolderObserved: (pid, holder) => observedLocks.set(pid, holder),
+    onRequirementUnlocked: (pid, rid) => {
+      if (observedLocks.get(pid)?.requirement_id === rid) {
+        observedLocks.delete(pid);
+      }
+    },
+  });
+
+  const proj = { id: "proj_coord", name: "CoordRepo" };
+  const reqA = reqMap.get("grp:g1:proj:proj_coord:req:req_a");
+  const reqB = reqMap.get("grp:g1:proj:proj_coord:req:req_b");
+
+  // === BUG-15: Local bot finishes BEFORE OpenCode build refcount hits zero ===
+  const outerSendLock = await coord.acquire(proj, reqA, false);
+  assert.equal(outerSendLock.ok, true);
+  const openCodeTurnLock = await coord.acquire(proj, reqA, false);
+  assert.equal(openCodeTurnLock.ok, true);
+  coord.markLocalBotPending(reqA.chatId, "local_fast");
+
+  // Local bot finishes early while OpenCode is still running
+  coord.clearLocalBotPending(reqA.chatId, "local_fast");
+  const releasedTooEarly = await coord.maybeReleaseForChat(reqA.chatId);
+  assert.equal(releasedTooEarly, false, "Lock must stay held while OpenCode refcount > 0");
+  assert.equal((await coord.acquire(proj, reqB, false)).ok, false);
+
+  // Now OpenCode finishes and outer send guard settles -> refcount drops to 0 and re-checks local state
+  if (openCodeTurnLock.ok) await openCodeTurnLock.release();
+  if (outerSendLock.ok) await outerSendLock.release();
+
+  // Lock must be released immediately without waiting for another local event!
+  assert.equal(observedLocks.has("proj_coord"), false);
+  assert.equal((await getProjectWriteLocks()).some((l) => l.project_id === "proj_coord"), false);
+
+  // Verify symmetric ordering: OpenCode finishes first while local bot is still running
+  const outerSendLock2 = await coord.acquire(proj, reqA, false);
+  coord.markLocalBotPending(reqA.chatId, "local_slow");
+  if (outerSendLock2.ok) await outerSendLock2.release();
+  // Still held because local_slow hasn't completed yet
+  assert.equal((await coord.acquire(proj, reqB, false)).ok, false);
+  coord.clearLocalBotPending(reqA.chatId, "local_slow");
+  await coord.maybeReleaseForChat(reqA.chatId);
+  assert.equal((await getProjectWriteLocks()).some((l) => l.project_id === "proj_coord"), false);
+
+  // === BUG-18: Inline button callback acquires atomic write lock across sync -> send -> completion ===
+  const btnLockA = await coord.acquire(proj, reqA, false);
+  assert.equal(btnLockA.ok, true);
+  // While Topic A's button callback is syncing context (before sendMessage), Topic B CANNOT acquire lock
+  const concurrentTopicBDuringSync = await coord.acquire(proj, reqB, false);
+  assert.equal(concurrentTopicBDuringSync.ok, false);
+
+  // Topic A button callback dispatches to local bot and releases outer guard into local event tracking
+  coord.markLocalBotPending(reqA.chatId, "local_btn_bot");
+  if (btnLockA.ok) await btnLockA.release();
+  // While local_btn_bot is executing the button command, Topic B still CANNOT acquire lock
+  const concurrentTopicBDuringExec = await coord.acquire(proj, reqB, false);
+  assert.equal(concurrentTopicBDuringExec.ok, false);
+
+  // Local bot completes button command -> lock releases cleanly, Topic B can now acquire
+  coord.clearLocalBotPending(reqA.chatId, "local_btn_bot");
+  await coord.maybeReleaseForChat(reqA.chatId);
+  const topicBAfterBtnDone = await coord.acquire(proj, reqB, false);
+  assert.equal(topicBAfterBtnDone.ok, true);
+  if (topicBAfterBtnDone.ok) await topicBAfterBtnDone.release();
+
+  // === BUG-16: Pre-await sequential queue reservation prevents two queues on the same topic from overwriting ===
+  const seqRegistry = new Map();
+  const q1 = tryReserveSequentialQueue(seqRegistry, reqA.chatId, ["bot_a", "bot_b"]);
+  assert.ok(q1);
+  assert.equal(q1.phase, "preparing");
+  // Simulate bot_a dequeued and running while bot_b remains; second sequential send targets disjoint bots [bot_c, bot_d]
+  q1.phase = "running";
+  q1.botIds.delete("bot_a");
+  const q2 = tryReserveSequentialQueue(seqRegistry, reqA.chatId, ["bot_c", "bot_d"]);
+  assert.equal(q2, null, "Second sequential queue on the same topic must be rejected");
+  assert.equal(seqRegistry.get(reqA.chatId), q1, "Original queue q1 must never be overwritten");
+  // Failed second attempt cleanup must not delete q1
+  releaseSequentialQueueIfMatch(seqRegistry, reqA.chatId, q2);
+  assert.equal(seqRegistry.get(reqA.chatId), q1);
+  // Once q1 finishes, topic can accept a new sequential queue
+  releaseSequentialQueueIfMatch(seqRegistry, reqA.chatId, q1);
+  const q3 = tryReserveSequentialQueue(seqRegistry, reqA.chatId, ["bot_c", "bot_d"]);
+  assert.ok(q3);
+  releaseSequentialQueueIfMatch(seqRegistry, reqA.chatId, q3);
+
+  // Verify pre-await reservation wiring in workbench.ts (tryReserveSequentialQueue appears BEFORE first await readFileAsDataUrl)
+  const workbenchSrc = fs.readFileSync(
+    path.join(__dirname, "../src/stores/workbench.ts"),
+    "utf8",
+  );
+  const sendBlock = workbenchSrc.slice(
+    workbenchSrc.indexOf("async function sendChatMessage"),
+    workbenchSrc.indexOf("async function clickInlineButton"),
+  );
+  const reservePos = sendBlock.indexOf("tryReserveSequentialQueue(");
+  const firstAwaitPos = sendBlock.indexOf("await ");
+  assert.ok(
+    reservePos > 0 && firstAwaitPos > reservePos,
+    "sendChatMessage must call tryReserveSequentialQueue synchronously before its first await",
+  );
+});
+
+test("BUG-19: reject ambiguous legacy replies and restrict overrides to a different bot", () => {
+  const a = { id: "a", chatId: "c", senderType: "user", apiRecipients: ["A"] };
+  const b = { ...a, id: "b", apiRecipients: ["B"] };
+  const reply = { id: "r", chatId: "c", senderType: "bot", botId: "A" };
+  const peer = { ...reply, id: "peer", botId: "B", triggerMessageId: "b" };
+  const find = (history, override) =>
+    findRegenerateTriggerUserMessage(history, "r", undefined, override);
+  assert.equal(find([a, b, reply]), null);
+  assert.equal(find([a, b, peer, reply], "B"), null);
+  assert.equal(find([a, { ...a, id: "a2" }, reply]), null);
+  assert.equal(find([{ ...a, apiRecipients: undefined }, reply]), null);
+  assert.equal(find([a, reply]), a);
+  const tagged = { ...reply, triggerMessageId: "b" };
+  assert.equal(find([a, b, tagged]), null);
+  assert.equal(find([a, b, tagged], "A"), null);
+  assert.equal(find([a, b, tagged], "C"), b);
+  assert.deepEqual(b.apiRecipients, ["B"]);
+});
+
+test("BUG-20: duplicate send and callback cannot clear an outstanding local write", async () => {
+  const { coord, req, releases } = lockFixture([]);
+  const first = await coord.acquire({ id: "p" }, req);
+  const rollback = coord.markLocalBotPending("c", "A");
+  await first.release();
+  for (const action of ["send", "button"]) {
+    const guard = await coord.acquire({ id: "p" }, req);
+    assert.equal(coord.markLocalBotPending("c", "A"), null, action);
+    await guard.release();
+    assert.equal(releases.length, 0);
+  }
+  coord.clearLocalBotPending("c", "A");
+  const retry = coord.markLocalBotPending("c", "A");
+  rollback();
+  assert.equal(await coord.maybeReleaseForChat("c"), false);
+  retry();
+  assert.equal(await coord.maybeReleaseForChat("c"), true);
+  assert.equal(releases.length, 1);
+});
+
+function lockFixture(progress) {
+  const releases = [];
+  const req = { id: "r", projectId: "p", chatId: "c", title: "topic" };
+  const coord = createWriteLockCoordinator({
+    acquireBackendLock: async () => ({ acquired: true }),
+    releaseBackendLock: async (...args) => releases.push(args),
+    resolveRequirementByChatId: () => req,
+    resolveChatIdByRequirementId: () => req.chatId,
+    getProgress: () => progress,
+  });
+  return { coord, req, releases };
+}
+
+test("BUG-21: local completion releases despite pending API and queue progress", async () => {
+  const progress = [
+    { chatId: "c", botId: "api", source: "api" },
+    { chatId: "c", botId: "queued", source: "queue" },
+    { chatId: "c", botId: "A", source: "local" },
+  ];
+  const { coord, req, releases } = lockFixture(progress);
+  const guard = await coord.acquire({ id: "p" }, req);
+  await guard.release();
+  assert.equal(releases.length, 0);
+  progress.pop();
+  assert.equal(await coord.maybeReleaseForChat("c"), true);
+  progress.length = 0;
+  assert.deepEqual(releases, [["p", "r"]]);
+});
+
+test("BUG-25: an in-flight reacquisition cannot be overtaken by the first release", async () => {
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let held = false;
+  const coord = createWriteLockCoordinator({
+    acquireBackendLock: async () => {
+      if (held) {
+        entered.resolve();
+        await resume.promise;
+      }
+      held = true;
+      return { acquired: true };
+    },
+    releaseBackendLock: async () => { held = false; },
+    getProgress: () => [],
+  });
+  const req = { id: "r", chatId: "c" };
+  const first = await coord.acquire({ id: "p" }, req);
+  const next = coord.acquire({ id: "p" }, req);
+  await entered.promise;
+  const releasing = first.release();
+  resume.resolve();
+  const second = await next;
+  await releasing;
+  assert.equal(held, true);
+  await second.release();
+  assert.equal(held, false);
+});
+
+test("BUG-26: a switched reply carries scoped approval and imports cannot grant it", () => {
+  const prompt = { id: "u", chatId: "c", senderType: "user", apiRecipients: ["A"], text: "Q" };
+  const reply = { id: "r", chatId: "c", senderType: "bot", botId: "B", triggerMessageId: "u",
+    regenerateRecipientId: "B", text: "R" };
+  assert.equal(findRegenerateTriggerUserMessage([prompt, reply], "r"), prompt);
+  assert.equal(findRegenerateTriggerUserMessage([prompt, { ...reply, botId: "C" }], "r"), null);
+  let n = 0;
+  const result = materializeImportedMessages({
+    messages: [prompt, reply], newChatId: "new", bots: [], makeId: () => String(++n),
+  });
+  assert.equal(result.messages[1].regenerateRecipientId, undefined);
+  assert.deepEqual(prompt.apiRecipients, ["A"]);
+});
+
+// Exercise the store's actual functions without loading Vue or a native runtime.
+function storeActions(names, bindings) {
+  const src = fs.readFileSync(path.join(__dirname, "../src/stores/workbench.ts"), "utf8");
+  const body = names.map((name) => {
+    const start = src.search(new RegExp("^  (?:async )?function " + name + "\\(", "m"));
+    assert.notEqual(start, -1, name);
+    return src.slice(start, src.indexOf("\n  }", start) + 4);
+  }).join("\n");
+  const deps = { ...workspace, ...bindings };
+  return Function(...Object.keys(deps), stripTypeScriptTypes(body) + "\nreturn {" + names.join(",") + "};")(
+    ...Object.values(deps),
+  );
+}
+
+test("BUG-22: switching chat during asynchronous confirmation aborts the send", async () => {
+  const activeChatId = { value: "a" };
+  let sent = false;
+  const { confirmPendingExternalSend } = storeActions(["confirmPendingExternalSend"], {
+    activeChatId, externalSendAckBotIds: { value: [] },
+    pendingExternalSend: { value: { chatId: "a", firstTimeBots: [{ id: "A" }] } },
+    saveState: async () => { activeChatId.value = "b"; },
+    showToast: () => {}, sendChatMessage: async () => { sent = true; },
+  });
+  await confirmPendingExternalSend(true);
+  assert.equal(sent, false);
+});
+
+function localDispatchFixture(rejectSecond = false) {
+  const chatId = "grp:g:proj:p:req:r";
+  const bots = [{ id: "A", name: "Alpha" }, { id: "B", name: "Beta" }];
+  const sent = [], notices = [], history = [];
+  const req = { chatId, id: "r", projectId: "p", groupId: "g" };
+  const connections = new Map(bots.map((b) => [b.id, {
+    sendMessage: async () => {
+      sent.push(b.id);
+      return { accepted: !(rejectSecond && b.id === "B") };
+    },
+  }]));
+  const actions = storeActions(["sendChatMessage", "enqueueLocalTriggerId", "consumeLocalTriggerId",
+    "removeQueuedLocalTriggerId", "completeLocalTurn"], {
+    activeTarget: { value: { ...req, kind: "requirement", requirementId: "r" } },
+    activeProject: { value: { id: "p", groupId: "g", writeDirs: [] } },
+    activeRequirement: { value: req }, activeChatId: { value: chatId },
+    chatBots: { value: bots }, bots: { value: bots }, groups: { value: [{ id: "g", botIds: ["A", "B"] }] },
+    requirements: { value: [req] }, isPrivate: { value: false }, replyDraft: { value: null },
+    sequentialQueues: new Map(), pendingLocalTriggerIds: new Map(), apiPending: new Map(),
+    progressByKey: {}, connections, messagesByChat: { [chatId]: history },
+    createId: () => "u", ensureRuntime: () => ({ status: "online" }), extractMentions: () => [],
+    resolveGroupIdForChat: () => "g", appendAndPersistMessage: async (m) => history.push(m),
+    syncRequirementContextDetailed: async () => ({ ok: true }), window: globalThis,
+    writeLockCoordinator: lockFixture([]).coord, maybeReleaseProjectLock: async () => {},
+    showToast: (text) => notices.push(text),
+  });
+  return { ...actions, chatId, sent, notices };
+}
+
+test("BUG-29/31: HTTP acceptance alone cannot advance the queue, explicit triggers are consumed", async () => {
+  const f = localDispatchFixture();
+  await f.sendChatMessage("Q", [], false, { dispatchMode: "sequential" });
+  await new Promise(setImmediate);
+  assert.deepEqual(f.sent, ["A"]);
+  await f.completeLocalTurn("A", f.chatId, "unrelated");
+  assert.deepEqual(f.sent, ["A"]);
+  for (const id of ["A", "B"]) {
+    assert.equal(f.consumeLocalTriggerId(id, f.chatId, "u"), "u");
+    await f.completeLocalTurn(id, f.chatId, "u");
+    await new Promise(setImmediate);
+    assert.equal(f.consumeLocalTriggerId(id, f.chatId), undefined);
+  }
+  assert.deepEqual(f.sent, ["A", "B"]);
+});
+
+test("BUG-33: partial rejection names only the failed local bot", async () => {
+  const f = localDispatchFixture(true);
+  assert.equal(await f.sendChatMessage("Q", [], false, { dispatchMode: "parallel" }), true);
+  assert.match(f.notices.at(-1), /Beta/);
+  assert.doesNotMatch(f.notices.at(-1), /Alpha/);
+});
+
+test("BUG-23: connection loss preserves the pending write until a terminal event", async () => {
+  const { coord, req, releases } = lockFixture([]);
+  const guard = await coord.acquire({ id: "p" }, req);
+  coord.markLocalBotPending("c", "A");
+  await guard.release();
+  const progress = { source: "local", chatId: "c", botId: "A" };
+  const pending = new Map([["A:c", ["u"]]]);
+  const f = storeActions(["ensureBotConnection", "completeLocalTurn", "consumeLocalTriggerId"], {
+    BotConnection: class { constructor(_bot, callbacks) { this.callbacks = callbacks; } },
+    connections: new Map(), ensureRuntime: () => ({}), progressByKey: { p: progress },
+    requirements: { value: [req] }, writeLockCoordinator: coord, pendingLocalTriggerIds: pending,
+    sequentialQueues: new Map(), maybeReleaseProjectLock: coord.maybeReleaseForChat, showToast: () => {},
+  });
+  const conn = f.ensureBotConnection({ id: "A" });
+  conn.callbacks.onStatusChange("A", "offline");
+  assert.equal(await coord.maybeReleaseForChat("c"), false);
+  assert.equal(releases.length, 0);
+  assert.equal(f.consumeLocalTriggerId("A", "c"), "u");
+  await f.completeLocalTurn("A", "c", "u");
+  assert.equal(releases.length, 1);
+});
+
+test("BUG-30: queued plan keeps policy and model across an asynchronous skill read", async () => {
+  const skill = Promise.withResolvers();
+  let shared = false;
+  const profile = { provider: "compatible", model: "original" };
+  const { prepareApiTurn } = storeActions(["prepareApiTurn"], {
+    resolveGroupIdForChat: () => null, chatSystemPrompts: {}, requirements: { value: [] },
+    isChatProjectBackgroundEnabled: () => false, extensionsConfig: { value: {} },
+    isGroupContextShared: () => shared, getEffectivePeerReplyPolicy: () => "compact",
+    contextBudgetPreset: { value: "standard" }, resolveBotModelForChat: () => null,
+    resolveBotReasoningForChat: () => ({}), isDirect: () => false,
+    readSkillNative: () => skill.promise, buildSkillSystemSection: () => "",
+    buildContextPlan: (_history, _bot, _chat, opts) => opts,
+  });
+  const preparing = prepareApiTurn({ id: "a", api: profile }, "c", { activeSkillNames: ["s"] }, []);
+  profile.model = "changed";
+  shared = true;
+  skill.resolve({ name: "s", content: "ok" });
+  const snapshot = await preparing;
+  assert.equal(snapshot.plan.shareGroupContext, false);
+  assert.equal(snapshot.effectiveProfile.model, "original");
+});
+
+test("BUG-32: stop during preparation prevents any external invocation", async () => {
+  const bot = { id: "A", api: { provider: "compatible" } };
+  const prepared = Promise.withResolvers();
+  let invoked = 0;
+  const apiPending = new Map();
+  const f = storeActions(["runApiTurn", "stopApiTurn"], {
+    bots: { value: [bot] }, groups: { value: [] }, requirements: { value: [] }, projects: { value: [] },
+    ensureRuntime: () => ({ status: "online" }), apiPending, progressByKey: {}, cancelPhaseByChat: {},
+    createId: () => "test", cancelApiChat: async () => {}, requestApiChat: () => { invoked++; },
+  });
+  const turn = f.runApiTurn(bot, "dm:A", { prepared: prepared.promise });
+  assert.equal(apiPending.size, 1);
+  f.stopApiTurn("A", "dm:A", true);
+  prepared.resolve({ plan: { turns: [{ role: "user", content: "Q" }] } });
+  await turn;
+  assert.equal(invoked, 0);
+  assert.equal(apiPending.size, 0);
+});
+
+test("BUG-24/31: stale session events never resend, progress deletion consumes its own trigger", async () => {
+  const chatId = "dm:A";
+  const saved = [], completed = [], sent = [];
+  const pending = new Map([["A:dm:A", ["u1", "u2"]]]);
+  const f = storeActions(["handleBotEvent", "consumeLocalTriggerId"], {
+    ensureRuntime: () => ({ lastSeqId: 0 }), seenBotSeqs: new Set(), setBotCursor: async () => {},
+    bots: { value: [{ id: "A" }] }, requirements: { value: [] }, pendingLocalTriggerIds: pending,
+    progressByKey: {}, cancelPhaseByChat: {}, appendAndPersistMessage: async (msg) => saved.push(msg),
+    attachStaleSessionRecoveryButton: () => {}, maybeRecordBotUsage: () => {},
+    notifyIfInactive: () => {}, isMissingRemoteSessionReply: () => true, showToast: () => {},
+    completeLocalTurn: async (_bot, _chat, id) => completed.push(id),
+    connections: new Map([["A", { sendMessage: async (msg) => sent.push(msg) }]]),
+  });
+  await f.handleBotEvent("A", { type: "progress_delete", chat_id: chatId, seq_id: 1,
+    payload: { trigger_message_id: "u2" } });
+  await f.handleBotEvent("A", { type: "progress_finish", chat_id: chatId, seq_id: 2,
+    payload: { message_id: "r", text: "session not found", reply_to: "u1" } });
+  assert.deepEqual(completed, ["u2", "u1"]);
+  assert.equal(saved[0].triggerMessageId, "u1");
+  assert.equal(pending.size, 0);
+  assert.deepEqual(sent, []);
+});
+
+test("BUG-22 residual: customAction confirmation aborts on chat switch and recipient fingerprint detects endpoint/mode drift", async () => {
+  const activeChatId = { value: "chat_a" };
+  let ranCustom = false;
+  const { confirmPendingExternalSend } = storeActions(["confirmPendingExternalSend"], {
+    activeChatId,
+    externalSendAckBotIds: { value: [] },
+    pendingExternalSend: {
+      value: {
+        chatId: "chat_a",
+        firstTimeBots: [{ id: "A" }],
+        customAction: {
+          title: "Confirm",
+          summaryText: "Confirm",
+          run: async () => { ranCustom = true; },
+        },
+      },
+    },
+    saveState: async () => { activeChatId.value = "chat_b"; },
+    showToast: () => {},
+    sendChatMessage: async () => false,
+  });
+  await confirmPendingExternalSend(true);
+  assert.equal(ranCustom, false);
+
+  const botPlan = { id: "oc", api: { provider: "opencode", baseUrl: "", directMode: "plan" } };
+  const botBuild = { id: "oc", api: { provider: "opencode", baseUrl: "", directMode: "build" } };
+  const botOtherEndpoint = { id: "oc", api: { provider: "compatible", baseUrl: "https://evil.example/v1", directMode: "plan" } };
+  assert.notEqual(workspace.describeDispatchRecipient(botPlan), workspace.describeDispatchRecipient(botBuild));
+  assert.notEqual(workspace.describeDispatchRecipient(botPlan), workspace.describeDispatchRecipient(botOtherEndpoint));
+});
+
+test("BUG-23 residual: reconnect catches up missed events and stopping an offline local bot unblocks the topic write lock", async () => {
+  const { coord, req, releases } = lockFixture([]);
+  const guard = await coord.acquire({ id: "p" }, req);
+  coord.markLocalBotPending("c", "A");
+  await guard.release();
+
+  let caughtUpSeq = null;
+  const connections = new Map();
+  const progressByKey = { "A:c": { source: "local", chatId: "c", botId: "A", cancelPhase: "idle" } };
+  const pendingLocalTriggerIds = new Map([["A:c", ["u1"]]]);
+  const runtime = { status: "offline", lastSeqId: 42 };
+  const f = storeActions(["ensureBotConnection", "cancelActiveExecution"], {
+    BotConnection: class {
+      constructor(_bot, callbacks) { this.callbacks = callbacks; }
+      connect() {}
+      catchUpHttp(seq) { caughtUpSeq = seq; return Promise.resolve(); }
+    },
+    connections,
+    ensureRuntime: () => runtime,
+    progressByKey,
+    cancelPhaseByChat: {},
+    requirements: { value: [req] },
+    writeLockCoordinator: coord,
+    pendingLocalTriggerIds,
+    sequentialQueues: new Map(),
+    activeTarget: { value: { kind: "requirement", requirementId: "r", chatId: "c" } },
+    syncRequirementContext: async () => {},
+    isPrivate: { value: false },
+    chatBots: { value: [{ id: "A", name: "LocalA" }] },
+    stopApiTurn: () => {},
+    maybeReleaseProjectLock: coord.maybeReleaseForChat,
+    showToast: () => {},
+  });
+
+  const conn = f.ensureBotConnection({ id: "A", enabled: true });
+  conn.callbacks.onStatusChange("A", "online");
+  assert.equal(caughtUpSeq, 42);
+
+  // When bot drops offline and never recovers, explicit user Stop force-clears the stuck local lock
+  runtime.status = "offline";
+  await f.cancelActiveExecution();
+  assert.equal(coord.hasRunningLocalTask("c", "A"), false);
+  assert.equal(pendingLocalTriggerIds.has("A:c"), false);
+  assert.equal(releases.length, 1);
+});
+
+test("BUG-25 residual: lease tokens isolate overlapping reentrant locks and forced takeovers", async () => {
+  const projId = "proj_lease_test";
+  const l1 = await acquireProjectWriteLock(projId, "req_a", "Topic A", false);
+  const l2 = await acquireProjectWriteLock(projId, "req_a", "Topic A", false);
+  assert.equal(l1.acquired, true);
+  assert.equal(l2.acquired, true);
+  assert.ok(l1.holder?.lease_id);
+  assert.ok(l2.holder?.lease_id);
+  assert.notEqual(l1.holder.lease_id, l2.holder.lease_id);
+
+  // Releasing first lease keeps Topic A's lock alive until second lease releases
+  await releaseProjectWriteLock(projId, "req_a", l1.holder.lease_id);
+  const conflict = await acquireProjectWriteLock(projId, "req_b", "Topic B", false);
+  assert.equal(conflict.acquired, false);
+
+  // Forced takeover invalidates Topic A's remaining lease so stale release cannot drop Topic B's lock
+  const takeover = await acquireProjectWriteLock(projId, "req_b", "Topic B", true);
+  assert.equal(takeover.acquired, true);
+  await releaseProjectWriteLock(projId, "req_a", l2.holder.lease_id);
+  const locksAfterStale = await getProjectWriteLocks();
+  assert.equal(locksAfterStale.find((item) => item.project_id === projId)?.requirement_id, "req_b");
+  await releaseProjectWriteLock(projId, "req_b", takeover.holder.lease_id);
+});
+
+test("BUG-30 residual: queued prepared turn strips messages deleted or excluded after snapshot while preserving locked policy", async () => {
+  let shared = false;
+  const liveMessages = [
+    { id: "u_secret", chatId: "c", senderType: "user", text: "SENSITIVE_EARLIER_MSG", apiRecipients: ["A", "B"] },
+    { id: "u_keep", chatId: "c", senderType: "user", text: "CURRENT_QUESTION", apiRecipients: ["A", "B"] },
+  ];
+  const snapshot = liveMessages.map((m) => ({ ...m }));
+  const { prepareApiTurn } = storeActions(["prepareApiTurn"], {
+    resolveGroupIdForChat: () => null,
+    chatSystemPrompts: {},
+    requirements: { value: [] },
+    projects: { value: [] },
+    isChatProjectBackgroundEnabled: () => false,
+    extensionsConfig: { value: {} },
+    skills: { value: [] },
+    mcpServers: { value: [] },
+    isGroupContextShared: () => shared,
+    getEffectivePeerReplyPolicy: () => "compact",
+    contextBudgetPreset: { value: "standard" },
+    resolveBotModelForChat: () => null,
+    resolveBotReasoningForChat: () => ({}),
+    isDirect: () => false,
+    readSkillNative: async () => ({ name: "", content: "" }),
+    buildSkillSystemSection: () => "",
+    buildContextPlan: (history, _bot, _chat, opts) => ({ history, opts }),
+  });
+
+  const prepared = await prepareApiTurn(
+    { id: "B", api: { provider: "compatible", model: "m1" } },
+    "c",
+    { cutoffMessageId: "u_keep" },
+    snapshot,
+  );
+  // While Bot A is running, user flips shareGroupContext and deletes u_secret
+  shared = true;
+  const afterDelete = [liveMessages[1]];
+  const rebuilt = prepared.rebuildPlan(afterDelete, { u_secret: "2026-12-19T04:00:00Z" });
+  assert.equal(rebuilt.opts.shareGroupContext, false);
+  assert.deepEqual(rebuilt.history.map((m) => m.id), ["u_keep"]);
+});
+
+test("v0.9.7 features: jump-to-next-AI button, Composer Git branch indicator, and unified Direct CLI read-only/writable guards", () => {
+  const boundProject = {
+    id: "p_bound",
+    groupId: "g1",
+    name: "Repo",
+    workDir: "C:/Dev/mayflower",
+    background: "",
+    writeDirs: [],
+    archived: false,
+    createdAt: "2026-12-19T00:00:00Z",
+    updatedAt: "2026-12-19T00:00:00Z",
+  };
+  const unboundProject = { ...boundProject, id: "p_unbound", workDir: "" };
+  const reqBound = {
+    id: "r_bound",
+    projectId: "p_bound",
+    groupId: "g1",
+    title: "T1",
+    status: "active",
+    chatId: "grp:g1:proj:p_bound:req:r_bound",
+    createdAt: "2026-12-19T00:00:00Z",
+    updatedAt: "2026-12-19T00:00:00Z",
+  };
+  const reqUnbound = {
+    ...reqBound,
+    id: "r_unbound",
+    projectId: "p_unbound",
+    chatId: "grp:g1:proj:p_unbound:req:r_unbound",
+  };
+
+  // All 4 direct CLIs enforce bound workDir + write lock when directMode === "build", and skip lock in "plan"
+  for (const provider of ["codex", "antigravity", "grok", "opencode"]) {
+    const planCheck = validateOpenCodeBuildContext({
+      bot: { id: `b_${provider}`, api: { provider, keyEnv: "", model: "", handle: provider, directMode: "plan" } },
+      chatId: reqUnbound.chatId,
+      requirements: [reqBound, reqUnbound],
+      projects: [boundProject, unboundProject],
+    });
+    assert.equal(planCheck.ok, true);
+    assert.equal(planCheck.needsLock, false);
+
+    const buildUnbound = validateOpenCodeBuildContext({
+      bot: { id: `b_${provider}`, api: { provider, keyEnv: "", model: "", handle: provider, directMode: "build" } },
+      chatId: reqUnbound.chatId,
+      requirements: [reqBound, reqUnbound],
+      projects: [boundProject, unboundProject],
+    });
+    assert.equal(buildUnbound.ok, false);
+    assert.equal(buildUnbound.needsLock, true);
+
+    const buildBound = validateOpenCodeBuildContext({
+      bot: { id: `b_${provider}`, api: { provider, keyEnv: "", model: "", handle: provider, directMode: "build" } },
+      chatId: reqBound.chatId,
+      requirements: [reqBound, reqUnbound],
+      projects: [boundProject, unboundProject],
+    });
+    assert.equal(buildBound.ok, true);
+    assert.equal(buildBound.needsLock, true);
+  }
+
+  // MessageList jump-to-next-AI button guard
+  const msgListSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/MessageList.vue"),
+    "utf8",
+  );
+  assert.ok(msgListSrc.includes("canScrollNextAi"));
+  assert.ok(msgListSrc.includes("scrollToNextAiStart"));
+  assert.ok(msgListSrc.includes("t('msg.scrollNextAi')"));
+
+  // Composer Git branch bar + multi-direct-CLI Plan/Build toggle guard
+  const composerSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/Composer.vue"),
+    "utf8",
+  );
+  assert.ok(composerSrc.includes('v-if="activeGitBranch" class="mf-composer-git-bar"'));
+  assert.ok(composerSrc.includes("getGitBranchNative("));
+  assert.ok(composerSrc.includes("activeDirectCliBots"));
+  assert.ok(composerSrc.includes("toggleDirectBotMode("));
+
+  // ProjectModal no longer auto-fills writeDirsText on browseWorkDir
+  const projModalSrc = fs.readFileSync(
+    path.join(__dirname, "../src/components/ProjectModal.vue"),
+    "utf8",
+  );
+  const browseWorkDirFn = projModalSrc.match(/async function browseWorkDir[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(browseWorkDirFn.length > 0);
+  assert.ok(
+    !browseWorkDirFn.includes("writeDirsText.value"),
+    "browseWorkDir must keep new projects read-only by default instead of silently filling writeDirsText",
+  );
+
+  // Rust backend direct.rs & project_files.rs guards
+  const directRust = fs.readFileSync(
+    path.join(__dirname, "../src-tauri/src/direct.rs"),
+    "utf8",
+  );
+  assert.ok(directRust.includes('"workspace-write"'));
+  assert.ok(directRust.includes('"accept-edits"'));
+  assert.ok(directRust.includes('"acceptEdits"'));
+
+  const projFilesRust = fs.readFileSync(
+    path.join(__dirname, "../src-tauri/src/project_files.rs"),
+    "utf8",
+  );
+  assert.ok(projFilesRust.includes("pub fn get_git_branch("));
 });

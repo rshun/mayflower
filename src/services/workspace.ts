@@ -1,9 +1,12 @@
 import type {
   ActiveChatTarget,
+  ActiveProgress,
+  ApiProfile,
   BotConfig,
   ChatMessage,
   DefaultGroupConfig,
   ProjectItem,
+  ProjectWriteLock,
   RequirementItem,
 } from "../types/workbench.ts";
 
@@ -125,11 +128,15 @@ export function buildForkedTopicMessages(
           messageId: idMap.get(m.replyTo.messageId) || m.replyTo.messageId,
         }
       : undefined;
+    const mappedTriggerId = m.triggerMessageId
+      ? idMap.get(m.triggerMessageId) || m.triggerMessageId
+      : undefined;
     return {
       ...m,
       id: mappedId,
       chatId: newChatId,
       seqId: 0,
+      ...(mappedTriggerId !== undefined ? { triggerMessageId: mappedTriggerId } : {}),
       replyTo: mappedReply,
       apiRecipients: m.apiRecipients ? [...m.apiRecipients] : undefined,
       apiRecipientHandles: m.apiRecipientHandles ? [...m.apiRecipientHandles] : undefined,
@@ -325,4 +332,512 @@ export function resolveLiveDispatchableBot(params: {
     if (!grp || !grp.botIds.includes(liveBot.id)) return null;
   }
   return liveBot;
+}
+
+export function findRegenerateTriggerUserMessage(
+  messages: ReadonlyArray<ChatMessage>,
+  botMessageId: string,
+  deletedMessageIds?: { has(id: string): boolean } | Record<string, string>,
+  overrideBotId?: string,
+): ChatMessage | null {
+  if (!botMessageId) return null;
+  const isDeletedId = (id?: string): boolean => {
+    if (!id || !deletedMessageIds) return false;
+    if ("has" in deletedMessageIds && typeof deletedMessageIds.has === "function") {
+      return deletedMessageIds.has(id);
+    }
+    return Boolean((deletedMessageIds as Record<string, string>)[id]);
+  };
+
+  const idx = messages.findIndex(
+    (m) => m.id === botMessageId && !m.deletedAt && !isDeletedId(m.id) && m.senderType === "bot",
+  );
+  if (idx < 0) return null;
+  const targetBotMsg = messages[idx];
+
+  const originalBotId = targetBotMsg.botId;
+  const switchingBot = Boolean(overrideBotId && overrideBotId !== originalBotId);
+  const explicitTriggerId = targetBotMsg.triggerMessageId?.trim();
+  if (explicitTriggerId) {
+    if (isDeletedId(explicitTriggerId)) return null;
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.id !== explicitTriggerId) continue;
+      if (m.chatId !== targetBotMsg.chatId || m.deletedAt || m.senderType !== "user") return null;
+      const approved = originalBotId && targetBotMsg.regenerateRecipientId === originalBotId;
+      if (!switchingBot && !approved && (!originalBotId || !m.apiRecipients?.includes(originalBotId))) {
+        return null;
+      }
+      return m;
+    }
+    return null;
+  }
+
+  // A peer's trigger cannot establish which prompt this legacy reply answered.
+  if (!originalBotId) return null;
+  let candidate: ChatMessage | null = null;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.chatId !== targetBotMsg.chatId) continue;
+    if (m.kind === "context_divider" || (m.senderType === "bot" && m.botId === originalBotId)) break;
+    if (m.senderType !== "user") continue;
+    if (candidate || m.deletedAt || isDeletedId(m.id) || !m.apiRecipients?.includes(originalBotId)) {
+      return null;
+    }
+    candidate = m;
+  }
+  return candidate;
+}
+
+export function takeLocalTrigger(queue: string[], explicitId?: string): string | undefined {
+  if (!explicitId) return queue.shift();
+  const index = queue.indexOf(explicitId);
+  if (index >= 0) queue.splice(index, 1);
+  return explicitId;
+}
+
+export function waitForLocalTurn(queue: SequentialQueueEntry, botId: string, triggerId: string) {
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const turn = { botId, triggerId, finish };
+  queue.localTurn = turn;
+  return done.finally(() => {
+    if (queue.localTurn === turn) delete queue.localTurn;
+  });
+}
+
+export interface SequentialQueueEntry {
+  localTurn?: { botId: string; triggerId: string; finish: () => void };
+  cancelled: boolean;
+  botIds: Set<string>;
+  triggerMessageId?: string;
+  phase: "preparing" | "running";
+}
+
+export function tryReserveSequentialQueue(
+  registry: Map<string, SequentialQueueEntry>,
+  chatId: string,
+  botIds: ReadonlyArray<string>,
+): SequentialQueueEntry | null {
+  if (!chatId || registry.has(chatId)) {
+    return null;
+  }
+  const entry: SequentialQueueEntry = {
+    cancelled: false,
+    botIds: new Set(botIds),
+    phase: "preparing",
+  };
+  registry.set(chatId, entry);
+  return entry;
+}
+
+export function releaseSequentialQueueIfMatch(
+  registry: Map<string, SequentialQueueEntry>,
+  chatId: string,
+  entry: SequentialQueueEntry | null | undefined,
+): void {
+  if (!entry) return;
+  if (registry.get(chatId) === entry) {
+    registry.delete(chatId);
+  }
+}
+
+export interface WriteLockCoordinatorDeps {
+  acquireBackendLock: (
+    projectId: string,
+    requirementId: string,
+    requirementTitle: string,
+    force: boolean,
+  ) => Promise<{ acquired: boolean; holder?: ProjectWriteLock }>;
+  releaseBackendLock: (projectId: string, requirementId: string, leaseId?: string) => Promise<void>;
+  getProgress: () => readonly ActiveProgress[];
+  resolveRequirementByChatId: (
+    chatId: string,
+  ) => Pick<RequirementItem, "id" | "projectId" | "chatId"> | undefined;
+  resolveChatIdByRequirementId: (requirementId: string) => string | undefined;
+  onHolderObserved?: (projectId: string, holder: ProjectWriteLock) => void;
+  onRequirementUnlocked?: (projectId: string, requirementId: string) => void;
+}
+
+export interface WriteLockCoordinator {
+  acquire: (
+    proj: Pick<ProjectItem, "id">,
+    req: Pick<RequirementItem, "id" | "title" | "chatId">,
+    force?: boolean,
+  ) => Promise<
+    | { ok: true; holder?: ProjectWriteLock; release: () => Promise<void> }
+    | { ok: false; holder?: ProjectWriteLock }
+  >;
+  markLocalBotPending: (chatId: string, botId: string) => (() => void) | null;
+  clearLocalBotPending: (chatId: string, botId?: string) => void;
+  clearBotAcrossAllChats: (botId: string) => string[];
+  hasRunningLocalTask: (chatId: string, botId?: string) => boolean;
+  tryReleaseRequirement: (
+    projectId: string,
+    requirementId: string,
+    chatId?: string,
+  ) => Promise<boolean>;
+  maybeReleaseForChat: (chatId: string) => Promise<boolean>;
+  discardRequirementState: (projectId: string, requirementId: string, chatId?: string) => void;
+}
+
+export function createWriteLockCoordinator(deps: WriteLockCoordinatorDeps): WriteLockCoordinator {
+  const managedRefCounts = new Map<string, number>();
+  const activeLeases = new Map<string, Set<string>>();
+  const pendingLocalBotsByChat = new Map<string, Map<string, symbol>>();
+
+  const hasRunningLocalTask = (chatId: string, botId?: string): boolean => {
+    if (!chatId) return false;
+    const pending = pendingLocalBotsByChat.get(chatId);
+    if (botId ? pending?.has(botId) : pending?.size) return true;
+    return deps.getProgress().some(
+      (p) => p.source === "local" && p.chatId === chatId && (!botId || p.botId === botId),
+    );
+  };
+
+  // Backend locks are per project. Serialize IPC and its local state update together.
+  const lockOperations = new Map<string, Promise<void>>();
+  function serialize<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const result = (lockOperations.get(id) ?? Promise.resolve()).then(action);
+    const tail = result.then(() => {}, () => {});
+    lockOperations.set(id, tail);
+    void tail.then(() => {
+      if (lockOperations.get(id) === tail) lockOperations.delete(id);
+    });
+    return result;
+  }
+
+  const releaseIfIdle = async (
+    projectId: string,
+    requirementId: string,
+    chatId?: string,
+  ): Promise<boolean> => {
+    const lockKey = `${projectId}:${requirementId}`;
+    if ((managedRefCounts.get(lockKey) ?? 0) > 0) {
+      return false;
+    }
+    const cid = chatId ?? deps.resolveChatIdByRequirementId(requirementId);
+    if (cid && hasRunningLocalTask(cid)) {
+      return false;
+    }
+    const leases = activeLeases.get(lockKey);
+    activeLeases.delete(lockKey);
+    deps.onRequirementUnlocked?.(projectId, requirementId);
+    try {
+      if (leases && leases.size > 0) {
+        for (const lid of leases) {
+          await deps.releaseBackendLock(projectId, requirementId, lid);
+        }
+      } else {
+        await deps.releaseBackendLock(projectId, requirementId);
+      }
+    } catch {
+      // Ignore release errors when app closes or lock already moved
+    }
+    return true;
+  };
+
+  const tryReleaseRequirement: WriteLockCoordinator["tryReleaseRequirement"] = (pid, rid, cid) =>
+    serialize(pid, () => releaseIfIdle(pid, rid, cid));
+
+  const maybeReleaseForChat = async (chatId: string): Promise<boolean> => {
+    const req = deps.resolveRequirementByChatId(chatId);
+    if (!req) return false;
+    return tryReleaseRequirement(req.projectId, req.id, req.chatId);
+  };
+
+  // Some terminal events carry only the chat and bot. Allow one outstanding
+  // write per pair and scope send-error rollback to this reservation.
+  const markLocalBotPending = (chatId: string, botId: string) => {
+    if (!chatId || !botId || hasRunningLocalTask(chatId, botId)) return null;
+    const pending = pendingLocalBotsByChat.get(chatId) ?? new Map<string, symbol>();
+    const reservation = Symbol();
+    pending.set(botId, reservation);
+    pendingLocalBotsByChat.set(chatId, pending);
+    return () => {
+      if (pendingLocalBotsByChat.get(chatId)?.get(botId) === reservation) {
+        clearLocalBotPending(chatId, botId);
+      }
+    };
+  };
+
+  const clearLocalBotPending = (chatId: string, botId?: string): void => {
+    if (!chatId) return;
+    if (!botId) {
+      pendingLocalBotsByChat.delete(chatId);
+      return;
+    }
+    const set = pendingLocalBotsByChat.get(chatId);
+    if (!set) return;
+    set.delete(botId);
+    if (set.size === 0) {
+      pendingLocalBotsByChat.delete(chatId);
+    }
+  };
+
+  const clearBotAcrossAllChats = (botId: string): string[] => {
+    if (!botId) return [];
+    const affected: string[] = [];
+    for (const [cid, set] of Array.from(pendingLocalBotsByChat.entries())) {
+      if (set.delete(botId)) {
+        affected.push(cid);
+        if (set.size === 0) {
+          pendingLocalBotsByChat.delete(cid);
+        }
+      }
+    }
+    return affected;
+  };
+
+  const discardRequirementState = (
+    projectId: string,
+    requirementId: string,
+    chatId?: string,
+  ): void => {
+    const lockKey = `${projectId}:${requirementId}`;
+    managedRefCounts.delete(lockKey);
+    activeLeases.delete(lockKey);
+    if (chatId) {
+      pendingLocalBotsByChat.delete(chatId);
+    }
+  };
+
+  const acquireBackend: WriteLockCoordinator["acquire"] = async (proj, req, force = false) => {
+    const res = await deps.acquireBackendLock(proj.id, req.id, req.title, force);
+    if (!res.acquired) {
+      if (res.holder) {
+        deps.onHolderObserved?.(proj.id, res.holder);
+      }
+      return { ok: false, holder: res.holder };
+    }
+    if (res.holder) {
+      deps.onHolderObserved?.(proj.id, res.holder);
+    }
+    const lockKey = `${proj.id}:${req.id}`;
+    if (force) {
+      const prefix = `${proj.id}:`;
+      for (const existingKey of Array.from(managedRefCounts.keys())) {
+        if (existingKey.startsWith(prefix) && existingKey !== lockKey) {
+          managedRefCounts.delete(existingKey);
+        }
+      }
+      for (const existingKey of Array.from(activeLeases.keys())) {
+        if (existingKey.startsWith(prefix) && existingKey !== lockKey) {
+          activeLeases.delete(existingKey);
+        }
+      }
+    }
+    if (res.holder?.lease_id) {
+      const set = activeLeases.get(lockKey) ?? new Set<string>();
+      set.add(res.holder.lease_id);
+      activeLeases.set(lockKey, set);
+    }
+    managedRefCounts.set(lockKey, (managedRefCounts.get(lockKey) ?? 0) + 1);
+    let released = false;
+    return {
+      ok: true,
+      holder: res.holder,
+      release: async () => {
+        if (released) return;
+        released = true;
+        const next = (managedRefCounts.get(lockKey) ?? 1) - 1;
+        if (next > 0) {
+          managedRefCounts.set(lockKey, next);
+          return;
+        }
+        managedRefCounts.delete(lockKey);
+        await tryReleaseRequirement(proj.id, req.id, req.chatId);
+      },
+    };
+  };
+
+  return {
+    acquire: (proj, req, force) => serialize(proj.id, () => acquireBackend(proj, req, force)),
+    markLocalBotPending,
+    clearLocalBotPending,
+    clearBotAcrossAllChats,
+    hasRunningLocalTask,
+    tryReleaseRequirement,
+    maybeReleaseForChat,
+    discardRequirementState,
+  };
+}
+
+export function describeDispatchRecipient(bot: BotConfig): string {
+  if (!bot.api) {
+    return `local:${bot.id}`;
+  }
+  return `api:${bot.id}:${bot.api.provider}:${(bot.api.baseUrl || "").trim()}:${bot.api.directMode || "plan"}`;
+}
+
+export function reconcileSnapshotHistory(
+  snapshotHistory: readonly ChatMessage[],
+  liveHistory: readonly ChatMessage[] | undefined,
+  deletedIds?: Record<string, string>,
+): ChatMessage[] {
+  if (!liveHistory) {
+    return snapshotHistory.filter((m) => !m.deletedAt && !(deletedIds && deletedIds[m.id]));
+  }
+  const liveById = new Map<string, ChatMessage>();
+  for (const m of liveHistory) {
+    if (!m.deletedAt && !(deletedIds && deletedIds[m.id])) {
+      liveById.set(m.id, m);
+    }
+  }
+  const out: ChatMessage[] = [];
+  for (const snap of snapshotHistory) {
+    if (snap.deletedAt || (deletedIds && deletedIds[snap.id])) continue;
+    const live = liveById.get(snap.id);
+    if (!live) continue;
+    out.push(
+      live.excludeFromContext && !snap.excludeFromContext
+        ? { ...snap, excludeFromContext: true }
+        : snap,
+    );
+  }
+  return out;
+}
+
+export function isBotBusyInChat(params: {
+  botId: string;
+  chatId: string;
+  apiPendingKeys: { has(key: string): boolean };
+  queuedBotIds?: { has(botId: string): boolean } | null;
+}): boolean {
+  if (!params.botId || !params.chatId) return false;
+  if (params.apiPendingKeys.has(`${params.botId}:${params.chatId}`)) return true;
+  if (params.queuedBotIds?.has(params.botId)) return true;
+  return false;
+}
+
+export type OpenCodeBuildValidationResult =
+  | { needsLock: false; ok: true }
+  | { needsLock: true; ok: false; reason: "missing_workdir" }
+  | { needsLock: true; ok: true; project: ProjectItem; requirement: RequirementItem };
+
+export function isDirectCliProvider(provider?: ApiProfile["provider"]): boolean {
+  return (
+    provider === "codex" ||
+    provider === "antigravity" ||
+    provider === "grok" ||
+    provider === "opencode"
+  );
+}
+
+export function validateOpenCodeBuildContext(params: {
+  bot: Pick<BotConfig, "id" | "api">;
+  chatId: string;
+  requirements: ReadonlyArray<RequirementItem>;
+  projects: ReadonlyArray<ProjectItem>;
+}): OpenCodeBuildValidationResult {
+  if (!isDirectCliProvider(params.bot.api?.provider) || params.bot.api?.directMode !== "build") {
+    return { needsLock: false, ok: true };
+  }
+  const req = params.requirements.find((r) => r.chatId === params.chatId);
+  const proj = req ? params.projects.find((p) => p.id === req.projectId) : undefined;
+  if (!req || !proj || proj.groupId !== req.groupId || !proj.workDir?.trim()) {
+    return { needsLock: true, ok: false, reason: "missing_workdir" };
+  }
+  return { needsLock: true, ok: true, project: proj, requirement: req };
+}
+
+export const validateDirectBuildContext = validateOpenCodeBuildContext;
+
+export type ChatDispatchValidationFailureReason =
+  | "chat_dead"
+  | "bot_unavailable"
+  | "wrong_bot_kind"
+  | "not_member"
+  | "invalid_topic_context"
+  | "offline";
+
+export type ChatDispatchValidationResult =
+  | {
+      ok: true;
+      bot: BotConfig;
+      isPrivate: boolean;
+      groupId: string | null;
+      requirement?: RequirementItem;
+      project?: ProjectItem;
+    }
+  | {
+      ok: false;
+      reason: ChatDispatchValidationFailureReason;
+      bot?: BotConfig;
+    };
+
+export function validateChatDispatchTarget(params: {
+  botId: string;
+  chatId: string;
+  bots: ReadonlyArray<BotConfig>;
+  groups: ReadonlyArray<DefaultGroupConfig>;
+  requirements: ReadonlyArray<RequirementItem>;
+  projects: ReadonlyArray<ProjectItem>;
+  isOnline: (botId: string) => boolean;
+  requireApiBot?: boolean;
+  requireLocalBot?: boolean;
+}): ChatDispatchValidationResult {
+  const { chatId, botId, bots, groups, requirements, projects } = params;
+  if (!isChatTargetStillAlive({ chatId, requirements, bots })) {
+    return { ok: false, reason: "chat_dead" };
+  }
+  const bot = bots.find((b) => b.id === botId);
+  if (!bot || bot.enabled === false) {
+    return { ok: false, reason: "bot_unavailable" };
+  }
+  if (params.requireApiBot && !bot.api) {
+    return { ok: false, reason: "wrong_bot_kind", bot };
+  }
+  if (params.requireLocalBot && Boolean(bot.api)) {
+    return { ok: false, reason: "wrong_bot_kind", bot };
+  }
+
+  const isPrivate = chatId.startsWith("dm:");
+  const isTopicChat = chatId.startsWith("grp:") || chatId.includes(":req:");
+  let groupId: string | null = null;
+  let req: RequirementItem | undefined;
+  let proj: ProjectItem | undefined;
+
+  if (isTopicChat) {
+    req = requirements.find((r) => r.chatId === chatId);
+    proj = req ? projects.find((p) => p.id === req?.projectId) : undefined;
+    if (!req || !proj || req.projectId !== proj.id || proj.groupId !== req.groupId) {
+      return { ok: false, reason: "invalid_topic_context", bot };
+    }
+    if (isPrivate) {
+      const dmRest = chatId.slice("dm:".length);
+      const ownerBotId = dmRest.split(":proj:")[0] || dmRest;
+      if (ownerBotId !== bot.id || req.groupId !== `dm:${bot.id}`) {
+        return { ok: false, reason: "not_member", bot };
+      }
+    } else {
+      if (req.groupId.startsWith("dm:")) {
+        return { ok: false, reason: "invalid_topic_context", bot };
+      }
+      groupId = req.groupId;
+      const grp = groups.find((g) => g.id === groupId);
+      if (!grp || !grp.botIds.includes(bot.id)) {
+        return { ok: false, reason: "not_member", bot };
+      }
+    }
+  } else if (isPrivate) {
+    if (chatId !== `dm:${bot.id}`) {
+      return { ok: false, reason: "not_member", bot };
+    }
+  } else {
+    return { ok: false, reason: "chat_dead", bot };
+  }
+
+  if (!params.isOnline(bot.id)) {
+    return { ok: false, reason: "offline", bot };
+  }
+
+  return {
+    ok: true,
+    bot,
+    isPrivate,
+    groupId,
+    requirement: req,
+    project: proj,
+  };
 }

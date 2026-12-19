@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import BotAvatar from "@/components/BotAvatar.vue";
 import { useI18n, type I18nKey } from "@/i18n";
-import { mentionsApi } from "@/services/apiChat";
+import { isDirect, mentionsApi } from "@/services/apiChat";
 import { CONTEXT_BUDGET_PRESETS, type ContextPlanResult } from "@/services/contextPipeline";
 import { BUILT_IN_QUICK_SNIPPETS } from "@/services/workspace";
 import { useWorkbenchStore } from "@/stores/workbench";
@@ -14,7 +14,7 @@ import type {
   ProjectFileEntry,
 } from "@/types/workbench";
 import { formatBytes } from "@/utils/id";
-import { getGitContextNative, listProjectFilesNative } from "@/utils/nativeBridge";
+import { getGitBranchNative, getGitContextNative, listProjectFilesNative } from "@/utils/nativeBridge";
 
 interface SlashCommandItem {
   name: string;
@@ -99,6 +99,21 @@ const gitError = ref("");
 const gitKind = ref<"status" | "diff" | "diff_staged" | "log">("diff");
 const gitSnapshot = ref<GitContextSnapshot | null>(null);
 const selectedGitPaths = ref<string[]>([]);
+const activeGitBranch = ref("");
+let gitBranchReqSeq = 0;
+
+async function refreshActiveGitBranch(): Promise<void> {
+  const dir = activeWorkDir.value;
+  const seq = ++gitBranchReqSeq;
+  if (!dir) {
+    activeGitBranch.value = "";
+    return;
+  }
+  const branch = await getGitBranchNative(dir);
+  if (seq === gitBranchReqSeq) {
+    activeGitBranch.value = branch || "";
+  }
+}
 
 // Strict IME composition tracking for stable Chinese input focus & Enter handling
 const isComposing = ref(false);
@@ -281,32 +296,48 @@ watch(() => store.activeChatId, (id, previous) => {
 
 const hasApiOrDirectBot = computed(() => store.chatBots.some((b) => Boolean(b.api)));
 const hasLocalAgentBot = computed(() => store.chatBots.some((b) => !b.api));
-const activeOpenCodeBot = computed(() => {
+const activeDirectCliBots = computed<BotConfig[]>(() => {
   if (!isGroupChat.value) {
-    return store.activeBot?.api?.provider === "opencode" ? store.activeBot : null;
+    return store.activeBot?.api && isDirect(store.activeBot.api.provider) ? [store.activeBot] : [];
   }
-  const selected = selectedGroupBotIds.value
-    .map((id) => store.groupBots.find((b) => b.id === id))
-    .find((b) => b?.api?.provider === "opencode");
-  if (selected) return selected;
+  const out: BotConfig[] = [];
+  const seen = new Set<string>();
+  const pushIfDirect = (b?: BotConfig) => {
+    if (b?.api && isDirect(b.api.provider) && !seen.has(b.id)) {
+      seen.add(b.id);
+      out.push(b);
+    }
+  };
+  for (const id of selectedGroupBotIds.value) {
+    pushIfDirect(store.groupBots.find((b) => b.id === id));
+  }
   if (inputText.value.includes("@")) {
-    const mentioned = store.groupBots.find(
-      (b) =>
-        b.api?.provider === "opencode" &&
-        mentionsApi(inputText.value, b.api.handle.toLowerCase()),
-    );
-    if (mentioned) return mentioned;
+    for (const b of store.groupBots) {
+      if (b.api && isDirect(b.api.provider) && mentionsApi(inputText.value, b.api.handle.toLowerCase())) {
+        pushIfDirect(b);
+      }
+    }
   }
-  return null;
+  return out;
 });
-const activeOpenCodeIsBuild = computed(
-  () => activeOpenCodeBot.value?.api?.directMode === "build",
-);
-async function toggleActiveOpenCodeMode(): Promise<void> {
-  const bot = activeOpenCodeBot.value;
-  if (!bot) return;
-  const next = activeOpenCodeIsBuild.value ? "plan" : "build";
-  await store.setOpenCodeDirectMode(bot.id, next);
+
+function isDirectBotBuild(bot: BotConfig): boolean {
+  return bot.api?.directMode === "build";
+}
+
+function directModeToggleLabel(bot: BotConfig): string {
+  const short = isDirectBotBuild(bot)
+    ? t("composer.opencodeBuildShort")
+    : t("composer.opencodePlanShort");
+  if (activeDirectCliBots.value.length > 1 || isGroupChat.value) {
+    return `${short} · ${bot.name}`;
+  }
+  return short;
+}
+
+async function toggleDirectBotMode(bot: BotConfig): Promise<void> {
+  const next = isDirectBotBuild(bot) ? "plan" : "build";
+  await store.setDirectBotMode(bot.id, next);
 }
 
 const activeMsgSignature = computed(() => {
@@ -472,6 +503,9 @@ async function loadGitSnapshot(kind: "status" | "diff" | "diff_staged" | "log"):
   try {
     const snap = await getGitContextNative(activeWorkDir.value, kind, 10);
     gitSnapshot.value = snap;
+    if (snap.branch) {
+      activeGitBranch.value = snap.branch;
+    }
     selectedGitPaths.value = snap.files.map((f) => f.relPath);
   } catch (err) {
     gitError.value = err instanceof Error ? err.message : typeof err === "string" ? err : "读取 Git 失败";
@@ -1093,13 +1127,38 @@ function resetComposerHeight(): void {
   }
 }
 
+function handleWindowFocusGitRefresh(): void {
+  if (activeWorkDir.value) {
+    void refreshActiveGitBranch();
+  }
+}
+
+watch(
+  [activeWorkDir, () => store.activeChatId],
+  () => {
+    void refreshActiveGitBranch();
+  },
+  { immediate: true },
+);
+
+watch(
+  () => store.activeProgressList.length,
+  (nextLen, prevLen) => {
+    if ((prevLen ?? 0) > 0 && nextLen === 0 && activeWorkDir.value) {
+      void refreshActiveGitBranch();
+    }
+  },
+);
+
 onMounted(() => {
   document.addEventListener("mousedown", handleOutsideMouseDown);
+  window.addEventListener("focus", handleWindowFocusGitRefresh);
 });
 
 onBeforeUnmount(() => {
   stopComposerResize();
   document.removeEventListener("mousedown", handleOutsideMouseDown);
+  window.removeEventListener("focus", handleWindowFocusGitRefresh);
   if (fileSearchTimer !== null) {
     window.clearTimeout(fileSearchTimer);
     fileSearchTimer = null;
@@ -1582,6 +1641,30 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Git Branch Indicator Bar above Input Box (renders empty when non-Git or unbound) -->
+    <div v-if="activeGitBranch" class="mf-composer-git-bar">
+      <button
+        type="button"
+        class="mf-git-branch-pill"
+        :title="t('composer.gitBranchTitle', { branch: activeGitBranch })"
+        @click="openGitContextPopover"
+      >
+        <svg
+          class="mf-git-branch-icon"
+          viewBox="0 0 16 16"
+          width="13"
+          height="13"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <path
+            d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"
+          />
+        </svg>
+        <span class="mf-git-branch-name">{{ activeGitBranch }}</span>
+      </button>
+    </div>
+
     <!-- Unified Composer Card (v0.8.1) -->
     <div class="mf-composer-card">
       <input
@@ -1659,18 +1742,19 @@ onBeforeUnmount(() => {
           </button>
 
           <button
-            v-if="activeOpenCodeBot"
+            v-for="dbot in activeDirectCliBots"
+            :key="`dmode_${dbot.id}`"
             type="button"
             class="mf-ghost-tool-btn mf-opencode-mode-btn"
-            :class="{ 'is-build': activeOpenCodeIsBuild }"
+            :class="{ 'is-build': isDirectBotBuild(dbot) }"
             :title="
-              activeOpenCodeIsBuild
-                ? t('composer.opencodeSwitchToPlanTitle')
-                : t('composer.opencodeSwitchToBuildTitle')
+              isDirectBotBuild(dbot)
+                ? `${dbot.name} · ${t('composer.opencodeSwitchToPlanTitle')}`
+                : `${dbot.name} · ${t('composer.opencodeSwitchToBuildTitle')}`
             "
-            @click="toggleActiveOpenCodeMode"
+            @click="toggleDirectBotMode(dbot)"
           >
-            {{ activeOpenCodeIsBuild ? t("composer.opencodeBuildShort") : t("composer.opencodePlanShort") }}
+            {{ directModeToggleLabel(dbot) }}
           </button>
         </div>
 

@@ -155,13 +155,14 @@ export function sanitizeMessageForSync(
   msg: ChatMessage,
   botHandleLookup: Record<string, string>,
 ): ChatMessage {
+  const { regenerateRecipientId: _dropLocalApproval, ...rest } = msg;
   const cleanAttachments = msg.attachments?.map((att) => ({
     ...att,
     url: stripTokenFromUrl(att.url),
   }));
   const botHandle = msg.botHandle || (msg.botId ? botHandleLookup[msg.botId] : undefined);
   return {
-    ...msg,
+    ...rest,
     seqId: 0,
     ...(botHandle ? { botHandle } : {}),
     ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
@@ -464,8 +465,9 @@ export function mergeSyncMessages(input: {
 
       const handle = (rawMsg.botHandle || "").trim().toLowerCase();
       const matchedBot = handle ? botByHandle[handle] : undefined;
+      const { regenerateRecipientId: _dropRemoteApproval, ...cleanRawMsg } = rawMsg;
       const aligned: ChatMessage = {
-        ...rawMsg,
+        ...cleanRawMsg,
         seqId: 0,
         ...(matchedBot
           ? {

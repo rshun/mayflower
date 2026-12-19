@@ -33,6 +33,7 @@ export const ONBOARDING_CLI_PRESETS: OnboardingCliPreset[] = [
     avatar: "⚡",
     color: "#10a37f",
     handle: "codex-cli",
+    directMode: "plan",
   },
   {
     provider: "antigravity",
@@ -40,6 +41,7 @@ export const ONBOARDING_CLI_PRESETS: OnboardingCliPreset[] = [
     avatar: "🚀",
     color: "#3b82f6",
     handle: "antigravity-cli",
+    directMode: "plan",
   },
   {
     provider: "opencode",
@@ -55,6 +57,7 @@ export const ONBOARDING_CLI_PRESETS: OnboardingCliPreset[] = [
     avatar: "🌌",
     color: "#f59e0b",
     handle: "grok-cli",
+    directMode: "plan",
   },
 ];
 

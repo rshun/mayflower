@@ -260,7 +260,7 @@ export function validateBaseUrl(raw?: string): string {
 }
 
 export function displayBotModeLabel(profile: ApiProfile): string {
-  if (profile.provider === "opencode" && profile.directMode === "build") {
+  if (isDirect(profile.provider) && profile.directMode === "build") {
     return "直连 · 可写(build)";
   }
   if (isLocalModelProvider(profile.provider)) return "本机模型";
@@ -365,8 +365,8 @@ export function apiProfileError(
   if (profile.directMode !== undefined && profile.directMode !== "plan" && profile.directMode !== "build") {
     return "直连执行模式仅支持 plan 或 build";
   }
-  if (profile.directMode === "build" && profile.provider !== "opencode") {
-    return "仅 OpenCode 直连支持 build 可写模式";
+  if (profile.directMode === "build" && !isDirect(profile.provider)) {
+    return "仅直连 CLI Bot 支持 build 可写模式";
   }
   if (profile.reasoningEffort !== undefined && !isValidReasoningEffort(profile.reasoningEffort)) {
     return "思考强度仅支持 none / low / medium / high / xhigh";

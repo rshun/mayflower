@@ -13,21 +13,31 @@ mod usage_ledger;
 use chrono::Utc;
 use discovery::{DiscoveredAiProject, DiscoveredLocalBot};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use storage::{LocalStore, SearchHit, StoredMessage};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use updater::AppUpdateCheckInfo;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+static NEXT_LOCK_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectWriteLock {
     pub project_id: String,
     pub requirement_id: String,
     pub requirement_title: String,
     pub acquired_at: String,
+    #[serde(default)]
+    pub lease_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectLockEntry {
+    lock: ProjectWriteLock,
+    leases: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +48,7 @@ pub struct LockAcquireResult {
 
 pub(crate) struct AppState {
     store: LocalStore,
-    locks: Mutex<HashMap<String, ProjectWriteLock>>,
+    locks: Mutex<HashMap<String, ProjectLockEntry>>,
     cache_dir: PathBuf,
     pub(crate) data_dir: PathBuf,
     close_to_tray: AtomicBool,
@@ -259,6 +269,88 @@ fn set_bot_cursor(state: State<AppState>, bot_id: String, last_seq_id: i64) -> R
     state.store.set_cursor(&bot_id, last_seq_id)
 }
 
+fn acquire_lock_in_registry(
+    locks: &mut HashMap<String, ProjectLockEntry>,
+    project_id: String,
+    requirement_id: String,
+    requirement_title: String,
+    force: bool,
+) -> LockAcquireResult {
+    if let Some(existing) = locks.get(&project_id) {
+        if existing.lock.requirement_id != requirement_id && !force {
+            return LockAcquireResult {
+                acquired: false,
+                holder: Some(existing.lock.clone()),
+            };
+        }
+    }
+    let lease_id = format!(
+        "lease_{}",
+        NEXT_LOCK_LEASE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    if let Some(existing) = locks.get_mut(&project_id) {
+        if existing.lock.requirement_id == requirement_id {
+            existing.leases.insert(lease_id.clone());
+            existing.lock.requirement_title = requirement_title;
+            existing.lock.lease_id = lease_id;
+            return LockAcquireResult {
+                acquired: true,
+                holder: Some(existing.lock.clone()),
+            };
+        }
+    }
+    let mut leases = BTreeSet::new();
+    leases.insert(lease_id.clone());
+    let lock = ProjectWriteLock {
+        project_id: project_id.clone(),
+        requirement_id,
+        requirement_title,
+        acquired_at: Utc::now().to_rfc3339(),
+        lease_id,
+    };
+    locks.insert(
+        project_id,
+        ProjectLockEntry {
+            lock: lock.clone(),
+            leases,
+        },
+    );
+    LockAcquireResult {
+        acquired: true,
+        holder: Some(lock),
+    }
+}
+
+fn release_lock_in_registry(
+    locks: &mut HashMap<String, ProjectLockEntry>,
+    project_id: &str,
+    requirement_id: &str,
+    lease_id: Option<&str>,
+) {
+    if requirement_id == "*" {
+        locks.remove(project_id);
+        return;
+    }
+    let Some(existing) = locks.get_mut(project_id) else {
+        return;
+    };
+    if existing.lock.requirement_id != requirement_id {
+        return;
+    }
+    if let Some(lid) = lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+        existing.leases.remove(lid);
+        if existing.leases.is_empty() {
+            locks.remove(project_id);
+        } else if existing.lock.lease_id == lid {
+            if let Some(remaining) = existing.leases.iter().next_back() {
+                existing.lock.lease_id = remaining.clone();
+            }
+        }
+    } else {
+        locks.remove(project_id);
+    }
+}
+
 #[tauri::command]
 fn acquire_project_write_lock(
     state: State<AppState>,
@@ -271,25 +363,13 @@ fn acquire_project_write_lock(
         .locks
         .lock()
         .map_err(|_| "lock registry poisoned".to_string())?;
-    if let Some(existing) = locks.get(&project_id) {
-        if existing.requirement_id != requirement_id && !force.unwrap_or(false) {
-            return Ok(LockAcquireResult {
-                acquired: false,
-                holder: Some(existing.clone()),
-            });
-        }
-    }
-    let lock = ProjectWriteLock {
-        project_id: project_id.clone(),
+    Ok(acquire_lock_in_registry(
+        &mut locks,
+        project_id,
         requirement_id,
         requirement_title,
-        acquired_at: Utc::now().to_rfc3339(),
-    };
-    locks.insert(project_id, lock.clone());
-    Ok(LockAcquireResult {
-        acquired: true,
-        holder: Some(lock),
-    })
+        force.unwrap_or(false),
+    ))
 }
 
 #[tauri::command]
@@ -297,16 +377,13 @@ fn release_project_write_lock(
     state: State<AppState>,
     project_id: String,
     requirement_id: String,
+    lease_id: Option<String>,
 ) -> Result<(), String> {
     let mut locks = state
         .locks
         .lock()
         .map_err(|_| "lock registry poisoned".to_string())?;
-    if let Some(existing) = locks.get(&project_id) {
-        if existing.requirement_id == requirement_id || requirement_id == "*" {
-            locks.remove(&project_id);
-        }
-    }
+    release_lock_in_registry(&mut locks, &project_id, &requirement_id, lease_id.as_deref());
     Ok(())
 }
 
@@ -316,7 +393,7 @@ fn get_project_write_locks(state: State<AppState>) -> Result<Vec<ProjectWriteLoc
         .locks
         .lock()
         .map_err(|_| "lock registry poisoned".to_string())?;
-    Ok(locks.values().cloned().collect())
+    Ok(locks.values().map(|entry| entry.lock.clone()).collect())
 }
 
 #[tauri::command]
@@ -657,6 +734,7 @@ pub fn run() {
             set_global_shortcut,
             project_files::list_project_files,
             project_files::read_project_file,
+            project_files::get_git_branch,
             project_files::get_git_context,
             extensions::get_extensions_config,
             extensions::save_extensions_config,
@@ -747,5 +825,62 @@ mod tests {
             Some("Ctrl+Shift+M".into())
         );
         assert!(normalize_shortcut_input(Some("Ctrl+\nM")).is_err());
+    }
+
+    #[test]
+    fn write_lock_leases_isolate_reentrant_and_forced_takeover_releases() {
+        let mut locks = HashMap::new();
+        let first = acquire_lock_in_registry(
+            &mut locks,
+            "p1".into(),
+            "req_a".into(),
+            "Topic A".into(),
+            false,
+        );
+        assert!(first.acquired);
+        let lease_a1 = first.holder.unwrap().lease_id;
+        assert!(!lease_a1.is_empty());
+
+        // Re-entrant same-topic acquisition gets a distinct lease; releasing lease_a1 keeps lock alive
+        let second = acquire_lock_in_registry(
+            &mut locks,
+            "p1".into(),
+            "req_a".into(),
+            "Topic A".into(),
+            false,
+        );
+        assert!(second.acquired);
+        let lease_a2 = second.holder.unwrap().lease_id;
+        assert_ne!(lease_a1, lease_a2);
+
+        release_lock_in_registry(&mut locks, "p1", "req_a", Some(&lease_a1));
+        assert!(locks.contains_key("p1"));
+
+        // Foreign topic blocked without force, succeeds with force and invalidates old leases
+        let blocked = acquire_lock_in_registry(
+            &mut locks,
+            "p1".into(),
+            "req_b".into(),
+            "Topic B".into(),
+            false,
+        );
+        assert!(!blocked.acquired);
+
+        let forced = acquire_lock_in_registry(
+            &mut locks,
+            "p1".into(),
+            "req_b".into(),
+            "Topic B".into(),
+            true,
+        );
+        assert!(forced.acquired);
+        let lease_b = forced.holder.unwrap().lease_id;
+
+        // Stale release from req_a cannot drop req_b's lock
+        release_lock_in_registry(&mut locks, "p1", "req_a", Some(&lease_a2));
+        assert_eq!(locks.get("p1").unwrap().lock.requirement_id, "req_b");
+
+        release_lock_in_registry(&mut locks, "p1", "req_b", Some(&lease_b));
+        assert!(!locks.contains_key("p1"));
     }
 }

@@ -286,3 +286,39 @@ test("workbench store only writes project/requirement tombstones in delete actio
     `Expected exactly 1 deletedProjectTombstones assignment (deleteProject), got ${projWrites.length}`,
   );
 });
+
+test("BUG-26: sync sanitization and merge strip device-local regenerateRecipientId", () => {
+  const localMsg = {
+    id: "m_regen",
+    chatId: "c1",
+    botId: "bot_b",
+    senderType: "bot",
+    senderName: "BotB",
+    text: "Regenerated reply",
+    triggerMessageId: "u1",
+    regenerateRecipientId: "bot_b",
+    createdAt: "2026-12-19T03:00:00Z",
+  };
+  const sanitized = sanitizeMessageForSync(localMsg, [
+    { id: "bot_b", name: "BotB", api: { provider: "openai", handle: "botb" } },
+  ]);
+  assert.equal(sanitized.regenerateRecipientId, undefined);
+
+  const merged = mergeSyncMessages({
+    messagesByChat: {},
+    deletedMessageTombstones: {},
+    bots: [{ id: "bot_b", name: "BotB", api: { provider: "openai", handle: "botb" } }],
+    remoteOps: [
+      {
+        schema: "mayflower.sync_op.v1",
+        opId: "op_regen",
+        deviceId: "peer-1",
+        createdAt: "2026-12-19T03:00:01Z",
+        op: "upsert_message",
+        targetId: "m_regen",
+        message: { ...sanitized, regenerateRecipientId: "bot_b" },
+      },
+    ],
+  });
+  assert.equal(merged.messagesByChat.c1[0].regenerateRecipientId, undefined);
+});

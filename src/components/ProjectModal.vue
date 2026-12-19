@@ -109,9 +109,6 @@ async function browseWorkDir(): Promise<void> {
   const picked = await pickLocalDirectory();
   if (picked) {
     workDir.value = picked;
-    if (!writeDirsText.value.trim()) {
-      writeDirsText.value = picked;
-    }
   } else {
     store.showToast("当前环境不支持系统目录选择器，请手动填写本机绝对路径。");
   }

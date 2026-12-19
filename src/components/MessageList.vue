@@ -50,6 +50,7 @@ const copiedDocKey = ref<string | null>(null);
 let copiedDocTimer: number | null = null;
 const canScrollTop = ref(false);
 const canScrollPrevAi = ref(false);
+const canScrollNextAi = ref(false);
 const collapsedReports = ref<Record<string, boolean>>({});
 const editingReportId = ref<string | null>(null);
 const editingReportDraft = ref("");
@@ -247,22 +248,53 @@ function updateScrollIndicators(): void {
   if (!el) {
     canScrollTop.value = false;
     canScrollPrevAi.value = false;
+    canScrollNextAi.value = false;
     return;
   }
-  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  const distFromBottom = maxScrollTop - el.scrollTop;
   stickToBottom.value = distFromBottom < 72;
   canScrollTop.value = el.scrollTop > 40 || hasOlderHidden.value;
   const elRect = el.getBoundingClientRect();
   const aiNodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
   let hasPrevAi = false;
+  let hasNextAi = false;
   for (const node of aiNodes) {
     const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
     if (top < el.scrollTop - 10) {
       hasPrevAi = true;
+    }
+    if (el.scrollTop < maxScrollTop - 4 && top > el.scrollTop + 16) {
+      hasNextAi = true;
+    }
+    if (hasPrevAi && hasNextAi) {
       break;
     }
   }
   canScrollPrevAi.value = hasPrevAi || hasOlderHidden.value;
+  canScrollNextAi.value = hasNextAi;
+}
+
+function scrollToNextAiStart(): void {
+  const el = containerRef.value;
+  if (!el) return;
+  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (el.scrollTop >= maxScrollTop - 4) return;
+  const elRect = el.getBoundingClientRect();
+  const nodes = el.querySelectorAll<HTMLElement>(AI_REPLY_SELECTOR);
+  let targetTop: number | null = null;
+  for (const node of nodes) {
+    const top = node.getBoundingClientRect().top - elRect.top + el.scrollTop;
+    if (top > el.scrollTop + 16) {
+      targetTop = top;
+      break;
+    }
+  }
+  if (targetTop !== null) {
+    const nextTop = Math.min(maxScrollTop, Math.max(0, targetTop - 8));
+    stickToBottom.value = maxScrollTop - nextTop < 72;
+    el.scrollTo({ top: nextTop, behavior: "smooth" });
+  }
 }
 
 async function scrollToPrevAiStart(): Promise<void> {
@@ -433,12 +465,23 @@ function isButtonPending(msg: ChatMessage, command: string): boolean {
   return Boolean(store.pendingButtonKeys[`${msg.id}:${command}`]);
 }
 
-function isApiBotMessage(msg: ChatMessage): boolean {
-  return msg.senderType === "bot" && Boolean(msg.botId && store.bots.some((b) => b.id === msg.botId && b.api));
+function canRegenerateSameBot(msg: ChatMessage): boolean {
+  return (
+    msg.senderType === "bot" &&
+    Boolean(
+      msg.botId && store.chatBots.some((b) => b.id === msg.botId && b.api && b.enabled !== false),
+    )
+  );
+}
+
+function canSwitchBotRegenerate(msg: ChatMessage): boolean {
+  if (msg.senderType !== "bot") return false;
+  if (canRegenerateSameBot(msg)) return true;
+  return Boolean(msg.botId && store.bots.some((b) => b.id === msg.botId && b.api));
 }
 
 function otherApiBotsForMsg(msg: ChatMessage): BotConfig[] {
-  return store.chatBots.filter((b) => b.api && b.id !== msg.botId);
+  return store.chatBots.filter((b) => b.api && b.enabled !== false && b.id !== msg.botId);
 }
 
 function handleSwitchBotRegenerate(msgId: string, ev: Event): void {
@@ -1126,7 +1169,7 @@ onBeforeUnmount(() => {
                 {{ t("msg.resendBtn") }}
               </button>
               <button
-                v-if="isApiBotMessage(msg)"
+                v-if="canRegenerateSameBot(msg)"
                 type="button"
                 class="mf-msg-action-btn"
                 :title="t('msg.regenTitle')"
@@ -1135,7 +1178,7 @@ onBeforeUnmount(() => {
                 {{ t("msg.regenBtn") }}
               </button>
               <select
-                v-if="isApiBotMessage(msg) && otherApiBotsForMsg(msg).length > 0"
+                v-if="canSwitchBotRegenerate(msg) && otherApiBotsForMsg(msg).length > 0"
                 class="mf-msg-action-select"
                 :title="t('msg.switchBotTitle')"
                 @click.stop
@@ -1406,11 +1449,20 @@ onBeforeUnmount(() => {
     <button
       type="button"
       class="mf-rail-btn"
+      :disabled="!canScrollNextAi || renderedMessages.length === 0"
+      :title="t('msg.scrollNextAi')"
+      @click="scrollToNextAiStart"
+    >
+      ↓
+    </button>
+    <button
+      type="button"
+      class="mf-rail-btn"
       :disabled="stickToBottom || renderedMessages.length === 0"
       :title="t('msg.scrollBottom')"
       @click="scrollToBottom(true)"
     >
-      ↓
+      ⤓
     </button>
   </div>
   </div>
