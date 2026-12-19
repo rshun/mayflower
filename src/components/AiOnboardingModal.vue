@@ -38,8 +38,8 @@ const cliInstalled = reactive<Record<string, boolean>>({});
 const cliChecked = reactive<Record<string, boolean>>({});
 
 const localServices = ref<LocalModelServiceInfo[]>([
-  { provider: "ollama", baseUrl: "http://127.0.0.1:11434/v1", reachable: false, models: [] },
-  { provider: "lmstudio", baseUrl: "http://127.0.0.1:1234/v1", reachable: false, models: [] },
+  { provider: "ollama", label: "Ollama", baseUrl: "http://127.0.0.1:11434/v1", reachable: false, models: [] },
+  { provider: "lmstudio", label: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1", reachable: false, models: [] },
 ]);
 const localModelChecked = reactive<Record<string, boolean>>({});
 const localSelectedModel = reactive<Record<string, string>>({});
