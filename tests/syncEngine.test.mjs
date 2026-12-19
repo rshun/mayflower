@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   buildSyncStateSnapshot,
   decryptSyncEnvelope,
@@ -204,4 +205,84 @@ test("mergeSyncMessages handles botHandle alignment, seqId zeroing, patch, and d
   });
   assert.equal(merged2.messagesByChat.c1.length, 0);
   assert.equal(merged2.deletedMessageTombstones.m1, "2026-12-17T01:05:00Z");
+});
+
+test("newly created local topics survive mergeSyncStates when no deletion tombstone exists", () => {
+  const localProj = {
+    id: "p_active",
+    groupId: "default",
+    name: "Active Project",
+    workDir: "C:\\Dev\\active",
+    background: "",
+    writeDirs: [],
+    archived: false,
+    createdAt: "2026-12-19T01:00:00Z",
+    updatedAt: "2026-12-19T01:00:00Z",
+  };
+  const newTopic = {
+    id: "r_new",
+    projectId: "p_active",
+    groupId: "default",
+    title: "Fresh Topic",
+    status: "active",
+    chatId: "grp:default:proj:p_active:req:r_new",
+    createdAt: "2026-12-19T01:10:00Z",
+    updatedAt: "2026-12-19T01:10:00Z",
+  };
+
+  const mergedNoPeer = mergeSyncStates({
+    localProjects: [localProj],
+    localRequirements: [newTopic],
+    localProjectPaths: {},
+    deletedProjects: {},
+    deletedRequirements: {},
+    chatSystemPrompts: {},
+    includeProjectBgByChat: {},
+    shareGroupContextByChat: {},
+    peerReplyPolicyByChat: {},
+    remoteStates: [],
+  });
+  assert.equal(mergedNoPeer.requirements.length, 1);
+  assert.equal(mergedNoPeer.requirements[0].id, "r_new");
+
+  const mergedWithPeer = mergeSyncStates({
+    localProjects: [localProj],
+    localRequirements: [newTopic],
+    localProjectPaths: {},
+    deletedProjects: {},
+    deletedRequirements: {},
+    chatSystemPrompts: {},
+    includeProjectBgByChat: {},
+    shareGroupContextByChat: {},
+    peerReplyPolicyByChat: {},
+    remoteStates: [
+      {
+        schema: "mayflower.sync_state.v1",
+        deviceId: "mac-peer01",
+        updatedAt: "2026-12-19T01:09:00Z",
+        projects: [{ ...localProj, workDir: "", writeDirs: [] }],
+        requirements: [],
+        deletedProjects: {},
+        deletedRequirements: {},
+      },
+    ],
+  });
+  assert.equal(mergedWithPeer.requirements.length, 1);
+  assert.equal(mergedWithPeer.requirements[0].id, "r_new");
+});
+
+test("workbench store only writes project/requirement tombstones in delete actions", () => {
+  const src = fs.readFileSync(new URL("../src/stores/workbench.ts", import.meta.url), "utf8");
+  const reqWrites = [...src.matchAll(/deletedRequirementTombstones\[[^\]]+\]\s*=/g)];
+  const projWrites = [...src.matchAll(/deletedProjectTombstones\[[^\]]+\]\s*=/g)];
+  assert.equal(
+    reqWrites.length,
+    2,
+    `Expected exactly 2 deletedRequirementTombstones assignments (deleteRequirement + deleteProject), got ${reqWrites.length}`,
+  );
+  assert.equal(
+    projWrites.length,
+    1,
+    `Expected exactly 1 deletedProjectTombstones assignment (deleteProject), got ${projWrites.length}`,
+  );
 });

@@ -389,7 +389,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.0");
+  const appVersion = ref<string>("0.9.1");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -430,6 +430,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const pendingSyncOps: SyncOpRecord[] = [];
   let syncPushTimer: number | null = null;
   let syncInFlight = false;
+  let syncQueuedAfterFlight = false;
   let lastSyncPullAt = 0;
   const multiBotDispatchMode = ref<MultiBotDispatchMode>("sequential");
   const dmGroupFolded = ref<boolean>(false);
@@ -1051,6 +1052,23 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       ...r,
       icon: r.icon || "💬",
     }));
+    // Self-heal poisoned tombstones left behind by the v0.8.0-v0.9.0 regression
+    let cleanedStaleTombstones = false;
+    for (const proj of projects.value) {
+      if (proj.id in deletedProjectTombstones) {
+        delete deletedProjectTombstones[proj.id];
+        cleanedStaleTombstones = true;
+      }
+    }
+    for (const req of requirements.value) {
+      if (req.id in deletedRequirementTombstones) {
+        delete deletedRequirementTombstones[req.id];
+        cleanedStaleTombstones = true;
+      }
+    }
+    if (cleanedStaleTombstones) {
+      await saveState();
+    }
     Object.assign(unreadByChat, loaded.unreadByChat || {});
     activeTarget.value = loaded.activeTarget;
 
@@ -1111,7 +1129,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.0").then((ver) => {
+    void getAppVersionNative("0.9.1").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -1351,8 +1369,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function selectRequirement(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
-    const now = new Date().toISOString();
-    deletedRequirementTombstones[requirementId] = now;
     if (activeChatId.value !== req.chatId) resetAiFilter();
     exitMessageSelectMode();
     activeTarget.value = {
@@ -3121,7 +3137,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     }
 
     requirements.value.push(forkedReq);
+    delete deletedRequirementTombstones[forkedReq.id];
     await saveState();
+    scheduleSyncPush();
     await selectRequirement(forkedReq.id);
     showToast(`🌿 已创建分支话题「${title}」（继承 ${cloned.length} 条对话）`, 3200);
     return forkedReq;
@@ -3440,8 +3458,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
-    const now = new Date().toISOString();
-    deletedRequirementTombstones[requirementId] = now;
     const proj = projects.value.find((p) => p.id === req.projectId);
     try {
       const msgs = await loadSanitizedTopicMessages(req.chatId);
@@ -4142,6 +4158,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       workDir: saved.workDir,
       writeDirs: [...(saved.writeDirs || [])],
     };
+    delete deletedProjectTombstones[saved.id];
     await saveState();
     scheduleSyncPush();
 
@@ -4165,9 +4182,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function toggleProjectArchive(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
-    const now = new Date().toISOString();
-    deletedProjectTombstones[projectId] = now;
-    delete localProjectPaths[projectId];
     proj.archived = !proj.archived;
     proj.updatedAt = new Date().toISOString();
     if (
@@ -4178,6 +4192,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       await selectProjectHome(proj.groupId);
     }
     await saveState();
+    scheduleSyncPush();
     showToast(
       proj.archived
         ? `📦 已归档工作项目「${proj.name}」（可在左下角开启“显示已归档项目”查看或恢复）`
@@ -4204,9 +4219,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function exportProjectToJson(projectId: string): Promise<void> {
     const proj = projects.value.find((p) => p.id === projectId);
     if (!proj) return;
-    const now = new Date().toISOString();
-    deletedProjectTombstones[projectId] = now;
-    delete localProjectPaths[projectId];
     try {
       const projReqs = requirements.value.filter((r) => r.projectId === projectId);
       const loadedMessages: Record<string, ChatMessage[]> = {};
@@ -4243,8 +4255,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   async function exportTopicToJson(requirementId: string): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
-    const now = new Date().toISOString();
-    deletedRequirementTombstones[requirementId] = now;
     try {
       const rawMessages = await loadSanitizedTopicMessages(req.chatId);
       const { handleByBotId } = buildBotHandleLookup(bots.value, botRuntime);
@@ -4537,6 +4547,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         shareGroupContextByChat[req.chatId] = shareGroupContextByChat[gid];
       }
     }
+    delete deletedRequirementTombstones[req.id];
     await saveState();
     scheduleSyncPush();
     return req;
@@ -4548,8 +4559,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   ): Promise<void> {
     const req = requirements.value.find((r) => r.id === requirementId);
     if (!req) return;
-    const now = new Date().toISOString();
-    deletedRequirementTombstones[requirementId] = now;
     if (patch.title !== undefined && patch.title.trim()) {
       req.title = patch.title.trim();
     }
@@ -4794,7 +4803,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function syncNow(_reason: "manual" | "auto" | "boot" | "debounce" | "config" | "e2ee" = "manual"): Promise<void> {
     if (!syncConfig.value.enabled || !syncConfig.value.syncDir.trim()) return;
-    if (syncInFlight) return;
+    if (syncInFlight) {
+      syncQueuedAfterFlight = true;
+      return;
+    }
     syncInFlight = true;
     syncStatus.value = "syncing";
     lastSyncPullAt = Date.now();
@@ -4978,6 +4990,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       syncStatusMessage.value = err instanceof Error ? err.message : String(err);
     } finally {
       syncInFlight = false;
+      if (syncQueuedAfterFlight) {
+        syncQueuedAfterFlight = false;
+        scheduleSyncPush();
+      }
     }
   }
 
