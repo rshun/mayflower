@@ -1505,7 +1505,12 @@ where
         if let Ok(Some(exit)) = status {
             requests.remove(&id);
             drop(requests);
-            if !exit.success() || !matches!(writer.join(), Ok(Ok(()))) {
+            let writer_ok = matches!(writer.join(), Ok(Ok(())));
+            if !exit.success() || !writer_ok {
+                let stderr = stderr_handle.join().unwrap_or_default();
+                if let Some(hint) = direct::sanitize_stderr_hint(&stderr) {
+                    return Err(format!("{run_error}（{hint}）"));
+                }
                 return Err(run_error.into());
             }
             let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

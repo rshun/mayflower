@@ -389,7 +389,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.1");
+  const appVersion = ref<string>("0.9.2");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1129,7 +1129,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.1").then((ver) => {
+    void getAppVersionNative("0.9.2").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {

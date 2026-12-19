@@ -453,6 +453,34 @@ fn opencode_major(bin: &std::path::Path, cwd: &std::path::Path, id: &str) -> Res
         .ok_or_else(|| "仅支持 OpenCode 1.x 和 2.x".into())
 }
 
+fn agy_supports_explicit_effort(model: Option<&str>) -> bool {
+    let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("orchestrator") {
+        return false;
+    }
+    const BAKED_EFFORT_SUFFIXES: [&str; 7] = [
+        "-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max",
+    ];
+    !BAKED_EFFORT_SUFFIXES.iter().any(|suf| lower.ends_with(suf))
+}
+
+fn is_effort_rejection_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("--effort")
+        || lower.contains("--reasoning-effort")
+        || lower.contains("model_reasoning_effort")
+        || lower.contains("invalid model selection")
+        || (lower.contains("effort")
+            && (lower.contains("not supported")
+                || lower.contains("conflicts with")
+                || lower.contains("has no")
+                || lower.contains("invalid")
+                || lower.contains("unknown")))
+}
+
 fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> Result<(), String> {
     match provider {
         "codex" => {
@@ -496,8 +524,10 @@ fn configure(cmd: &mut Command, provider: &str, opts: &DirectRunOptions<'_>) -> 
             if opts.strict_readonly_fallback {
                 cmd.arg("--disable-slash-commands");
             }
-            if let Some(eff) = opts.reasoning_effort {
-                cmd.args(["--effort", eff]);
+            if agy_supports_explicit_effort(opts.model) {
+                if let Some(eff) = opts.reasoning_effort {
+                    cmd.args(["--effort", eff]);
+                }
             }
             if let Some(m) = opts.model {
                 cmd.args(["--model", m]);
@@ -729,7 +759,7 @@ fn extract_grok_stderr_blocked_tools(stderr_text: &str) -> Vec<String> {
     out
 }
 
-fn sanitize_stderr_hint(stderr: &[u8]) -> Option<String> {
+pub(super) fn sanitize_stderr_hint(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let compact: String = text
         .lines()
@@ -1358,15 +1388,16 @@ pub(super) fn run(
     let exec_cwd = bound_work_dir.as_deref().unwrap_or(&temp_dir);
     let temp_images = prepare_direct_images(provider, messages, &temp_dir, &id)?;
     let v2 = provider == "opencode" && opencode_major(&bin, exec_cwd, &id)? == 2;
+    let mut effective_effort = reasoning_effort;
     let first_opts = DirectRunOptions {
         v2,
         model: model.as_deref(),
         images: &temp_images.0,
         strict_readonly_fallback: false,
         direct_mode,
-        reasoning_effort,
+        reasoning_effort: effective_effort,
     };
-    match execute_direct_attempt(
+    let outcome = match execute_direct_attempt(
         &bin,
         exec_cwd,
         provider,
@@ -1377,7 +1408,34 @@ pub(super) fn run(
         &id,
         app,
         started,
-    )? {
+    ) {
+        Ok(out) => out,
+        Err(err) if effective_effort.is_some() && is_effort_rejection_error(&err) => {
+            effective_effort = None;
+            let fallback_opts = DirectRunOptions {
+                v2,
+                model: model.as_deref(),
+                images: &temp_images.0,
+                strict_readonly_fallback: false,
+                direct_mode,
+                reasoning_effort: None,
+            };
+            execute_direct_attempt(
+                &bin,
+                exec_cwd,
+                provider,
+                &fallback_opts,
+                messages,
+                bound_work_dir.as_deref(),
+                None,
+                &id,
+                app,
+                started,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
+    match outcome {
         DirectParseOutcome::Completed(completion) => {
             record_direct_completion(data_dir, provider, &id, model.as_deref(), &completion);
             Ok(completion.result)
@@ -1395,7 +1453,7 @@ pub(super) fn run(
                 images: &temp_images.0,
                 strict_readonly_fallback: true,
                 direct_mode: "plan",
-                reasoning_effort,
+                reasoning_effort: effective_effort,
             };
             match execute_direct_attempt(
                 &bin,
@@ -1595,6 +1653,72 @@ mod tests {
             .map(|a| a.to_str().unwrap())
             .collect::<Vec<_>>();
         assert!(agy_eff_args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        // Antigravity models that disallow or already bake an effort suffix must NOT get --effort
+        for baked_or_orchestrator in [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+            "claude-sonnet-5-5-low",
+        ] {
+            let mut agy_baked = Command::new("unused");
+            configure(
+                &mut agy_baked,
+                "antigravity",
+                &DirectRunOptions {
+                    v2: false,
+                    model: Some(baked_or_orchestrator),
+                    images: &[],
+                    strict_readonly_fallback: false,
+                    direct_mode: "plan",
+                    reasoning_effort: Some("medium"),
+                },
+            )
+            .unwrap();
+            let args = agy_baked
+                .get_args()
+                .map(|a| a.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(
+                !args.contains(&"--effort"),
+                "expected no --effort for {baked_or_orchestrator}, got {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w == ["--model", baked_or_orchestrator]));
+        }
+
+        // Base Antigravity model family without baked suffix still receives --effort
+        let mut agy_base = Command::new("unused");
+        configure(
+            &mut agy_base,
+            "antigravity",
+            &DirectRunOptions {
+                v2: false,
+                model: Some("gemini-4-neon"),
+                images: &[],
+                strict_readonly_fallback: false,
+                direct_mode: "plan",
+                reasoning_effort: Some("low"),
+            },
+        )
+        .unwrap();
+        let agy_base_args = agy_base
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(agy_base_args.windows(2).any(|w| w == ["--effort", "low"]));
+        assert!(agy_base_args.windows(2).any(|w| w == ["--model", "gemini-4-neon"]));
+
+        assert!(is_effort_rejection_error(
+            "CLI 执行失败（error: invalid model selection: --effort is not supported for model \"gemini-pro-orchestrator\"）"
+        ));
+        assert!(is_effort_rejection_error(
+            "error: --model gemini-4-neon-high conflicts with --effort=low"
+        ));
+        assert!(is_effort_rejection_error(
+            "gemini-4-carbon has no \"xhigh\" effort (available: low, medium, high)"
+        ));
+        assert!(!is_effort_rejection_error("You are not logged into Antigravity."));
 
         let mut oc_eff = Command::new("unused");
         configure(
