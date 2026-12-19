@@ -14,6 +14,11 @@ import {
   isValidReasoningEffort,
 } from "@/services/apiChat";
 import {
+  COMPATIBLE_VENDOR_PRESETS,
+  findCompatibleVendorPresetByUrl,
+  type OnboardingCloudPreset,
+} from "@/services/onboarding";
+import {
   checkApiProfile,
   deleteApiSecret,
   hasApiSecret,
@@ -44,7 +49,19 @@ const testing = ref(false);
 const fetchingModels = ref(false);
 const avatarPickerOpen = ref(false);
 
+type UiProviderChoice =
+  | "local"
+  | ApiProfile["provider"]
+  | "kimi"
+  | "google"
+  | "qwen"
+  | "glm"
+  | "minimax"
+  | "openai";
+
 const mode = ref<"local" | ApiProfile["provider"]>("local");
+const providerChoice = ref<UiProviderChoice>("local");
+const joinDefaultGroup = ref(false);
 const direct = computed(() => isDirect(mode.value));
 const isLocalModel = computed(() => isLocalModelProvider(mode.value));
 const authMode = ref<"stored" | "env" | "none">("stored");
@@ -145,6 +162,36 @@ function applyLocalProbeSelection(svc: LocalModelServiceInfo, selectedModel?: st
   handle.value = svc.provider;
   candidateModels.value = [...svc.models];
   model.value = selectedModel || svc.models[0] || "";
+}
+
+function applyCompatibleVendorPreset(preset: OnboardingCloudPreset): void {
+  mode.value = "compatible";
+  name.value = preset.name;
+  avatar.value = preset.avatar;
+  color.value = preset.color;
+  baseUrl.value = preset.baseUrl || "";
+  keyEnv.value = preset.keyEnv;
+  model.value = preset.defaultModel;
+  handle.value = preset.handle;
+  authMode.value = "stored";
+}
+
+function handleProviderChoiceChange(): void {
+  const vendor = COMPATIBLE_VENDOR_PRESETS.find((p) => p.id === providerChoice.value);
+  if (vendor) {
+    testResult.value = null;
+    avatarPickerOpen.value = false;
+    candidateModels.value = [];
+    secretInput.value = "";
+    urlChangeConfirmed.value = false;
+    systemPrompt.value = "";
+    thinkingBudget.value = "";
+    reasoningEffort.value = "";
+    applyCompatibleVendorPreset(vendor);
+    return;
+  }
+  mode.value = providerChoice.value as "local" | ApiProfile["provider"];
+  applyPreset();
 }
 
 function applyPreset(): void {
@@ -248,6 +295,13 @@ watch(
 
     const api = props.editingBot?.api;
     mode.value = api?.provider ?? "local";
+    if (api?.provider === "compatible") {
+      const matchedVendor = findCompatibleVendorPresetByUrl(api.baseUrl);
+      providerChoice.value = matchedVendor ? matchedVendor.id : "compatible";
+    } else {
+      providerChoice.value = api?.provider ?? "local";
+    }
+    joinDefaultGroup.value = false;
     authMode.value = api ? effectiveAuthMode(api) : "stored";
     secretId.value = api?.secretId || createId("sec");
     baseUrl.value = api?.baseUrl ?? "";
@@ -428,18 +482,21 @@ async function handleSubmit(): Promise<void> {
     }
     tempSecretWritten.value = false;
   }
-  await store.saveBot({
-    id: props.editingBot?.id,
-    name: name.value.trim(),
-    avatar: avatar.value.trim() || "🤖",
-    color: color.value || "#4f8cff",
-    host: "127.0.0.1",
-    port: profile.value ? 0 : Number(port.value),
-    token: profile.value ? "" : token.value.trim(),
-    api: profile.value,
-    engine: direct.value ? mode.value : props.editingBot?.engine,
-    enabled: enabled.value,
-  });
+  await store.saveBot(
+    {
+      id: props.editingBot?.id,
+      name: name.value.trim(),
+      avatar: avatar.value.trim() || "🤖",
+      color: color.value || "#4f8cff",
+      host: "127.0.0.1",
+      port: profile.value ? 0 : Number(port.value),
+      token: profile.value ? "" : token.value.trim(),
+      api: profile.value,
+      engine: direct.value ? mode.value : props.editingBot?.engine,
+      enabled: enabled.value,
+    },
+    { addToDefaultGroup: joinDefaultGroup.value },
+  );
   emit("close");
 }
 
@@ -461,11 +518,23 @@ async function handleDelete(): Promise<void> {
       <div class="mf-modal-body">
         <div class="mf-field">
           <label for="bot-provider">{{ t("bot.provider") }}</label>
-          <select id="bot-provider" v-model="mode" class="mf-input" :disabled="!!editingBot" @change="applyPreset">
+          <select
+            id="bot-provider"
+            v-model="providerChoice"
+            class="mf-input"
+            :disabled="!!editingBot"
+            @change="handleProviderChoiceChange"
+          >
             <option value="local">{{ t("bot.modeLocalAgent") }}</option>
             <option v-for="(label, id) in directEngines" :key="id" :value="id">CLI · {{ label }}</option>
             <option value="anthropic">{{ t("bot.providerAnthropic") }}</option>
             <option value="deepseek">{{ t("bot.providerDeepseek") }}</option>
+            <option value="kimi">{{ t("bot.providerKimi") }}</option>
+            <option value="google">{{ t("bot.providerGoogle") }}</option>
+            <option value="qwen">{{ t("bot.providerQwen") }}</option>
+            <option value="glm">{{ t("bot.providerGlm") }}</option>
+            <option value="minimax">{{ t("bot.providerMinimax") }}</option>
+            <option value="openai">{{ t("bot.providerOpenai") }}</option>
             <option value="compatible">{{ t("bot.providerCompatible") }}</option>
             <option value="ollama">{{ t("bot.providerOllama") }}</option>
             <option value="lmstudio">{{ t("bot.providerLmstudio") }}</option>
@@ -673,6 +742,39 @@ async function handleDelete(): Promise<void> {
                       : 'https://api.example.com/v1'
               "
             />
+            <div v-if="mode === 'compatible'" class="mf-quick-url-pills">
+              <span class="mf-muted">{{ t("bot.quickEndpointLabel") }}</span>
+              <button
+                v-for="vp in COMPATIBLE_VENDOR_PRESETS"
+                :key="vp.id"
+                type="button"
+                class="mf-mini-btn"
+                :class="{ primary: baseUrl.trim() === vp.baseUrl }"
+                @click="
+                  baseUrl = vp.baseUrl || '';
+                  if (!editingBot) applyCompatibleVendorPreset(vp);
+                "
+              >
+                {{ vp.avatar }} {{ vp.name }}
+              </button>
+              <template
+                v-for="vp in COMPATIBLE_VENDOR_PRESETS.filter(
+                  (p) => p.altBaseUrls && findCompatibleVendorPresetByUrl(baseUrl)?.id === p.id,
+                )"
+                :key="`${vp.id}-alts`"
+              >
+                <button
+                  v-for="alt in vp.altBaseUrls"
+                  :key="alt.url"
+                  type="button"
+                  class="mf-mini-btn"
+                  :class="{ primary: baseUrl.trim() === alt.url }"
+                  @click="baseUrl = alt.url"
+                >
+                  {{ alt.label }}
+                </button>
+              </template>
+            </div>
           </div>
 
           <div v-if="baseUrlChangedWithSavedSecret" class="mf-danger-confirm-box">
@@ -834,6 +936,11 @@ async function handleDelete(): Promise<void> {
         <label class="mf-checkbox-line">
           <input v-model="enabled" type="checkbox" />
           <span>{{ profile ? t("bot.enableBot") : t("bot.enableAutoConnect") }}</span>
+        </label>
+
+        <label v-if="!editingBot" class="mf-checkbox-line">
+          <input v-model="joinDefaultGroup" type="checkbox" />
+          <span>{{ t("bot.joinDefaultGroup") }}</span>
         </label>
 
         <div v-if="editingBot?.exePath" class="mf-ops-hint-box">

@@ -393,7 +393,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const aiFilterBotIds = ref<string[]>([]);
   const aiFilterIncludeUser = ref<boolean>(false);
 
-  const appVersion = ref<string>("0.9.3");
+  const appVersion = ref<string>("0.9.4");
   const appUpdateInfo = ref<AppUpdateCheckInfo | null>(null);
   const appUpdateLastStatus = ref<"idle" | "latest" | "available" | "error">("idle");
   const checkingAppUpdate = ref<boolean>(false);
@@ -1146,7 +1146,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     } else {
       void refreshSyncPassphraseStatus();
     }
-    void getAppVersionNative("0.9.3").then((ver) => {
+    void getAppVersionNative("0.9.4").then((ver) => {
       if (ver) appVersion.value = ver;
     });
     window.setTimeout(() => {
@@ -2771,7 +2771,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
     let added = 0;
     let updated = 0;
-    const groupWasEmpty = group.value.botIds.length === 0;
 
     for (const item of discovered) {
       const existing =
@@ -2820,10 +2819,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
             ensureBotConnection(existing);
           }
         }
-
-        if ((groupWasEmpty || options?.isInitialBoot) && !group.value.botIds.includes(existing.id)) {
-          group.value.botIds.push(existing.id);
-        }
       } else {
         const appearance = defaultAppearanceForEngine(item.engine, bots.value.length);
         const candidateId = `bot_${item.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
@@ -2846,11 +2841,6 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         };
         bots.value.push(created);
         added += 1;
-        if (groupWasEmpty || options?.isInitialBoot || !group.value.botIds.includes(created.id)) {
-          if (!group.value.botIds.includes(created.id)) {
-            group.value.botIds.push(created.id);
-          }
-        }
         const rt = ensureRuntime(created.id);
         rt.lastSeqId = await getBotCursor(created.id);
         if (!options?.deferConnect) {
@@ -3011,7 +3001,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function importSelectedLocalBots(
     items: DiscoveredLocalBot[],
-    addToDefaultGroup = true,
+    addToDefaultGroup = false,
   ): Promise<BotConfig[]> {
     const createdBots: BotConfig[] = [];
     const defaultGrp = groups.value[0];
@@ -3074,7 +3064,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         host: "127.0.0.1",
       };
       bots.value.push(created);
-      const shouldAddGroup = options?.addToDefaultGroup !== false;
+      const shouldAddGroup = options?.addToDefaultGroup === true;
       const targetGrp = groups.value[0] || group.value;
       if (shouldAddGroup && !targetGrp.botIds.includes(created.id)) {
         targetGrp.botIds.push(created.id);
@@ -3641,7 +3631,9 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     if (typeof shareGroupContextByChat[chatId] === "boolean") {
       return shareGroupContextByChat[chatId];
     }
-    return shareGroupContextByChat[group.value.id] !== false;
+    const req = requirements.value.find((r) => r.chatId === chatId);
+    const gid = req?.groupId || group.value.id;
+    return shareGroupContextByChat[gid] === true;
   }
 
   async function toggleChatGroupContext(chatId: string): Promise<void> {
@@ -3690,7 +3682,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
 
   async function toggleGroupShareContext(targetGroupId?: string): Promise<void> {
     const gid = targetGroupId || group.value.id;
-    const next = !(shareGroupContextByChat[gid] !== false);
+    const next = shareGroupContextByChat[gid] !== true;
     shareGroupContextByChat[gid] = next;
     for (const r of requirements.value) {
       if (r.groupId === gid) {

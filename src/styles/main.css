@@ -6374,3 +6374,45 @@ select {
   margin-left: auto;
 }
 
+/* v0.9.4: Composer vertical drag resizer & Quick API endpoint pills */
+.mf-composer-resizer {
+  position: absolute;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  z-index: 6;
+}
+
+.mf-composer-resizer-grip {
+  width: 38px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.55;
+  transition: background 0.15s ease, opacity 0.15s ease, width 0.15s ease;
+}
+
+.mf-composer-resizer:hover .mf-composer-resizer-grip,
+.mf-composer-resizer.dragging .mf-composer-resizer-grip {
+  width: 52px;
+  opacity: 1;
+  background: var(--accent);
+}
+
+.mf-quick-url-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.mf-quick-url-pills .mf-muted {
+  font-size: 11.5px;
+}
+

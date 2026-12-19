@@ -940,6 +940,19 @@ function statusBadgeLabel(status: RequirementStatus): string {
 
     <div class="mf-sidebar-footer">
       <button
+        type="button"
+        class="mf-settings-trigger-btn"
+        :title="t('sidebar.settingsTooltip')"
+        @click="emit('open-settings')"
+      >
+        <span>⚙️ {{ t("sidebar.settings") }}</span>
+        <span
+          v-if="store.appUpdateInfo?.update_available"
+          class="mf-update-dot"
+          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
+        />
+      </button>
+      <button
         v-if="store.syncConfig.enabled"
         type="button"
         class="mf-sync-pill"
@@ -957,20 +970,6 @@ function statusBadgeLabel(status: RequirementStatus): string {
                 : t("sidebar.syncSynced")
         }}
       </button>
-      <button
-        type="button"
-        class="mf-settings-trigger-btn"
-        :title="t('sidebar.settingsTooltip')"
-        @click="emit('open-settings')"
-      >
-        <span>⚙️ {{ t("sidebar.settings") }}</span>
-        <span
-          v-if="store.appUpdateInfo?.update_available"
-          class="mf-update-dot"
-          :title="t('sidebar.hasUpdateTooltip', { ver: store.appUpdateInfo.latest_version })"
-        />
-      </button>
-      <span class="mf-sidebar-ver">v{{ store.appVersion }}</span>
     </div>
 
     <!-- Topic & Group Right-Click Context Menu -->
@@ -1172,7 +1171,7 @@ function statusBadgeLabel(status: RequirementStatus): string {
           >
             <span>{{ t("sidebar.menu.groupShare") }}</span>
             <span class="mf-context-menu-state">
-              {{ store.shareGroupContextByChat[contextMenu.group.id] !== false ? t("common.on") : t("common.off") }}
+              {{ store.shareGroupContextByChat[contextMenu.group.id] === true ? t("common.on") : t("common.off") }}
             </span>
           </button>
           <button
